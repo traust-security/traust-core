@@ -3,8 +3,10 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from uuid import UUID
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from perf.harness import Explained, Profile, profile, timed
@@ -22,6 +24,15 @@ def engine() -> Iterator[Engine]:
     eng = seeded_database(url)
     yield eng
     eng.dispose()
+
+
+@pytest.fixture(scope="session")
+def hot_repository(engine: Engine) -> UUID:
+    with engine.connect() as conn:
+        return conn.execute(
+            sa.text("SELECT id FROM traust.repository WHERE url = :url"),
+            {"url": "https://forge.example/org/r1"},
+        ).scalar_one()
 
 
 @pytest.fixture(scope="session")
