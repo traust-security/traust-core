@@ -7,6 +7,7 @@ the full advisory-source scoring this file is a strict subset of.
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 from typing import Literal
 
 from cvss import CVSS3, CVSS4
@@ -44,6 +45,34 @@ def severity_of(vector: str | None) -> Severity | None:
     except CVSSError:
         return None
     return Severity.INFORMATIONAL if label == "None" else Severity(label.lower())
+
+
+def cvss_computed_score(vector: str) -> Decimal | None:
+    """The base score FIRST's formula computes for a 3.x or 4.0 vector, or None when the
+    vector doesn't parse — the number a stated score must agree with."""
+    if (version := _version(vector)) is None:
+        return None
+    if version == "4.0":
+        return _v4_base_score(vector) if _in_spec_order(vector, version) else None
+    return _v3_base_score(vector)
+
+
+def _v3_base_score(vector: str) -> Decimal | None:
+    """FIRST's 3.0/3.1 formula, each version's own rounding (Red Hat's `cvss`)."""
+    if not vector.startswith(("CVSS:3.0/", "CVSS:3.1/")):
+        return None
+    try:
+        return CVSS3(vector).base_score
+    except CVSSError:
+        return None
+
+
+def _v4_base_score(vector: str) -> Decimal | None:
+    """FIRST's 4.0 formula over the whole vector, as sources state it (Red Hat's `cvss`)."""
+    try:
+        return Decimal(str(CVSS4(vector).base_score))
+    except CVSSError:
+        return None
 
 
 def _version(vector: str) -> CvssVersion | None:

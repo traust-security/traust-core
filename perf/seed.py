@@ -21,6 +21,7 @@ from traust_ledger.integrity import (
 )
 
 from traust_core.v1 import contracts
+from traust_core.v1.models.cvss import cvss_computed_score, severity_of
 from traust_core.v1.repositories import apply_schema, create_database_engine
 from traust_core.v1.repositories.sql import Dialect
 
@@ -60,6 +61,19 @@ INTERNAL_LIBRARIES = 500
 IMAGES = 100_000  # a few platforms of a few releases per repository
 HOT_PACKAGE = "pkg-1"  # in every 10th SBOM: a blast radius of thousands of commits
 HOT_ADVISORY = "GHSA-perf-hot"
+
+# scored by core's own calculator so a seeded score always matches
+CVSS_VECTORS = (
+    "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+    "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:H/SC:L/SI:L/SA:L",
+    "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+    "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N",
+    "CVSS:3.1/AV:N/AC:H/PR:H/UI:R/S:U/C:N/I:N/A:N",
+)
+_CVSS = ", ".join(
+    f"('{severity_of(v).value}', '{v}', {cvss_computed_score(v)})" for v in CVSS_VECTORS
+)
+_CVSS_BANDS = ", ".join(f"'{severity_of(v).value}'" for v in CVSS_VECTORS)
 
 ROUTED = ("full-audit", "diff-scan", "diff-scan-quarterly", "threat-model-review", "deps-lane")
 UNROUTED = ("feeds_cache", "repo_state", "dashboards")
@@ -193,11 +207,16 @@ SEED = (
     """INSERT INTO traust.artifact (digest, kind, uri)
     SELECT digest, kind, uri
     FROM traust.artifact WHERE assessment_id IS NOT NULL""",
-    f"""INSERT INTO traust.occurrence (finding_id, assessment_id, severity, rule)
-    SELECT f.id, a.id, 'high', 'rule-' || mod(f.n, 50)
+    f"""INSERT INTO traust.occurrence (finding_id, assessment_id, severity, rule, cvss_vector,
+        cvss_score)
+    SELECT f.id, a.id, 'high', 'rule-' || mod(f.n, 50), v.vector, v.score
     FROM (SELECT id, row_number() OVER (ORDER BY id) n FROM traust.finding) f
     JOIN (SELECT id, row_number() OVER (ORDER BY id) n FROM traust.assessment) a
-        ON a.n = 1 + (f.n - 1) / {FINDINGS_PER_ASSESSMENT}""",
+        ON a.n = 1 + (f.n - 1) / {FINDINGS_PER_ASSESSMENT}
+    LEFT JOIN (VALUES {_CVSS}) v(band, vector, score)
+        ON v.band = (ARRAY[{_CVSS_BANDS}])
+            [1 + mod(abs(hashtext(md5(f.id::text))), {len(CVSS_VECTORS)})]
+        AND mod(abs(hashtext(f.id::text)), 5) <> 4""",
     """INSERT INTO traust.cwe (identifier, abstraction)
     SELECT 'CWE-' || g, 'base' FROM generate_series(1, 1000) g""",
     """INSERT INTO traust.finding_cwe (finding_id, cwe_id)
