@@ -101,7 +101,21 @@ def test_validation_recording_and_review_lookups_stay_scoped(
         finding_ids = tuple(
             row.finding_id for row in unit.occurrences.list_for_assessment(occurrence.assessment_id)
         )
-        external = unit.finding_external_refs.list_for_findings(finding_ids, "forge")[0]
+        # The seed reports the v2 population (every finding forge-linked) and the v3
+        # population through the same assessments, so not every finding on one carries a
+        # forge link. The scoped read must return exactly the forge links these findings
+        # hold — read one finding at a time here, so the equality below is independent of
+        # the batched, system-filtered door it checks.
+        expected = sorted(
+            (
+                link
+                for finding_id in finding_ids
+                for link in unit.finding_external_refs.list_for_finding(finding_id)
+                if link.system == "forge"
+            ),
+            key=lambda link: (link.created_at, link.id),
+        )
+        external = expected[0]
 
     def lookups(unit: SqlTraustUnitOfWork) -> None:
         assessment_ids = tuple(
@@ -114,9 +128,7 @@ def test_validation_recording_and_review_lookups_stay_scoped(
         assert occurrence.assessment_id in assessment_ids
         assert unit.artifacts.list_for_assessments(assessment_ids, ("report",))
         assert unit.finding_external_refs.list_for_ref(external.system, external.ref)
-        assert len(unit.finding_external_refs.list_for_findings(finding_ids, "forge")) == len(
-            finding_ids
-        )
+        assert unit.finding_external_refs.list_for_findings(finding_ids, "forge") == expected
         assert unit.assessments.find_at(source.id, source.occurred_at) == source
 
     assessments, artifacts, linked, review, timestamp = explained(lookups)
