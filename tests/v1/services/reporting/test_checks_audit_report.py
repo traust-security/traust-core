@@ -281,26 +281,41 @@ def test_strict_cvss_and_attack_pattern(context: CheckContext) -> None:
 
 
 @pytest.mark.parametrize(
-    ("severity", "score", "description", "outcome"),
+    ("severity", "score", "outcome"),
     [
-        ("informational", 7.7, "x", "error"),
-        ("informational", 3.1, "x", "warn"),
-        ("informational", 0.0, "x", None),
-        ("low", 9.1, "plain description of the issue", "warn"),
-        ("low", 9.1, "contextually downgraded from the advisory score", None),
-        ("high", 7.5, "x", None),
+        ("informational", 7.7, "error"),
+        ("informational", 3.1, "warn"),
+        ("informational", 0.0, None),
+        # the two-band warning and its rationale regex are gone: a stated rationale never
+        # excuses a band (the severity-evidence errors own the band for new reports)
+        ("low", 9.1, None),
+        ("high", 7.5, None),
     ],
 )
-def test_strict_severity_must_follow_the_cvss_band(
-    context: CheckContext, severity: str, score: float, description: str, outcome: str | None
+def test_strict_an_informational_finding_is_never_scored(
+    context: CheckContext, severity: str, score: float, outcome: str | None
 ) -> None:
     r = valid_report()
-    r["findings"][0].update(severity=severity, description=description)
+    r["findings"][0].update(severity=severity, description="contextually downgraded")
     r["findings"][0]["cvss"] = {"score": score, "vector": "CVSS:3.1/AV:N"}
     result = ReportValidation("<test>")
     strict_checks(r, result, context)
     banded = [m for m in result.errors + result.warnings if "band" in m or "never scored" in m]
     assert (("error" if result.errors else "warn") if banded else None) == outcome, banded
+
+
+def test_strict_an_informational_finding_names_the_band_its_vector_computes(
+    context: CheckContext,
+) -> None:
+    r = valid_report()
+    r["findings"][0]["severity"] = "informational"
+    r["findings"][0]["cvss"] = {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+    }
+    result = ReportValidation("<test>")
+    strict_checks(r, result, context)
+    assert any("('high')" in e for e in result.errors), result.errors
 
 
 def test_strict_category_vocabulary_from_0_15(context: CheckContext) -> None:

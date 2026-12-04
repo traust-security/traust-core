@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from traust_core.v1 import contracts
 from traust_core.v1.errors import UnresolvedTargetError
 from traust_core.v1.models.component_target import normalize_module_path, parse_component_purl
+from traust_core.v1.models.cvss import severity_of
 from traust_core.v1.models.ledger import DocumentVerification
 from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.services.artifact_publishing import RedactionPolicy
@@ -38,6 +39,9 @@ DETERMINISTIC_STEPS_MIN_VERSION = (0, 60, 1)
 # doesn't require it, so reports written before this date stay valid.
 LLM_INTEGRATION_SINCE = "2026-11-02"
 LLM_INTEGRATION = "llm-integration"
+# Severity and dependency evidence rules (CVSS remediation plan step 6), for reports and scans
+# dated from this day; earlier ones are not corrected.
+SEVERITY_EVIDENCE_SINCE = "2026-12-08"
 
 RECOMMENDED_CATEGORIES = {
     "injection",
@@ -69,14 +73,6 @@ _REPO_HOST_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
 _REPO_URL_RE = re.compile(r"^https://[a-z0-9.-]+/[^/]+/.+$", re.I)
 _LOCAL_FIXTURE_RE = re.compile(r"file:///[^;\s?#<>]*[^/;\s?#<>]")
 
-_BANDS = (("critical", 9.0), ("high", 7.0), ("medium", 4.0), ("low", 0.1))
-_BAND_ORDER = ["informational", "low", "medium", "high", "critical"]
-_DOWNGRADE_RATIONALE = re.compile(
-    r"deployment context|contextual|downgrad|base score|CVSS base|"
-    r"advisory (score|CVSS)|rated (low|medium|informational)|"
-    r"not attacker.reachable|reachab",
-    re.IGNORECASE,
-)
 
 # Families with their own schema whose findings carry no authored audit-report identity.
 _NON_AUDIT = (
@@ -166,6 +162,39 @@ def _require_llm_integration(
             f"{LLM_INTEGRATION_SINCE} — not_applicable when the llm-app detector finds no "
             "LLM use, citing it"
         )
+
+
+def check_severity_evidence(
+    findings: list[Any], meta: dict[str, Any], result: ReportValidation
+) -> None:
+    """A report's or scan's findings dated from SEVERITY_EVIDENCE_SINCE: each severity is the
+    calculator's band for its own vector, and the run records its Precision Gate pass."""
+    if not _audited_since(meta, SEVERITY_EVIDENCE_SINCE):
+        return
+    additional = meta.get("additional")
+    if not isinstance(additional, dict) or not isinstance(additional.get("precision_gates"), dict):
+        result.error(
+            "metadata.additional.precision_gates is required from "
+            f"{SEVERITY_EVIDENCE_SINCE} — record crit_high_evaluated and every gate that fired "
+            "(an empty fired list is legitimate)"
+        )
+    for i, f in enumerate(findings):
+        if not isinstance(f, dict):
+            continue
+        cvss = f.get("cvss")
+        vector = cvss.get("vector") if isinstance(cvss, dict) else None
+        if vector is None:
+            continue
+        name = f"findings[{i}] ({f.get('id', '?')})"
+        band = severity_of(vector)
+        if band is None:
+            result.error(f"{name}: the CVSS calculator can't score cvss.vector {vector!r}")
+        elif str(f.get("severity", "")).lower() != band:
+            result.error(
+                f"{name}: severity '{f.get('severity')}' is not '{band}', the CVSS calculator's "
+                f"band for its vector {vector} — the severity is the vector's band (for an "
+                "advisory-backed finding, the selected authority's vector), with no class exempt"
+            )
 
 
 def _gate(
@@ -267,6 +296,8 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
                         f"peach_isolation_review.interfaces[{iface.get('name')}] "
                         f"references unknown finding ID: {fid}"
                     )
+
+    check_severity_evidence(findings, report.get("metadata", {}), result)
 
     lb = report.get("metadata", {}).get("loc_breakdown")
     if lb and lb.get("by_language"):
@@ -1026,6 +1057,9 @@ def cross_validate_vuln_findings(report: Report, result: ReportValidation) -> No
                     "must derive from metadata.repo_slug + scanned_ref"
                 )
 
+    scanned = {"date": report.get("scanned_at") or "", "additional": meta.get("additional")}
+    check_severity_evidence(findings, scanned, result)
+
     sev_actual = Counter(str(f.get("severity", "")).lower() for f in findings)
     declared = {
         "total": len(findings),
@@ -1288,13 +1322,6 @@ def _repository_parses(url: str) -> bool:
     )
 
 
-def _band_of(score: float) -> str:
-    for name, floor in _BANDS:
-        if score >= floor:
-            return name
-    return "informational"
-
-
 def strict_checks(report: Report, result: ReportValidation, context: CheckContext) -> None:
     # Evidence may quote target code, but an unredacted live secret in a report is an incident.
     for hit in context.redaction.scan(json.dumps(report, ensure_ascii=False)):
@@ -1394,30 +1421,21 @@ def strict_checks(report: Report, result: ReportValidation, context: CheckContex
         sev = str(f.get("severity", "")).lower()
         if "cvss" not in f and sev != "informational":
             result.warn(f"Strict: findings[{i}] ({f.get('id', '?')}): missing CVSS scoring")
-        score = (f.get("cvss") or {}).get("score")
-        if score is not None:
-            if sev == "informational":
-                msg = (
-                    f"findings[{i}] ({f.get('id', '?')}): 'informational' "
-                    f"finding carries CVSS {score} — informational findings "
-                    "are never scored; set the severity the score implies "
-                    f"('{_band_of(float(score))}') or drop the cvss block"
-                )
-                # >= 7 is the proven data-corruption class; lower legacy scores only warn
-                if float(score) >= 7.0:
-                    result.error(msg)
-                elif float(score) > 0.0:
-                    result.warn("Strict: " + msg)
-            elif sev in _BAND_ORDER:
-                gap = _BAND_ORDER.index(_band_of(float(score))) - _BAND_ORDER.index(sev)
-                if gap >= 2 and not _DOWNGRADE_RATIONALE.search(f.get("description", "")):
-                    result.warn(
-                        f"Strict: findings[{i}] ({f.get('id', '?')}): severity "
-                        f"'{sev}' is {gap} bands below the CVSS {score} band "
-                        f"('{_band_of(float(score))}') with no stated rationale — "
-                        "when an upstream advisory score is contextually "
-                        "downgraded, the description must say so and why"
-                    )
+        cvss = f.get("cvss") or {}
+        score = cvss.get("score")
+        if score is not None and sev == "informational":
+            band = severity_of(cvss.get("vector"))
+            msg = (
+                f"findings[{i}] ({f.get('id', '?')}): 'informational' "
+                f"finding carries CVSS {score} — informational findings "
+                "are never scored; set the severity its vector computes "
+                f"('{band or 'unscorable vector'}') or drop the cvss block"
+            )
+            # >= 7 is the proven data-corruption class; lower legacy scores only warn
+            if float(score) >= 7.0:
+                result.error(msg)
+            elif float(score) > 0.0:
+                result.warn("Strict: " + msg)
         if sev in ("critical", "high") and not f.get("attack_pattern"):
             result.warn(
                 f"Strict: findings[{i}] ({f.get('id', '?')}): {sev} finding "
