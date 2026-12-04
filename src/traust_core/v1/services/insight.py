@@ -167,6 +167,7 @@ from traust_core.v1.models.inventory import (
     Product,
     Repository,
     RepositoryFilter,
+    RepositoryRef,
     default_line,
 )
 from traust_core.v1.models.operations import (
@@ -3073,7 +3074,9 @@ class DependencyReachView:
         if filter.as_of is not None:
             raise ValidationError("the dependency-reach view reads the latest manifests; no as_of")
         _, _, repositories = _scope(self._portfolio, filter)
-        held, unmeasured = _manifest_holders(self._exposure, self._portfolio, repositories)
+        ids = [r.id for r in repositories if r.id is not None]
+        heads = self._portfolio.default_refs(ids).values()
+        held, unmeasured = _manifest_holders(self._exposure, heads, len(repositories))
         ecosystems: defaultdict[str, list[set[UUID]]] = defaultdict(list)
         for (ecosystem, _), holders in held.items():
             ecosystems[ecosystem].append(holders)
@@ -3134,18 +3137,17 @@ _TOP_SHARED = 25
 
 
 def _manifest_holders(
-    exposure: ExposureService, portfolio: PortfolioService, repositories: Sequence[Repository]
+    exposure: ExposureService, heads: Collection[RepositoryRef], repositories: int
 ) -> tuple[dict[tuple[str, str], set[UUID]], int]:
     """Per (ecosystem, package): the repositories whose latest default-branch manifest holds it;
     and how many repositories have no manifest SBOM there (not measured, not dependency-free)."""
-    heads = portfolio.default_refs([r.id for r in repositories if r.id is not None])
-    measured = [ref for ref in heads.values() if ref.manifest_sbom_id is not None]
+    measured = [ref for ref in heads if ref.manifest_sbom_id is not None]
     held: defaultdict[tuple[str, str], set[UUID]] = defaultdict(set)
     packages = exposure.manifest_packages(measured)
     for ref in measured:
         for package in packages[ref.id]:  # type: ignore[index]
             held[package.ecosystem, package.name].add(ref.repository_id)
-    return held, len(repositories) - len(measured)
+    return held, repositories - len(measured)
 
 
 _CONFIRMED = ValidationVerdict("confirmed")
@@ -3599,7 +3601,9 @@ class PqcVendorsView:
             raise ValidationError("the pqc-vendors view reads the latest claims and manifests")
         claims = self._pqc.vendor_claims()
         _, _, repositories = _scope(self._portfolio, filter)
-        held, unmeasured = _manifest_holders(self._exposure, self._portfolio, repositories)
+        ids = [r.id for r in repositories if r.id is not None]
+        heads = self._portfolio.default_refs(ids).values()
+        held, unmeasured = _manifest_holders(self._exposure, heads, len(repositories))
         rows = sorted(
             (PqcVendorRow(claim=c, repositories=_vendor_holders(c, held)) for c in claims.vendors),
             key=lambda r: (
