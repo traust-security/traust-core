@@ -4,7 +4,7 @@ import pytest
 import sqlalchemy as sa
 
 from perf.harness import Profile
-from perf.queries.test_ledger import fast
+from perf.queries.test_ledger import REF_BY_ID, fast
 from perf.seed import TYPICAL_REPOSITORY
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.assessment import AssessmentService
@@ -134,9 +134,7 @@ def test_observed_default_ref_uses_indexed_queries(engine: sa.Engine, explained:
     assert assessments
     for statement in assessments:
         fast(statement, "idx_assessment_ref_kind_occurred", 5)
-    assert head.uses_index("repository_ref_id_repository_id_key"), head.plan
-    assert not head.seq_scans(), head.plan
-    assert head.execution_ms < 1, head.plan
+    fast(head, REF_BY_ID, 1)
 
 
 def test_a_repositorys_private_mirror(engine: sa.Engine, explained: Profile) -> None:

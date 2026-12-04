@@ -66,8 +66,13 @@ def append_without_restamp(uow: SqlTraustUnitOfWork, url: str, n: int) -> None:
         )
 
 
-def fast(e: Explained, index: str, budget_ms: float) -> None:
-    assert e.uses_index(index), e.plan
+# Both unique indexes lead with id; the planner's tie-break between them follows build order.
+REF_BY_ID = ("repository_ref_pkey", "repository_ref_id_repository_id_key")
+
+
+def fast(e: Explained, index: str | tuple[str, ...], budget_ms: float) -> None:
+    names = (index,) if isinstance(index, str) else index
+    assert any(e.uses_index(name) for name in names), e.plan
     assert not e.seq_scans(), e.plan
     assert e.execution_ms < budget_ms, e.plan
 

@@ -8,7 +8,7 @@ from sqlalchemy.engine import Engine
 
 from perf.harness import Profile
 from perf.queries.test_findings import reads
-from perf.queries.test_ledger import fast
+from perf.queries.test_ledger import REF_BY_ID, fast
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories import InMemoryObjectStore
 from traust_core.v1.services.findings.decisions import FindingDecisions
@@ -40,7 +40,7 @@ def test_prepare_reads_bounded_batches_by_index(engine: Engine, explained: Profi
     )
     assessment, ref, repository, occurrences, findings, locations, *precedents = reads(statements)
     fast(assessment, "assessment_pkey", 1)
-    fast(ref, "repository_ref_id_repository_id_key", 1)
+    fast(ref, REF_BY_ID, 1)
     fast(repository, "repository_pkey", 1)
     fast(occurrences, "idx_occurrence_assessment", 1)
     fast(findings, "finding_pkey", 2)
@@ -54,16 +54,13 @@ def test_prepare_reads_bounded_batches_by_index(engine: Engine, explained: Profi
         "decision": "idx_decision_finding_occurred",
         "assessment": "assessment_pkey",
         "finding": "finding_pkey",
-        "repository_ref": "repository_ref_id_repository_id_key",
+        "repository_ref": REF_BY_ID,
     }
     observed = set()
     for query in precedents:
         table = next(name for name in indexes if f"FROM traust.{name} " in query.sql)
         observed.add(table)
-        index = indexes[table]
-        if table == "repository_ref" and query.uses_index("repository_ref_pkey"):
-            index = "repository_ref_pkey"
-        fast(query, index, 2)
+        fast(query, indexes[table], 2)
         assert query.sql.count("%(") <= 501
         if table == "location":
             assert "LIMIT" in query.sql
