@@ -358,9 +358,13 @@ def test_review_transition_lock_is_a_primary_key_lookup(explained: Profile, miss
 
 
 def _finding(uow: SqlTraustUnitOfWork) -> Finding:
-    repository = uow.repositories.find_by_url("https://forge.example/org/r1")
+    # perf-10040 lives in r41 (1 + 10040 % REPOSITORIES) and its fingerprint number is
+    # 10040 % 100 = 40, so the seed judges it confirmed at E0 — and it sits outside the
+    # hot repository, whose findings the remediation-fold fixture gives extra candidate
+    # decisions, so its history stays exactly that one decision.
+    repository = uow.repositories.find_by_url("https://forge.example/org/r41")
     assert repository is not None and repository.id is not None
-    finding = uow.findings.find_by_fingerprint(repository.id, "v3", f"perf-{REPOSITORIES}")
+    finding = uow.findings.find_by_fingerprint(repository.id, "v3", "perf-10040")
     assert finding is not None and finding.id is not None
     return finding
 
