@@ -145,7 +145,14 @@ def test_an_assets_open_orders_by_index(explained: Profile, subject: str) -> Non
         return uow.run_orders.search(states=OPEN_ORDER_STATES, asset="diff_scan", limit=101)
 
     (found,) = explained(read)
-    fast(found, "idx_ops_run_order_asset_state", 5)
+    # The fleet read walks the asset-state index. The page is newest-first, and the seed —
+    # like production, where open orders are the newest ones — holds them at the newest
+    # end of created_at, so the planner may instead walk the created index and filter:
+    # either indexed path is the contract, never a scan.
+    assert found.uses_index("idx_ops_run_order_asset_state") or found.uses_index(
+        "idx_ops_run_order_created"
+    ), found.plan
+    assert not found.seq_scans() and found.execution_ms < 5, found.plan
 
 
 # The estate grows slowly (~10k repositories): a top-N sort over the table stays ~1 ms.
