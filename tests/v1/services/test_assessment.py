@@ -270,6 +270,26 @@ def test_list_for_repository_combines_historical_and_canonical_kinds_without_rew
     assert seed.uow.assessments.get(historical.id) == historical
 
 
+def test_held_in_reads_every_ref_of_the_repositories_before_a_cutoff(
+    service: AssessmentService, seed: Seed
+) -> None:
+    repository, other = seed.repository(), seed.repository()
+    head = seed.repository_ref(repository)
+    branch = seed.repository_ref(repository, sha="b" * 40)
+    elsewhere = seed.repository_ref(other)
+    early = seed.assessment(head, occurred_at=T0)
+    branched = seed.assessment(branch, occurred_at=T0 + timedelta(days=1))
+    late = seed.assessment(head, occurred_at=T0 + timedelta(days=2))
+    seed.assessment(elsewhere, occurred_at=T0)  # another repository: out of scope
+    assert service.held_in([]) == {}
+    held = service.held_in([repository.id])  # type: ignore[list-item]
+    assert set(held) == {repository.id}
+    assert set(held[repository.id]) == {early.id, branched.id, late.id}  # type: ignore[index]
+    assert service.held_in([repository.id], until=T0 + timedelta(days=1)) == {  # type: ignore[list-item]
+        repository.id: {early.id: early, branched.id: branched}  # type: ignore[index]
+    }
+
+
 def test_list_with_no_matches_is_empty(service: AssessmentService, seed: Seed) -> None:
     ref = seed.repository_ref()
     page = service.list(AssessmentFilter(repository_ref_id=ref.id), PageRequest())

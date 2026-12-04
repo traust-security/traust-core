@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,6 +14,7 @@ import sqlalchemy as sa
 from tests.v1.repositories.tables.conftest import T0, Seed, apart, repository_for, same_rows
 from traust_core.v1.errors import NotFoundError, ValidationError
 from traust_core.v1.models.common import RecordBudget
+from traust_core.v1.repositories.tables import batches
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 
 
@@ -306,6 +308,61 @@ def test_search_breaks_ties_on_occurred_at_by_id_with_no_duplicates_or_gaps(seed
     )
     assert len(second_page) == 1
     assert {a.id for a in (*first_page, *second_page)} == tied
+
+
+def test_a_whole_scopes_ref_set_searches_one_page_per_bind_batch(
+    seed: Seed, engine: sa.Engine
+) -> None:
+    # A 10k-repository scope carries 240k refs at the perf rig, past Postgres's 65535
+    # bind parameters: the page rides one query per bind batch, merged back into one page.
+    repository = seed.repository()
+    refs = [seed.repository_ref(repository, name=f"b{n}") for n in range(510)]
+    oldest = seed.assessment(refs[0], occurred_at=T0)
+    middle = seed.assessment(refs[1], occurred_at=T0 + timedelta(days=1))
+    newest = seed.assessment(refs[-1], occurred_at=T0 + timedelta(days=2))
+    ids = [r.id for r in refs if r.id is not None]
+    assert len(list(batches(ids))) >= 2  # more refs than one bind batch
+    issued: list[str] = []
+
+    def record(*args: Any) -> None:
+        issued.append(args[2])
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        u = seed.uow
+        assert u.assessments.search(repository_ref_ids=[], limit=5) == []
+        first = u.assessments.search(repository_ref_ids=ids, limit=2)
+        rest = u.assessments.search(
+            repository_ref_ids=ids, limit=2, after=(first[-1].occurred_at, first[-1].id)
+        )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert first == [newest, middle]
+    assert rest == [oldest]
+    assert len(issued) == 2 * len(list(batches(ids)))
+
+
+def test_list_for_refs_reads_a_whole_scopes_refs_one_batch_at_a_time(
+    seed: Seed, engine: sa.Engine
+) -> None:
+    repository = seed.repository()
+    refs = [seed.repository_ref(repository, name=f"b{n}") for n in range(510)]
+    early = seed.assessment(refs[0], occurred_at=T0)
+    late = seed.assessment(refs[-1], occurred_at=T0 + timedelta(days=1))
+    ids = [r.id for r in refs if r.id is not None]
+    issued: list[str] = []
+
+    def record(*args: Any) -> None:
+        issued.append(args[2])
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        found = seed.uow.assessments.list_for_refs(ids)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert found == [early, late]  # occurred_at order holds across the batches
+    assert len(issued) == len(list(batches(ids)))
+    assert seed.uow.assessments.list_for_refs(ids, until=T0) == [early]
 
 
 def test_artifacts_of_an_assessment_and_imported_ones(seed: Seed) -> None:

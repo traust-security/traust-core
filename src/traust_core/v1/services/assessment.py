@@ -1038,6 +1038,22 @@ class AssessmentService:
         rows.sort(key=lambda a: (a.occurred_at, a.id), reverse=True)
         return Page.of(rows, page.limit, lambda a: (a.occurred_at, a.id))
 
+    def held_in(
+        self, repository_ids: Collection[UUID], until: datetime | None = None
+    ) -> dict[UUID, dict[UUID, Assessment]]:
+        """Every assessment of these repositories — those after `until` left out — keyed by
+        repository id then assessment id: the whole-scope read a census folds, one query per
+        bind-limit batch of refs, never a cursor page per batch."""
+        refs = self._inventory.list_refs_of(repository_ids)
+        of_ref = {r.id: r.repository_id for r in refs if r.id is not None}
+        held: defaultdict[UUID, dict[UUID, Assessment]] = defaultdict(dict)
+        with self._uow as uow:
+            for row in uow.assessments.list_for_refs(of_ref, until=until):
+                found = self._read(row)
+                if found.id is not None:
+                    held[of_ref[found.repository_ref_id]][found.id] = found
+        return held
+
     def population(
         self, as_of: datetime, filter: AssessmentFilter, repository_ids: Collection[UUID]
     ) -> Population:
