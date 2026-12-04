@@ -309,7 +309,9 @@ def test_dependency_reach_reads_the_fleet_in_batches(
             objects=InMemoryObjectStore(),
             portfolio=portfolio,
         )
-        return _manifest_holders(exposure, portfolio, repositories)
+        ids = [r.id for r in repositories if r.id is not None]
+        heads = portfolio.default_refs(ids).values()
+        return _manifest_holders(exposure, heads, len(repositories))
 
     statements = explained(reach)
     assert len(statements) / len(repositories) <= 0.25, len(statements)
