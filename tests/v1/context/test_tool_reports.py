@@ -577,6 +577,48 @@ def test_osv_scanner_offline_reads_its_candidates_and_version(tmp_path: Path, bi
     assert cand["sources"] == ["go.mod"]
 
 
+def test_osv_scanner_offline_forwards_local_db_cache_env(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_dir = str(tmp_path / "osv-db")
+    cache_dir = str(tmp_path / "xdg-cache")
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", db_dir)
+    monkeypatch.setenv("XDG_CACHE_HOME", cache_dir)
+    fake(
+        bindir,
+        "osv-scanner",
+        "import os\n"
+        "if args == ['--version']:\n"
+        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
+        f"if os.environ.get('OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY') != {db_dir!r}:\n"
+        "    print('Error: unable to load db', file=sys.stderr); sys.exit(127)\n"
+        f"if os.environ.get('XDG_CACHE_HOME') != {cache_dir!r}:\n"
+        "    print('Error: missing XDG_CACHE_HOME', file=sys.stderr); sys.exit(127)\n"
+        "print(json.dumps({'results': []}))\n",
+    )
+    body = reports.osv_report(context(tmp_path), tmp_path, scanner="osv-scanner", timeout=60)
+    assert body["provenance"]["status"] == "complete"
+    assert body["candidates"] == []
+
+
+def test_osv_scanner_exit_128_no_packages_without_json_is_empty_complete(
+    tmp_path: Path, bindir: Path
+) -> None:
+    fake(
+        bindir,
+        "osv-scanner",
+        "if args == ['--version']:\n"
+        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
+        "if args[:2] != ['scan', 'source']:\n"
+        "    print('unexpected v1 fallback', file=sys.stderr); sys.exit(2)\n"
+        "print('No package sources found, --help for usage information.', file=sys.stderr)\n"
+        "sys.exit(128)\n",
+    )
+    body = reports.osv_report(context(tmp_path), tmp_path, scanner="osv-scanner", timeout=60)
+    assert body["provenance"]["status"] == "complete"
+    assert body["candidates"] == []
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -656,6 +698,26 @@ def test_osv_sbom_offline_counts_the_sbom_and_marks_grype_duplicates(
     assert prov["grype_dedupe"] == {"also_in_grype": 1, "osv_only": 0}
     assert prov["grype_os_installed_matches"] == 0 and body["grype_os_installed"] == []
     assert [c["also_in_grype"] for c in body["candidates"]] == [True]
+
+
+def test_osv_sbom_offline_forwards_local_db_cache_env(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_dir = str(tmp_path / "osv-db")
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", db_dir)
+    fake(
+        bindir,
+        "osv-scanner",
+        "import os\n"
+        f"if os.environ.get('OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY') != {db_dir!r}:\n"
+        "    print('Error: unable to load db', file=sys.stderr); sys.exit(127)\n"
+        "print(json.dumps({'results': []}))\n",
+    )
+    body = reports.osv_sbom_report(
+        context(tmp_path), syft(tmp_path), scanner="osv-scanner", timeout=60
+    )
+    assert body["provenance"]["status"] == "complete"
+    assert body["candidates"] == []
 
 
 def test_a_failed_sbom_scan_keeps_its_counts_and_lists_grypes_matches_undeduped(
