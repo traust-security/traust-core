@@ -720,6 +720,38 @@ def test_osv_sbom_offline_forwards_local_db_cache_env(
     assert body["candidates"] == []
 
 
+def test_osv_sbom_exit_128_fails_when_packages_were_supplied_and_completes_when_empty(
+    tmp_path: Path, bindir: Path
+) -> None:
+    fake(
+        bindir,
+        "osv-scanner",
+        "print('No package sources found, --help for usage information.', file=sys.stderr)\n"
+        "sys.exit(128)\n",
+    )
+    nonempty = reports.osv_sbom_report(
+        context(tmp_path), syft(tmp_path), scanner="osv-scanner", timeout=60
+    )
+    assert nonempty["provenance"]["status"] == "failed"
+    assert nonempty["candidates"] == []
+
+    empty_sbom = tmp_path / "empty.syft.json"
+    empty_sbom.write_text(
+        json.dumps(
+            {
+                "source": {"name": "img", "metadata": {"userInput": "registry.example.test/img"}},
+                "artifacts": [],
+                "artifactRelationships": [],
+            }
+        )
+    )
+    empty = reports.osv_sbom_report(
+        context(tmp_path), empty_sbom, scanner="osv-scanner", timeout=60
+    )
+    assert empty["provenance"]["status"] == "complete"
+    assert empty["candidates"] == []
+
+
 def test_a_failed_sbom_scan_keeps_its_counts_and_lists_grypes_matches_undeduped(
     tmp_path: Path,
 ) -> None:

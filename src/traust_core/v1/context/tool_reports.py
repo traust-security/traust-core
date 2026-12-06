@@ -265,7 +265,7 @@ def osv_report(
 
     def run() -> Doc:
         done, invocation = osv.run_scanner(process, scanner, repo, timeout, freeze=freeze)
-        scan = _scanner_json(done, json_first=True)
+        scan = _scanner_json(done, json_first=True, allow_empty_no_packages=True)
         return {
             "provenance": {
                 "source": "osv-scanner",
@@ -311,7 +311,9 @@ def osv_sbom_report(
                     "invocation": invocation,
                     "status": "complete",
                 },
-                "candidates": osv_sbom.parse_offline(_scanner_json(done), packages),
+                "candidates": osv_sbom.parse_offline(
+                    _scanner_json(done, allow_empty_no_packages=not packages), packages
+                ),
             }
 
         body = _offline(scanner, run)
@@ -387,10 +389,19 @@ def _failed_body(detail: str) -> Doc:
     }
 
 
-def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:
+def _scanner_json(
+    done: ProcessResult,
+    *,
+    json_first: bool = False,
+    allow_empty_no_packages: bool = False,
+) -> Doc:
     stdout = done.stdout.decode(errors="replace")
     stderr = done.stderr.decode(errors="replace")
-    if done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT and not stdout.strip():
+    if (
+        allow_empty_no_packages
+        and done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT
+        and not stdout.strip()
+    ):
         return {"results": []}
     printed_json = stdout.strip().startswith("{")
     if json_first and not printed_json:
@@ -398,7 +409,8 @@ def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:
             f"osv-scanner produced no JSON (exit {done.returncode}):\n"
             f"{(stderr or stdout).strip()[:2000]}"
         )
-    if done.returncode not in OSV_SCANNER_OK_EXITS or not printed_json:
+    ok_exits = OSV_SCANNER_OK_EXITS if allow_empty_no_packages else (0, 1)
+    if done.returncode not in ok_exits or not printed_json:
         errors = [ln for ln in stderr.splitlines() if "rror" in ln or "unable" in ln]
         raise RuntimeError(
             f"osv-scanner failed (exit {done.returncode}): "
