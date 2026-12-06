@@ -160,11 +160,15 @@ def parse_output(doc: Doc, repo: Path) -> list[Doc]:
     return sorted(candidates.values(), key=lambda c: (c["ecosystem"], c["package"], c["osv_id"]))
 
 
+OSV_SCANNER_NO_PACKAGES_EXIT = 128
+
+
 def run_scanner(
     process: ProcessRunner, binary: str, repo: Path, timeout: float, *, freeze: bool = False
 ) -> tuple[ProcessResult, str]:
     """osv-scanner over `repo` in its v2 (`scan source`) then v1 shape: the first run that prints
-    JSON, else the last, with its command line. `freeze` adds `--offline`."""
+    JSON (or exits 128 for no packages), else the last, with its command line. `freeze` adds
+    `--offline`."""
     extra = freeze_flags("osv-scanner") if freeze else []
     shapes = [
         [binary, "scan", "source", "--recursive", "--format", "json", *extra, str(repo)],
@@ -172,7 +176,7 @@ def run_scanner(
     ]
     for cmd in shapes:
         done = process.run(cmd, check=False, timeout_seconds=timeout)
-        if done.stdout.strip().startswith(b"{"):
+        if done.stdout.strip().startswith(b"{") or done.returncode == OSV_SCANNER_NO_PACKAGES_EXIT:
             break
     return done, " ".join(cmd)
 
