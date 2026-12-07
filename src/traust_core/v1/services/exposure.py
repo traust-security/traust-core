@@ -1924,8 +1924,11 @@ class ExposureService:
             if answer.row is not None:
                 rows.append(answer.row)
         unprotected = set(ecosystems) - PROTECTED_ECOSYSTEMS
-        membership = portfolio.product_membership_by_ref({r.repository_ref_id for r in rows})
-        repository_ids = {r.repository_id for r in rows}
+        # membership and urls cover every tracked ref, not only the detail rows: a gap
+        # branch ships where its repository ships, and a gap-only repository still has a URL
+        ref_ids = {r.id for r in tracked if r.id is not None}
+        membership = portfolio.product_membership_by_ref(ref_ids)
+        repository_ids = {r.repository_id for r in tracked}
         with self._uow as uow:
             urls = {r.id: r.url for r in uow.repositories.list_by_ids(repository_ids) if r.id}
         rows = [
@@ -1998,12 +2001,14 @@ class ExposureService:
             branches = []
             for answer in repo_answers:
                 if answer.row is not None:
+                    update: dict[str, object] = {}
                     if answer.row.repository_url is None and repository_id in urls:
-                        branches.append(
-                            answer.row.model_copy(update={"repository_url": urls[repository_id]})
+                        update["repository_url"] = urls[repository_id]
+                    if not answer.row.product_slugs:
+                        update["product_slugs"] = tuple(
+                            sorted({m.slug for m in membership.get(answer.ref_id, ())})
                         )
-                    else:
-                        branches.append(answer.row)
+                    branches.append(answer.row.model_copy(update=update) if update else answer.row)
                 else:  # a gap: no detail row, but never a missing branch
                     branches.append(
                         RefImpact(
@@ -2013,6 +2018,9 @@ class ExposureService:
                             sha=tracked[answer.ref_id].sha,
                             state=answer.state,
                             repository_url=urls.get(repository_id),
+                            product_slugs=tuple(
+                                sorted({m.slug for m in membership.get(answer.ref_id, ())})
+                            ),
                         )
                     )
             url = urls.get(repository_id)
