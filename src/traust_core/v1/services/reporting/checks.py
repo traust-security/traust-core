@@ -41,7 +41,8 @@ LLM_INTEGRATION_SINCE = "2026-11-02"
 LLM_INTEGRATION = "llm-integration"
 # Severity and dependency evidence rules (CVSS remediation plan step 6), for reports and scans
 # dated from this day; earlier ones are not corrected.
-SEVERITY_EVIDENCE_SINCE = "2026-12-08"
+SEVERITY_EVIDENCE_SINCE = "2026-12-21"
+_ELIMINATING = ("version_not_in_range", "not_imported")
 
 RECOMMENDED_CATEGORIES = {
     "injection",
@@ -164,11 +165,39 @@ def _require_llm_integration(
         )
 
 
+def _check_dependency_evidence(
+    finding: dict[str, Any], name: str, result: ReportValidation
+) -> None:
+    dependency = finding.get("dependency")
+    if not isinstance(dependency, dict):
+        if finding.get("advisory_backed") is True:
+            result.error(
+                f"{name}: an advisory-backed finding carries finding.dependency (advisory, "
+                "module, ecosystem, installed_version and any impact row's evidence)"
+            )
+        return
+    classification = dependency.get("classification")
+    if classification is None:
+        return
+    if not str(dependency.get("impact_artifact") or "").strip():
+        result.error(
+            f"{name}: dependency.classification '{classification}' has no impact_artifact "
+            "behind it — reachability comes from a recorded impact analysis, never the audit"
+        )
+    if classification in _ELIMINATING and dependency.get("gap") is None:
+        result.error(
+            f"{name}: a filed finding classified '{classification}' belongs in not_affected; "
+            "file it only when the evidence doesn't settle it (dependency.gap: undetermined)"
+        )
+
+
 def check_severity_evidence(
     findings: list[Any], meta: dict[str, Any], result: ReportValidation
 ) -> None:
     """A report's or scan's findings dated from SEVERITY_EVIDENCE_SINCE: each severity is the
-    calculator's band for its own vector, and the run records its Precision Gate pass."""
+    calculator's band for its own vector, an advisory-backed finding carries its dependency
+    evidence, a classification has its impact artifact behind it and never eliminates a filed
+    finding, and the run records its Precision Gate pass."""
     if not _audited_since(meta, SEVERITY_EVIDENCE_SINCE):
         return
     additional = meta.get("additional")
@@ -181,11 +210,12 @@ def check_severity_evidence(
     for i, f in enumerate(findings):
         if not isinstance(f, dict):
             continue
+        name = f"findings[{i}] ({f.get('id', '?')})"
+        _check_dependency_evidence(f, name, result)
         cvss = f.get("cvss")
         vector = cvss.get("vector") if isinstance(cvss, dict) else None
         if vector is None:
             continue
-        name = f"findings[{i}] ({f.get('id', '?')})"
         band = severity_of(vector)
         if band is None:
             result.error(f"{name}: the CVSS calculator can't score cvss.vector {vector!r}")

@@ -303,6 +303,10 @@ _JUDGED = frozenset(
 _SAFE = frozenset(
     {ImpactState.VERSION_NOT_IN_RANGE, ImpactState.NOT_OBSERVED, ImpactState.NOT_IMPORTED}
 )
+# A row classification that would make the match not affected, were the evidence settled.
+_ELIMINATING = frozenset(
+    {ImpactClassification.VERSION_NOT_IN_RANGE, ImpactClassification.NOT_IMPORTED}
+)
 # A row is its worst pin: the most exposed answer wins, safe ones only when every pin is safe.
 _ROW_RANK = {
     ImpactState.VERSION_NOT_IN_RANGE: 0,
@@ -2068,12 +2072,15 @@ class ExposureService:
             observed = _observed(found)
             if conflict is None:
                 conflict = disagreeing[0]
+            # filed though its row would eliminate it: the contract's marker says why it stands
+            standing = classification in _ELIMINATING and found is not None
             return MatchAdjudication(
                 dependency=dependency.model_copy(
                     update={
                         "classification": classification,
                         "evidence_level": evidence,
                         "impact_artifact": str(found.analysis.artifact_id) if found else None,
+                        "gap": ImpactState.UNDETERMINED if standing else None,
                     }
                 ),
                 aliases=aliases,
@@ -2225,11 +2232,10 @@ class ExposureService:
                 + (f" ({dependency.vulnerable_range})" if dependency.vulnerable_range else ""),
             )
         if found is None:
+            # no row, no classification (traust report-structure.md): the rationale says why
             return finding(
                 f"{version} is in the stated range and no impact analysis of this commit is "
-                "recorded: the manifest's likely_affected ceiling",
-                classification=ImpactClassification.LIKELY_AFFECTED,
-                evidence=evidence,
+                "recorded: run `impact analyze` for the commit",
             )
         classification = found.analysis.classification
         if classification == ImpactClassification.AFFECTED:

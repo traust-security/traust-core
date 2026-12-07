@@ -4,6 +4,7 @@ scans."""
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,11 @@ from tests.v1.services.reporting.documents import (
     write,
 )
 from traust_core.v1.services.reporting import ReportingService, ReportValidation
-from traust_core.v1.services.reporting.checks import cross_validate, cross_validate_vuln_findings
+from traust_core.v1.services.reporting.checks import (
+    SEVERITY_EVIDENCE_SINCE,
+    cross_validate,
+    cross_validate_vuln_findings,
+)
 
 Build = Callable[[], Doc]
 FAMILIES = [
@@ -40,15 +45,16 @@ def _errors(check: Callable[[Doc, ReportValidation], None], document: Doc) -> li
 
 def _evidence_errors(check: Callable[[Doc, ReportValidation], None], document: Doc) -> list[str]:
     """The severity-evidence errors only: a changed severity also unbalances the counts."""
-    marks = ("CVSS calculator", "precision_gates")
+    marks = ("CVSS calculator", "precision_gates", "dependency", "impact_artifact", "not_affected")
     return [e for e in _errors(check, document) if any(m in e for m in marks)]
 
 
 def _predate(document: Doc) -> None:
+    eve = (date.fromisoformat(SEVERITY_EVIDENCE_SINCE) - timedelta(days=1)).isoformat()
     if "scanned_at" in document:
-        document["scanned_at"] = "2026-12-07T23:59:00Z"
+        document["scanned_at"] = f"{eve}T23:59:00Z"
     else:
-        document["metadata"]["date"] = "2026-12-07"
+        document["metadata"]["date"] = eve
 
 
 @pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
@@ -119,3 +125,107 @@ def test_a_document_dated_before_the_rules_is_not_corrected(
     document["findings"][0]["severity"] = "low"
     del document["metadata"]["additional"]["precision_gates"]
     assert _evidence_errors(check, document) == []
+
+
+IMPACT_ARTIFACT = "0b0e6c2c-3f7e-4d0a-9d3c-7e1f2a4b5c6d"
+
+
+def _advisory(document: Doc, **dependency: Any) -> dict[str, Any]:
+    finding = document["findings"][0]
+    finding["advisory_backed"] = True
+    finding["dependency"] = {
+        "advisory": "CVE-2026-0001",
+        "module": "example.com/widget/lib",
+        "ecosystem": "go",
+        "installed_version": "v1.2.3",
+        "vulnerable_range": "< 1.2.4",
+        "classification": "affected",
+        "evidence_level": "symbol",
+        "impact_artifact": IMPACT_ARTIFACT,
+        **dependency,
+    }
+    finding["dependency"] = {k: v for k, v in finding["dependency"].items() if v is not None}
+    return finding
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+def test_an_advisory_backed_finding_with_its_evidence_passes(
+    build: Build, check: Any, name: str
+) -> None:
+    document = build()
+    _advisory(document)
+    assert _errors(check, document) == []
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+def test_an_advisory_backed_finding_without_its_dependency_is_an_error(
+    build: Build, check: Any, name: str
+) -> None:
+    document = build()
+    del _advisory(document)["dependency"]
+    [error] = _evidence_errors(check, document)
+    assert "advisory-backed finding carries finding.dependency" in error
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+@pytest.mark.parametrize("marker", [False, None])
+def test_a_finding_not_marked_advisory_backed_needs_no_dependency(
+    build: Build, check: Any, name: str, marker: bool | None
+) -> None:
+    # the marker decides, never the finding's prose: a code finding citing a CVE is not one
+    document = build()
+    finding = document["findings"][0]
+    finding["title"] = "Regression of the CVE-2026-0001 fix in the widget handler"
+    if marker is not None:
+        finding["advisory_backed"] = marker
+    assert _evidence_errors(check, document) == []
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+@pytest.mark.parametrize("classification", ["version_not_in_range", "not_imported"])
+def test_a_filed_finding_its_row_eliminates_belongs_in_not_affected(
+    build: Build, check: Any, name: str, classification: str
+) -> None:
+    document = build()
+    _advisory(document, classification=classification, evidence_level="manifest")
+    [error] = _evidence_errors(check, document)
+    assert f"classified '{classification}' belongs in not_affected" in error
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+def test_a_range_conflict_is_a_finding_not_an_error(build: Build, check: Any, name: str) -> None:
+    # D7: the sources' ranges disagree on the installed version; the adjudicator files it,
+    # marked undetermined, at the published score
+    document = build()
+    finding = _advisory(
+        document,
+        classification="version_not_in_range",
+        evidence_level="manifest",
+        gap="undetermined",
+    )
+    finding["description"] += (
+        " The sources disagree: one advisory's range (< 1.2.3) excludes v1.2.3, the other's "
+        "(< 1.2.4) includes it."
+    )
+    assert _errors(check, document) == []
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+@pytest.mark.parametrize("artifact", [None, "", "  "])
+@pytest.mark.parametrize("classification", ["affected", "likely_affected", "not_observed"])
+def test_a_classification_with_no_impact_artifact_is_an_error(
+    build: Build, check: Any, name: str, artifact: str | None, classification: str
+) -> None:
+    document = build()
+    _advisory(document, classification=classification, impact_artifact=artifact)
+    [error] = _evidence_errors(check, document)
+    assert f"classification '{classification}' has no impact_artifact" in error
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+def test_a_dependency_with_no_impact_row_names_no_classification(
+    build: Build, check: Any, name: str
+) -> None:
+    document = build()
+    _advisory(document, classification=None, evidence_level=None, impact_artifact=None)
+    assert _errors(check, document) == []

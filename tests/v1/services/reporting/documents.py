@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from traust_core.v1 import contracts
+from traust_core.v1.services.reporting.checks import SEVERITY_EVIDENCE_SINCE
 
 Doc = dict[str, Any]
 
@@ -616,7 +617,7 @@ PRECISION_GATES = {"crit_high_evaluated": 1, "fired": []}
 def severity_evidence_report() -> Doc:
     """`valid_report` dated from the severity-evidence rules, each severity its vector's band."""
     r = valid_report()
-    r["metadata"]["date"] = "2026-12-08"
+    r["metadata"]["date"] = SEVERITY_EVIDENCE_SINCE
     r["metadata"]["additional"] = {"precision_gates": dict(PRECISION_GATES)}
     r["findings"][0]["cvss"] = {"vector": HIGH_VECTOR}
     r["findings"][1]["cvss"] = {"vector": MEDIUM_VECTOR}
@@ -626,7 +627,7 @@ def severity_evidence_report() -> Doc:
 def severity_evidence_scan() -> Doc:
     """`valid_vuln_findings` dated from the severity-evidence rules."""
     v = valid_vuln_findings()
-    v["scanned_at"] = "2026-12-08T09:00:00Z"
+    v["scanned_at"] = f"{SEVERITY_EVIDENCE_SINCE}T09:00:00Z"
     v["metadata"]["additional"] = {"precision_gates": dict(PRECISION_GATES)}
     v["findings"][0]["cvss"] = {"vector": HIGH_VECTOR}
     v["review_surface_coverage"] = {

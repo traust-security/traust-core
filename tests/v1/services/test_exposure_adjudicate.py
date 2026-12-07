@@ -116,15 +116,18 @@ def test_not_observed_is_a_finding_for_triage_never_an_elimination(
     assert "D8a" in result.rationale
 
 
-def test_no_recorded_analysis_in_range_is_the_manifest_ceiling(
+def test_no_recorded_analysis_in_range_is_a_finding_with_no_classification(
     engine: Engine, tmp_path: Path
 ) -> None:
+    # no impact row, no classification: a classification always has its artifact behind it
     service, head = scanned(engine, tmp_path, AFFECTED)
     [result] = service.adjudicate(head, [match()]).results
     assert (result.outcome, result.unverified) == (MatchOutcome.FINDING, True)
-    assert result.dependency.classification is ImpactClassification.LIKELY_AFFECTED
-    assert result.dependency.evidence_level is DependencyEvidenceLevel.MANIFEST
+    assert result.dependency.classification is None
+    assert result.dependency.evidence_level is None
     assert result.dependency.impact_artifact is None
+    assert result.dependency.gap is None
+    assert "impact analyze" in result.rationale
 
 
 def test_a_recorded_out_of_range_analysis_is_not_affected(engine: Engine, tmp_path: Path) -> None:
@@ -170,6 +173,55 @@ def test_sources_disagreeing_on_the_range_are_cited_on_the_finding(
         (CVE, False),
         (GHSA, True),
     }
+
+
+def test_a_range_conflict_over_a_recorded_out_of_range_row_is_an_undetermined_finding(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # the row says out of range, one source still says affected (D7): filed, marked why
+    aliased = LODASH.model_copy(update={"aliases": (GHSA,)})
+    wider = AdvisoryRecord(
+        identifier=GHSA,
+        aliases=(CVE,),
+        source="ghsa",
+        affected=(
+            AffectedPackage(
+                ecosystem=Ecosystem.NPM,
+                name="lodash",
+                spans=(AffectedSpan(introduced=Version("0"), fixed=Version("4.17.22")),),
+            ),
+        ),
+    )
+    service, head = scanned(engine, tmp_path, FIXED, aliased, wider)
+    artifact = record(service, head, "4.17.21", l1_version_in_range=False)
+    [result] = service.adjudicate(head, [match("4.17.21")]).results
+    assert result.outcome is MatchOutcome.FINDING
+    assert result.range_conflict
+    assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
+    assert result.dependency.impact_artifact == str(artifact)
+    assert result.dependency.gap is ImpactState.UNDETERMINED
+
+
+def test_a_recorded_safe_verdict_on_an_in_range_pin_is_an_undetermined_finding(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # the manifest holds the pin in range; the row says not imported: undecided, never safe
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    artifact = record(service, head, "4.17.20", l1_depends_on=False)
+    [result] = service.adjudicate(head, [match()]).results
+    assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
+    assert result.dependency.classification is ImpactClassification.NOT_IMPORTED
+    assert result.dependency.impact_artifact == str(artifact)
+    assert result.dependency.gap is ImpactState.UNDETERMINED
+
+
+def test_an_eliminated_match_and_a_settled_finding_carry_no_gap(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head = scanned(engine, tmp_path, FIXED)
+    record(service, head, "4.17.21")
+    [eliminated] = service.adjudicate(head, [match("4.17.21")]).results
+    assert (eliminated.outcome, eliminated.dependency.gap) == (MatchOutcome.NOT_AFFECTED, None)
 
 
 def test_a_package_the_sbom_lacks_is_eliminated_only_on_a_recorded_not_imported(
@@ -300,6 +352,7 @@ def test_an_uncovered_other_ecosystem_keeps_an_out_of_range_pin_a_finding(
     [result] = service.adjudicate(head, [match("4.17.21")]).results
     assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
     assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
+    assert result.dependency.gap is ImpactState.UNDETERMINED  # filed, though its row is out
     assert "go" in result.rationale
 
 
@@ -439,7 +492,7 @@ def test_a_read_only_adjudication_keeps_nothing_and_still_reads_the_analyses(
 ) -> None:
     service, head = scanned(engine, tmp_path, AFFECTED)
     [result] = service.adjudicate(head, [match()], read_only=True).results
-    assert result.dependency.classification is ImpactClassification.LIKELY_AFFECTED
+    assert result.dependency.classification is None
     with SqlTraustUnitOfWork(engine) as uow:
         assert uow.advisories.find_by_identifier(CVE) is None  # looked up, never kept
     artifact = record(service, head, "4.17.20", govulncheck=ImpactGovulncheck.SYMBOL_REACHABLE)
