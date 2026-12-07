@@ -1209,7 +1209,9 @@ Prepublishing a legacy artifact does not authorize a new deprecated write.
 ### Native triage REST records
 
 `GET /v1/assessments/{assessment_id}/triage-input` returns the existing
-`TriageInput`, including native finding and occurrence bindings.
+`TriageInput`, including native finding and occurrence bindings. Each item's `stated` is its own
+report or scan row's `advisory_backed` and `dependency` block (with any `gap`), the row bound as
+recording identified it; `stated` is null when no row binds, so an absent gap is unknown.
 `POST /v1/assessments/{assessment_id}/triage-records` accepts strict
 `{"run_order_id": "<owned order UUID>", "lease_generation": 1, "payload": "<original UTF-8 JSON text>", "provenance": {...}}` and calls
 `FindingDecisions.record_triage`. Its `TriageRecordResult` always includes the

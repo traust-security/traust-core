@@ -535,3 +535,31 @@ def test_a_score_only_entry_keeps_its_own_score(context: Any, ref: UUID) -> None
     out = _scored_per_fingerprint([score_only, unprefixed, bare], [key, key, key])
     assert (out[0].cvss_vector, out[0].cvss_score) == (None, Decimal("5.0"))
     assert (out[2].cvss_vector, out[2].cvss_score) == ("AV:N/AC:L", None)
+
+
+def test_a_prepared_triage_item_carries_its_rows_advisory_evidence(context: Any, ref: UUID) -> None:
+    """Triage reads `dependency.gap` on a prepared item as on a report: the exposure finding's
+    row is bound as recording identified it, a code finding's row states no dependency."""
+    _store_advisory(context, "GHSA-m425-mq94-257g", "CVE-2023-44487")
+    undetermined = _dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")
+    undetermined["advisory_backed"] = True
+    undetermined["dependency"].update(
+        classification="version_not_in_range",
+        impact_artifact="0b0e6c2c-3f7e-4d0a-9d3c-7e1f2a4b5c6d",
+        gap="undetermined",
+    )
+    code = finding("CODE-1", "cmd/main.go", "12")
+    assessment = record(context, report(undetermined, code), ref, AssessmentKind.CONTAINER)
+    assert assessment.id is not None
+    items = context.services().findings.decisions.prepare(assessment.id).items
+    by_title = {i.finding.title: i.stated for i in items}
+    advisory = by_title[undetermined["title"]]
+    assert advisory is not None and advisory.advisory_backed is True
+    assert advisory.dependency is not None
+    assert (advisory.dependency.classification, advisory.dependency.gap) == (
+        "version_not_in_range",
+        "undetermined",
+    )
+    stated = by_title[code["title"]]
+    assert stated is not None  # the row is known: it states no advisory, so no gap
+    assert (stated.advisory_backed, stated.dependency) == (None, None)

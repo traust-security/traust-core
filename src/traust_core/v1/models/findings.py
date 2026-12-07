@@ -29,11 +29,13 @@ from traust_core.v1.models.vocabulary import (
     ActorKind,
     AliasMatchedBy,
     DecisionReason,
+    DependencyEvidenceLevel,
     DispositionAssurance,
     DispositionResolution,
     DivergenceReason,
     EvidenceGrade,
     FindingKind,
+    ImpactClassification,
     OwaspImpactBasis,
     OwaspLlmCategory,
     RestatementReason,
@@ -1713,13 +1715,41 @@ class SkillInput(Model):
     prepared_at: datetime
 
 
+class FindingDependency(Model):
+    """A report or scan row's `finding.dependency` block as its document states it."""
+
+    advisory: str
+    module: str
+    ecosystem: str | None = None
+    purl: str | None = None
+    vulnerable_range: str | None = None
+    fixed_version: str | None = None
+    installed_version: str | None = None
+    evidence_level: DependencyEvidenceLevel | None = None
+    classification: ImpactClassification | None = None
+    impact_artifact: str | None = None
+    # a filed match whose impact row would eliminate it: why it stands (contracts gap)
+    gap: Literal["undetermined"] | None = None
+
+
+class StatedAdvisory(Model):
+    """What the assessment's own row states of the finding's advisory: its `advisory_backed`
+    marker and `dependency` block (None: the row states it not)."""
+
+    advisory_backed: bool | None = None
+    dependency: FindingDependency | None = None
+
+
 class TriageItem(Model):
-    """One reported finding to judge: the finding, how this assessment reported it, and where."""
+    """One reported finding to judge: the finding, how this assessment reported it, and where.
+    `stated` is its row's advisory evidence; None when no row of the assessment's report or
+    scan is bound to the finding, so an absent gap is unknown, never known absent."""
 
     finding: Finding
     occurrence: Occurrence
     locations: tuple[Location, ...] = ()
     precedents: tuple[Precedent, ...] = ()
+    stated: StatedAdvisory | None = None
 
 
 class TriageInput(SkillInput):

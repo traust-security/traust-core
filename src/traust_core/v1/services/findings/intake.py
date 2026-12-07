@@ -16,7 +16,7 @@ from traust_core.v1.errors import (
     IntegrityError,
     ValidationError,
 )
-from traust_core.v1.models.artifacts import ReportArtifact
+from traust_core.v1.models.artifacts import ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentIntakeBindings
 from traust_core.v1.models.common import CodeHash, CodeSpan
 from traust_core.v1.models.cvss import cvss_computed_score
@@ -51,6 +51,7 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
+from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.identity import IdentityPolicy
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 from traust_core.v1.services.findings.review import request
@@ -58,7 +59,7 @@ from traust_core.v1.services.findings.taxonomy import TaxonomyPolicy
 from traust_core.v1.services.portfolio import Inventory
 
 if TYPE_CHECKING:
-    from traust_core.v1.services.exposure import AdvisoryCvssReader
+    from traust_core.v1.services.exposure import AdvisoryCvssReader, StoredAdvisories
     from traust_core.v1.services.ledger import LedgerService
 
 log = logging.getLogger(__name__)
@@ -282,13 +283,19 @@ class FindingIntake:
         return AssessmentIntakeBindings(findings=bound)
 
     def row_findings(
-        self, assessment: Assessment, doc: ReportArtifact, *, strict: bool = False
+        self,
+        assessment: Assessment,
+        doc: ReportArtifact | VulnFindingsArtifact,
+        *,
+        strict: bool = False,
+        advisories: StoredAdvisories | None = None,
     ) -> list[UUID | None]:
-        """Each report row's admitted finding, in row order (None for a row that identifies
-        none): the per-row binding a reader uses to pick a finding's own row even when two
-        rows share a label. `strict` refuses an admitted finding no row covers. The
-        repository and its retained claim identities are read once for the whole report,
-        not once per row."""
+        """Each report or scan row's admitted finding, in row order (None for a row that
+        identifies none): the per-row binding a reader uses to pick a finding's own row even
+        when two rows share a label. With `advisories`, a row naming a stored advisory is
+        identified by its exposure, as recording identified it (`with_exposures`). `strict`
+        refuses an admitted finding no row covers. The repository and its retained claim
+        identities are read once for the whole document, not once per row."""
         assert assessment.id is not None
         with self._uow as uow:
             _, repository = self._inventory.resolve(assessment.repository_ref_id)
@@ -297,7 +304,12 @@ class FindingIntake:
             admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)}
             identities, _ = self._claimed_identities(uow, repository_id)
             rows: list[UUID | None] = []
-            for candidate in FindingCandidate.of_report(doc.findings, repository_id):
+            stated = (
+                FindingCandidate.of_report(doc.findings, repository_id)
+                if isinstance(doc, ReportArtifact)
+                else FindingCandidate.of_scan(doc.findings, repository_id)
+            )
+            for candidate in with_exposures(doc, stated, advisories):
                 fingerprint = self._fingerprint(
                     repository, self._validate(candidate), "intake binding"
                 )

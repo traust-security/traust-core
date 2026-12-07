@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -17,6 +18,7 @@ from traust_core.v1.errors import (
     ForbiddenError,
     IntegrityError,
     NotFoundError,
+    TraustError,
     ValidationError,
 )
 from traust_core.v1.models.artifacts import (
@@ -27,6 +29,7 @@ from traust_core.v1.models.artifacts import (
     ThreatModelArtifact,
     TriageArtifact,
     ValidationArtifact,
+    VulnFindingsArtifact,
 )
 from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
@@ -46,12 +49,14 @@ from traust_core.v1.models.findings import (
     Disposition,
     Finding,
     FindingContext,
+    FindingDependency,
     FindingExternalRef,
     Label,
     Location,
     RecordDecision,
     Restatement,
     ReviewItem,
+    StatedAdvisory,
     StatementKey,
     TriageInput,
     TriageItem,
@@ -111,11 +116,18 @@ from traust_core.v1.services.validation import (
 )
 
 if TYPE_CHECKING:
-    from traust_core.v1.services.exposure import AdvisoryCvssReader
+    from traust_core.v1.services.exposure import AdvisoryCvssReader, StoredAdvisories
+    from traust_core.v1.services.findings.intake import FindingIntake
     from traust_core.v1.services.operations import OpsService
 
 
 log = logging.getLogger(__name__)
+
+# the documents whose rows state an advisory's `finding.dependency` (traust-contracts#190)
+_STATED_DOCUMENTS = {
+    ReportArtifact.schema: ReportArtifact,
+    VulnFindingsArtifact.schema: VulnFindingsArtifact,
+}
 
 _CLASSIFIERS = {
     "validity": "validity",
@@ -158,9 +170,13 @@ class FindingDecisions:
         hosts: Collection[str] = DEFAULT_FORGE_HOSTS,
         recording: OpsService | None = None,
         cvss: AdvisoryCvssReader | None = None,
+        intake: FindingIntake | None = None,
+        advisories: StoredAdvisories | None = None,
     ) -> None:
         self._uow = uow
         self._cvss = cvss
+        self._intake = intake  # binds a prepared item to its row (`_stated`)
+        self._advisories = advisories
         self._inventory = Inventory(uow)
         self._log = AssessmentLog(uow)
         self._records = FindingRecords(uow)
@@ -532,6 +548,7 @@ class FindingDecisions:
         precedents = self._precedents.for_findings(
             {o.finding_id: where[o.id] for o in occurrences}, PRECEDENTS_PER_FINDING
         )
+        stated = self._stated(assessment)
         return TriageInput(
             subject=subject,
             findings=FindingContext(),
@@ -543,10 +560,44 @@ class FindingDecisions:
                     occurrence=o,
                     locations=tuple(where[o.id]),
                     precedents=tuple(precedents.get(o.finding_id, ())),
+                    stated=stated.get(o.finding_id),
                 )
                 for o in occurrences
             ),
         )
+
+    def _stated(self, assessment: Assessment) -> dict[UUID, StatedAdvisory]:
+        """Each admitted finding's advisory evidence as its own row of the assessment's report or
+        scan states it, the row bound as recording identified it. A finding no row binds (or
+        a document that can't be bound) is left out: unknown, never "no gap"."""
+        if self._intake is None:
+            return {}
+        stated: dict[UUID, StatedAdvisory] = {}
+        for _, artifact in self._log.documents([assessment], list(_STATED_DOCUMENTS)):
+            doc = _STATED_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
+            try:
+                rows = self._intake.row_findings(assessment, doc, advisories=self._advisories)
+            except TraustError:
+                log.warning(
+                    "assessment %s: artifact %s cannot be bound to its findings",
+                    assessment.id,
+                    artifact.id,
+                    exc_info=True,
+                )
+                continue
+            for row, finding_id in zip(json.loads(doc.payload)["findings"], rows, strict=True):
+                if finding_id is not None:
+                    dependency = row.get("dependency")
+                    stated.setdefault(
+                        finding_id,
+                        StatedAdvisory(
+                            advisory_backed=row.get("advisory_backed"),
+                            dependency=FindingDependency.model_validate(dependency)
+                            if dependency is not None
+                            else None,
+                        ),
+                    )
+        return stated
 
     def check(self, doc: TriageArtifact, checkout: Path) -> LintReport:
         """Lint the triage against the target checkout: after the votes, before `record`."""

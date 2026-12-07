@@ -1109,6 +1109,8 @@ class Context:
             hosts=hosts,
             recording=ops,
             cvss=cvss,
+            intake=intake,
+            advisories=StoredAdvisories(uow),
         )
         views = FindingViewQuery(rating, self.object_store, cvss)
         findings = FindingService(
