@@ -278,6 +278,16 @@ def fixture_target(rule: Path, fixture: Path, staged_rule: Path) -> Path:
 
 
 _CLAUSE_LIST_KEYS = ("patterns", "pattern-either")
+_CLAUSE_CONTAINER_KEYS = (
+    "patterns",
+    "pattern-either",
+    "pattern-sources",
+    "pattern-sinks",
+    "pattern-sanitizers",
+    "pattern-propagators",
+    "metavariable-pattern",
+)
+_REGEX_LEAF_KEYS = frozenset({"pattern-regex", "pattern-not-regex"})
 _CLAUSE_LEAF_KEYS = frozenset(
     {
         "pattern",
@@ -293,20 +303,58 @@ _CONTRADICTIONS = (
     ("pattern-inside", "pattern-not-inside"),
     ("pattern-regex", "pattern-not-regex"),
 )
+_MAX_LINT_NODES = 10_000
+
+
+def _check_structure_bounds(rule: Mapping[str, object], rule_id: str) -> str | None:
+    active: set[int] = set()
+    visited: set[int] = set()
+    stack: list[tuple[object, bool]] = [(rule, False)]
+    steps = 0
+    while stack:
+        node, exiting = stack.pop()
+        if not isinstance(node, (dict, list)):
+            continue
+        node_id = id(node)
+        if exiting:
+            active.discard(node_id)
+            visited.add(node_id)
+            continue
+        if node_id in active:
+            return f"{rule_id} contains cyclic rule structure"
+        if node_id in visited:
+            continue
+        steps += 1
+        if steps > _MAX_LINT_NODES:
+            return f"{rule_id} exceeds rule lint traversal limit"
+        active.add(node_id)
+        stack.append((node, True))
+        children = node.values() if isinstance(node, dict) else node
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, False))
+    return None
 
 
 def _lint_rule(rule: Mapping[str, object], rule_id: str) -> list[str]:
+    if bound_issue := _check_structure_bounds(rule, rule_id):
+        return [bound_issue]
     issues: list[str] = []
     message = rule.get("message")
     if isinstance(message, str) and not message.strip():
         issues.append(f"{rule_id} has an empty message")
+    visited: set[int] = set()
     pending: list[object] = [rule]
     while pending:
         node = pending.pop()
+        if not isinstance(node, (dict, list)):
+            continue
+        node_id = id(node)
+        if node_id in visited:
+            continue
+        visited.add(node_id)
         if isinstance(node, list):
             pending.extend(node)
-            continue
-        if not isinstance(node, dict):
             continue
         for list_key in _CLAUSE_LIST_KEYS:
             items = node.get(list_key)
@@ -319,7 +367,7 @@ def _lint_rule(rule: Mapping[str, object], rule_id: str) -> list[str]:
                     continue
                 key, value = next(iter(item.items()))
                 if key in _CLAUSE_LEAF_KEYS and isinstance(value, str):
-                    normalized = value.strip()
+                    normalized = value if key in _REGEX_LEAF_KEYS else value.strip()
                     pair = (key, normalized)
                     if pair in seen:
                         issues.append(f"{rule_id} contains duplicate pattern clauses")
@@ -329,9 +377,10 @@ def _lint_rule(rule: Mapping[str, object], rule_id: str) -> list[str]:
                 for pos, neg in _CONTRADICTIONS:
                     if by_key.get(pos, set()) & by_key.get(neg, set()):
                         issues.append(f"{rule_id} contains contradictory pattern clauses")
-        for value in node.values():
-            if isinstance(value, (dict, list)):
-                pending.append(value)
+        for key in _CLAUSE_CONTAINER_KEYS:
+            child = node.get(key)
+            if isinstance(child, (dict, list)):
+                pending.append(child)
     return list(dict.fromkeys(issues))
 
 

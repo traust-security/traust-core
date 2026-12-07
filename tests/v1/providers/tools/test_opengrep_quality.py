@@ -1110,3 +1110,129 @@ def test_real_offline_validation_rejects_syntactically_valid_rule_with_duplicate
         assert not checked.report.passed
         assert "duplicate pattern clauses" in checked.report.checks[0].detail
         assert not checked.report.checks[1].passed
+
+
+def test_offline_validation_rejects_cyclic_yaml_alias_without_hanging(tmp_path: Path) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    rule = source / "cyclic.yaml"
+    rule.write_text(
+        "rules:\n"
+        "  - id: cyclic-rule\n"
+        "    languages: [python]\n"
+        "    severity: ERROR\n"
+        "    message: Unsafe call\n"
+        "    metadata: &loop\n"
+        "      - *loop\n"
+        "    pattern: dangerous($X)\n",
+        encoding="utf-8",
+    )
+    rule.with_suffix(".py").write_text(
+        "# ruleid: cyclic-rule\ndangerous(value)\n# ok: cyclic-rule\nsafe(value)\n",
+        encoding="utf-8",
+    )
+    runner = NativeRunner()
+    with checked_rules([rule], runner, load=yaml_documents, offline=True) as checked:
+        assert not checked.report.passed
+        assert "cyclic rule structure" in checked.report.checks[0].detail
+        assert not checked.report.checks[1].passed
+    assert not any(call[1] == "test" for call in runner.calls)
+
+
+def test_offline_validation_preserves_regex_whitespace_and_ignores_metadata_patterns(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    regex_rule = source / "regex.yaml"
+    regex_rule.write_text(
+        "rules:\n"
+        "  - id: regex-space-rule\n"
+        "    languages: [python]\n"
+        "    severity: ERROR\n"
+        "    message: Match exact token\n"
+        "    patterns:\n"
+        '      - pattern-regex: "^foo"\n'
+        '      - pattern-not-regex: " ^foo"\n',
+        encoding="utf-8",
+    )
+    regex_rule.with_suffix(".py").write_text(
+        "# ruleid: regex-space-rule\nfoo = 1\n# ok: regex-space-rule\nbar = 1\n",
+        encoding="utf-8",
+    )
+
+    meta_rule = source / "meta.yaml"
+    meta_rule.write_text(
+        "rules:\n"
+        "  - id: meta-patterns-rule\n"
+        "    languages: [python]\n"
+        "    severity: ERROR\n"
+        "    message: Unsafe call\n"
+        "    metadata:\n"
+        "      patterns:\n"
+        "        - pattern: foo($X)\n"
+        "        - pattern-not: foo($X)\n"
+        "        - pattern: foo($X)\n"
+        "    pattern: dangerous($X)\n",
+        encoding="utf-8",
+    )
+    meta_rule.with_suffix(".py").write_text(
+        "# ruleid: meta-patterns-rule\ndangerous(value)\n# ok: meta-patterns-rule\nsafe(value)\n",
+        encoding="utf-8",
+    )
+
+    runner = NativeRunner()
+    with checked_rules(
+        [regex_rule, meta_rule], runner, load=yaml_documents, offline=True
+    ) as checked:
+        assert checked.report.passed
+        assert checked.report.checks[0].detail == quality.OFFLINE_VALIDATE_DETAIL
+
+
+@pytest.mark.skipif(not shutil.which("opengrep"), reason="real Opengrep integration")
+def test_real_offline_validation_accepts_regex_space_and_metadata_patterns(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    regex_rule = source / "regex.yaml"
+    regex_rule.write_text(
+        "rules:\n"
+        "  - id: regex-space-rule\n"
+        "    languages: [python]\n"
+        "    severity: ERROR\n"
+        "    message: Match token without leading space\n"
+        "    patterns:\n"
+        '      - pattern-regex: "^foo"\n'
+        '      - pattern-not-regex: " ^foo"\n',
+        encoding="utf-8",
+    )
+    regex_rule.with_suffix(".py").write_text(
+        "# ruleid: regex-space-rule\nfoo = 1\n# ok: regex-space-rule\nbar = 1\n",
+        encoding="utf-8",
+    )
+
+    meta_rule = source / "meta.yaml"
+    meta_rule.write_text(
+        "rules:\n"
+        "  - id: meta-patterns-rule\n"
+        "    languages: [python]\n"
+        "    severity: ERROR\n"
+        "    message: Unsafe call\n"
+        "    metadata:\n"
+        "      patterns:\n"
+        "        - pattern: foo($X)\n"
+        "        - pattern-not: foo($X)\n"
+        "    pattern: dangerous($X)\n",
+        encoding="utf-8",
+    )
+    meta_rule.with_suffix(".py").write_text(
+        "# ruleid: meta-patterns-rule\ndangerous(value)\n# ok: meta-patterns-rule\nsafe(value)\n",
+        encoding="utf-8",
+    )
+
+    with checked_rules(
+        [regex_rule, meta_rule], ProcessRunner(["opengrep"]), load=yaml_documents, offline=True
+    ) as checked:
+        assert checked.report.passed
+        assert checked.report.checks[0].detail == quality.OFFLINE_VALIDATE_DETAIL
