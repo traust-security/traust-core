@@ -8,7 +8,7 @@ import os
 import re
 import tomllib
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -804,7 +804,9 @@ def scan(repo: Path, advisories: OsvAdvisoryLookup, clock: Clock) -> AdapterResu
 def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
     """The candidates this module writes (`scan_api`, `parse_output`, and `osv_sbom`'s alike)
     as scanner matches: a locked or SBOM-read version is a match; a declared floor, a deps.dev
-    resolution or an unreadable candidate is a `dependency_audit` lead, never dropped (D7)."""
+    resolution or an unreadable candidate is a `dependency_audit` lead, never dropped (D7). A
+    run that scanned nothing (`status: failed`) is refused: its empty list is a coverage gap."""
+    _refuse_unscanned(doc)
     return split_candidates(
         [
             scanner_candidate(
@@ -819,3 +821,18 @@ def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLe
             for c in listed(doc, "candidates", "OSV pre-scan")
         ]
     )
+
+
+def _refuse_unscanned(doc: ScanOutput) -> None:
+    """Core's body states its run in `provenance`; `traust adapters osv` writes it as `metadata`."""
+    if not isinstance(doc, Mapping):
+        return
+    for key in ("provenance", "metadata"):
+        run = doc.get(key)
+        if isinstance(run, Mapping) and run.get("status") == "failed":
+            failure = run.get("failure")
+            why = failure.get("status") if isinstance(failure, Mapping) else None
+            raise ValidationError(
+                f"OSV pre-scan output: the run did not scan (failed: {why or 'unknown'}), so its "
+                "empty candidates are not a clean scan; record a coverage gap instead"
+            )

@@ -602,9 +602,15 @@ def test_osv_scanner_offline_forwards_local_db_cache_env(
     assert body["candidates"] == []
 
 
-def test_osv_scanner_exit_128_no_packages_without_json_is_empty_complete(
-    tmp_path: Path, bindir: Path
+@pytest.mark.parametrize("stdout", ["", '{"results": []}'])
+def test_a_lockfile_less_checkout_with_no_package_source_is_not_covered_never_clean(
+    tmp_path: Path, bindir: Path, stdout: str
 ) -> None:
+    checkout = tmp_path / "pkg"
+    checkout.mkdir()
+    (checkout / "pyproject.toml").write_text(
+        '[project]\nname = "pkg"\nversion = "0.1"\ndependencies = ["requests>=2"]\n'
+    )
     fake(
         bindir,
         "osv-scanner",
@@ -612,12 +618,19 @@ def test_osv_scanner_exit_128_no_packages_without_json_is_empty_complete(
         "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
         "if args[:2] != ['scan', 'source']:\n"
         "    print('unexpected v1 fallback', file=sys.stderr); sys.exit(2)\n"
+        f"print({stdout!r})\n"
         "print('No package sources found, --help for usage information.', file=sys.stderr)\n"
         "sys.exit(128)\n",
     )
-    body = reports.osv_report(context(tmp_path), tmp_path, scanner="osv-scanner", timeout=60)
-    assert body["provenance"]["status"] == "complete"
-    assert body["candidates"] == []
+    body = reports.osv_report(context(tmp_path), checkout, scanner="osv-scanner", timeout=60)
+    prov = body["provenance"]
+    assert prov["status"] == "failed" and body["candidates"] == []
+    assert prov["failure"]["status"] == "coverage_unknown"
+    assert "no package source" in prov["failure"]["detail"]
+    assert "No package sources found" in prov["failure"]["detail"]
+    assert reports.OSV_AIR_GAPPED_HELP not in prov["failure"]["detail"]
+    assert prov["tool_version"] == "osv-scanner version: 2.7.0"
+    assert prov["invocation"].split()[:3] == ["osv-scanner", "scan", "source"]
 
 
 @pytest.mark.parametrize(

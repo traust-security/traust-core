@@ -174,3 +174,35 @@ def test_an_output_without_its_list_is_refused_never_read_as_clean(doc: dict) ->
         read_matches(osv=doc)
     with pytest.raises(ValidationError, match="no matches list"):
         read_matches(grype={k: v for k, v in doc.items() if k != "candidates"})
+
+
+@pytest.mark.parametrize("key", ["provenance", "metadata"])
+def test_an_osv_run_that_scanned_nothing_is_refused_never_read_as_no_matches(key: str) -> None:
+    failed = {
+        key: {
+            "source": "osv-scanner",
+            "status": "failed",
+            "failure": {"status": "coverage_unknown", "detail": "no package source (exit 128)"},
+        },
+        "candidates": [],
+    }
+    with pytest.raises(ValidationError, match=r"did not scan \(failed: coverage_unknown\)"):
+        read_matches(osv=failed)
+
+
+@pytest.mark.parametrize("status", ["complete", "degraded"])
+def test_an_osv_run_that_scanned_keeps_its_candidates_whatever_its_coverage(status: str) -> None:
+    doc = {
+        "metadata": {"status": status},
+        "candidates": [
+            {
+                "osv_id": "GHSA-a",
+                "ecosystem": "npm",
+                "package": "lodash",
+                "found_version": "4.17.20",
+                "version_basis": "locked",
+            }
+        ],
+    }
+    [match], leads = read_matches(osv=doc)
+    assert match.module == "lodash" and leads == []

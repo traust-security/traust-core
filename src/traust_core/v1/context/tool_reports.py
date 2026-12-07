@@ -20,6 +20,7 @@ from traust_core.v1.context.tools import (
     yara_engine,
 )
 from traust_core.v1.errors import ConfigError, TraustError, ValidationError
+from traust_core.v1.models.dependencies import ImpactState
 from traust_core.v1.models.rule_mining import RuleQualityReport
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner, ProcessTimeout
@@ -47,9 +48,10 @@ if TYPE_CHECKING:
 
 Doc = dict[str, Any]
 HEAD_SECONDS = 15.0
-# osv-scanner exits 0 (no vulnerabilities), 1 (found) or 128 (no packages); anything else is an
-# error even with JSON: a missing offline database exits 127 with a clean-looking result.
-OSV_SCANNER_OK_EXITS = (0, 1, osv.OSV_SCANNER_NO_PACKAGES_EXIT)
+# osv-scanner exits 0 (no vulnerabilities) or 1 (found); 128 (no package sources) scanned nothing
+# (`_not_scanned`); anything else is an error even with JSON: a missing offline database exits 127
+# with a clean-looking result.
+OSV_SCANNER_OK_EXITS = (0, 1)
 # Env vars osv-scanner reads to locate an adopter-provided offline OSV database.
 OSV_SCANNER_KEEP_ENV = ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME")
 OSV_AIR_GAPPED_HELP = (
@@ -272,7 +274,9 @@ def osv_report(
 
     def run() -> Doc:
         done, invocation = osv.run_scanner(process, scanner, repo, timeout, freeze=freeze)
-        scan = _scanner_json(done, json_first=True, allow_empty_no_packages=True)
+        if done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT:
+            return _not_scanned(done, invocation, osv.scanner_version(process, scanner) or "")
+        scan = _scanner_json(done, json_first=True)
         return {
             "provenance": {
                 "source": "osv-scanner",
@@ -318,9 +322,10 @@ def osv_sbom_report(
                     "invocation": invocation,
                     "status": "complete",
                 },
-                "candidates": osv_sbom.parse_offline(
-                    _scanner_json(done, allow_empty_no_packages=not packages), packages
-                ),
+                # an SBOM with no language package to look up is covered by the SBOM itself
+                "candidates": []
+                if not packages and done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT
+                else osv_sbom.parse_offline(_scanner_json(done), packages),
             }
 
         body = _offline(scanner, run)
@@ -385,39 +390,41 @@ def _offline(scanner: str, run: Callable[[], Doc]) -> Doc:
         return _failed_body(f"{e} — {OSV_AIR_GAPPED_HELP}")
 
 
-def _failed_body(detail: str) -> Doc:
+def _failed_body(detail: str, status: str = "error") -> Doc:
     return {
         "provenance": {
             "source": "osv-scanner",
             "status": "failed",
-            "failure": {"status": "error", "detail": detail},
+            "failure": {"status": status, "detail": detail},
         },
         "candidates": [],
     }
 
 
-def _scanner_json(
-    done: ProcessResult,
-    *,
-    json_first: bool = False,
-    allow_empty_no_packages: bool = False,
-) -> Doc:
+def _not_scanned(done: ProcessResult, invocation: str, tool_version: str) -> Doc:
+    """osv-scanner found no package source (exit 128): nothing was scanned, so the checkout's
+    dependencies are a coverage gap, never zero advisories."""
+    stderr = done.stderr.decode(errors="replace").strip()
+    body = _failed_body(
+        "osv-scanner found no package source it can scan (exit 128), so no dependency was "
+        "checked: a checkout without a lockfile needs one, an SBOM or a build to establish its "
+        f"installed versions. {stderr[-500:]}".strip(),
+        ImpactState.COVERAGE_UNKNOWN.value,
+    )
+    body["provenance"].update(tool_version=tool_version, invocation=invocation)
+    return body
+
+
+def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:
     stdout = done.stdout.decode(errors="replace")
     stderr = done.stderr.decode(errors="replace")
-    if (
-        allow_empty_no_packages
-        and done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT
-        and not stdout.strip()
-    ):
-        return {"results": []}
     printed_json = stdout.strip().startswith("{")
     if json_first and not printed_json:
         raise RuntimeError(
             f"osv-scanner produced no JSON (exit {done.returncode}):\n"
             f"{(stderr or stdout).strip()[:2000]}"
         )
-    ok_exits = OSV_SCANNER_OK_EXITS if allow_empty_no_packages else (0, 1)
-    if done.returncode not in ok_exits or not printed_json:
+    if done.returncode not in OSV_SCANNER_OK_EXITS or not printed_json:
         errors = [ln for ln in stderr.splitlines() if "rror" in ln or "unable" in ln]
         raise RuntimeError(
             f"osv-scanner failed (exit {done.returncode}): "
