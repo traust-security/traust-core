@@ -14,8 +14,9 @@ from tests.v1.models.test_elf_formats import elf
 from tests.v1.providers.tools.opengrep_fixtures import write_rule
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context import tool_reports as reports
-from traust_core.v1.context.config import Locations
+from traust_core.v1.context.config import FeedsConfig, Locations
 from traust_core.v1.errors import ConfigError, ValidationError
+from traust_core.v1.models.rule_mining import RuleFile, SweepRepo
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.tools import osv, osv_sbom
 from traust_core.v1.providers.tools.toolchain import ToolCheck
@@ -809,3 +810,53 @@ def test_the_toolchain_doctors_doors() -> None:
     assert reports.populatable_tools() == {"grype"}
     assert reports.toolchain_failures([missing, ready]) == ["gitleaks: not found on PATH"]
     assert reports.tool_stamp(ready) == "opengrep 1.25.0"
+
+
+def test_air_gapped_config_validates_opengrep_rules_offline(tmp_path: Path, bindir: Path) -> None:
+    fake(
+        bindir,
+        "opengrep",
+        "if args and args[0] == 'validate':\n"
+        "    sys.stderr.write('offline: semgrep.dev unreachable\\n')\n"
+        "    sys.exit(2)\n"
+        + OPENGREP.replace(
+            '[{"level": "warn", "type": "Syntax", "message": "skipped", "path": "x.go"}]',
+            "[]",
+        ),
+    )
+    ctx = Context(
+        Config(
+            home=tmp_path / "store",
+            feeds=FeedsConfig(osv_access="air-gapped"),
+        ),
+        clock=FixedClock(NOW),
+    )
+    ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
+    baseline = pack(tmp_path)
+    ctx.register_rule_pack(baseline)
+    canaries = tmp_path / "canaries"
+    canaries.mkdir()
+    ctx.register_detection_quality("1.0", canaries, tmp_path / "canary-repos")
+    repo = checkout(tmp_path, {"main.go": "package main\n"})
+
+    quality_report = reports.opengrep_quality_report(ctx, [baseline])
+    assert quality_report.passed
+
+    scan_report = reports.opengrep_report(ctx, repo, [])
+    assert scan_report["outcome"] == "succeeded"
+
+    source = write_rule(tmp_path / "proposed", "proposed-rule")
+    intake = reports.intake_opengrep_rules(ctx, [str(source)], tmp_path / "accepted")
+    assert intake["admitted"] is True
+
+    adapter_artifact = ctx.tools.get("opengrep").scan(repo)
+    assert len(adapter_artifact.findings) == 1
+
+    assert ctx.rule_sweeper is not None
+    swept = ctx.rule_sweeper.scan(
+        SweepRepo(slug="demo", url=f"dir:{repo}"),
+        RuleFile(path=baseline / "go" / "weak-hash.yaml", ids=("weak-hash",), unauthored=False),
+        "opengrep",
+        30,
+    )
+    assert swept.error is None

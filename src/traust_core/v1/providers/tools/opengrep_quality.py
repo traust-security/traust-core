@@ -177,6 +177,11 @@ class _Tests(Dto):
     fixtest_results: dict[str, JsonValue]
 
 
+class _DryRun(Dto):
+    errors: tuple[JsonValue, ...]
+    skipped_rules: tuple[JsonValue, ...] = ()
+
+
 @dataclass(frozen=True, slots=True)
 class CheckedRules:
     configs: tuple[Path, ...]
@@ -272,12 +277,121 @@ def fixture_target(rule: Path, fixture: Path, staged_rule: Path) -> Path:
     return staged_rule.with_name(staged_rule.stem + fixture.name[len(rule.stem) :])
 
 
+_CLAUSE_LIST_KEYS = ("patterns", "pattern-either")
+_CLAUSE_CONTAINER_KEYS = (
+    "patterns",
+    "pattern-either",
+    "pattern-sources",
+    "pattern-sinks",
+    "pattern-sanitizers",
+    "pattern-propagators",
+    "metavariable-pattern",
+)
+_REGEX_LEAF_KEYS = frozenset({"pattern-regex", "pattern-not-regex"})
+_CLAUSE_LEAF_KEYS = frozenset(
+    {
+        "pattern",
+        "pattern-not",
+        "pattern-inside",
+        "pattern-not-inside",
+        "pattern-regex",
+        "pattern-not-regex",
+    }
+)
+_CONTRADICTIONS = (
+    ("pattern", "pattern-not"),
+    ("pattern-inside", "pattern-not-inside"),
+    ("pattern-regex", "pattern-not-regex"),
+)
+_MAX_LINT_NODES = 10_000
+
+
+def _check_structure_bounds(rule: Mapping[str, object], rule_id: str) -> str | None:
+    active: set[int] = set()
+    visited: set[int] = set()
+    stack: list[tuple[object, bool]] = [(rule, False)]
+    steps = 0
+    while stack:
+        node, exiting = stack.pop()
+        if not isinstance(node, (dict, list)):
+            continue
+        node_id = id(node)
+        if exiting:
+            active.discard(node_id)
+            visited.add(node_id)
+            continue
+        if node_id in active:
+            return f"{rule_id} contains cyclic rule structure"
+        if node_id in visited:
+            continue
+        steps += 1
+        if steps > _MAX_LINT_NODES:
+            return f"{rule_id} exceeds rule lint traversal limit"
+        active.add(node_id)
+        stack.append((node, True))
+        children = node.values() if isinstance(node, dict) else node
+        for child in children:
+            if isinstance(child, (dict, list)):
+                stack.append((child, False))
+    return None
+
+
+def _lint_rule(rule: Mapping[str, object], rule_id: str) -> list[str]:
+    if bound_issue := _check_structure_bounds(rule, rule_id):
+        return [bound_issue]
+    issues: list[str] = []
+    message = rule.get("message")
+    if isinstance(message, str) and not message.strip():
+        issues.append(f"{rule_id} has an empty message")
+    visited: set[int] = set()
+    pending: list[object] = [rule]
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, (dict, list)):
+            continue
+        node_id = id(node)
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+        if isinstance(node, list):
+            pending.extend(node)
+            continue
+        for list_key in _CLAUSE_LIST_KEYS:
+            items = node.get(list_key)
+            if not isinstance(items, list):
+                continue
+            seen: set[tuple[str, str]] = set()
+            by_key: dict[str, set[str]] = {}
+            for item in items:
+                if not isinstance(item, dict) or len(item) != 1:
+                    continue
+                key, value = next(iter(item.items()))
+                if key in _CLAUSE_LEAF_KEYS and isinstance(value, str):
+                    normalized = value if key in _REGEX_LEAF_KEYS else value.strip()
+                    pair = (key, normalized)
+                    if pair in seen:
+                        issues.append(f"{rule_id} contains duplicate pattern clauses")
+                    seen.add(pair)
+                    by_key.setdefault(key, set()).add(normalized)
+            if list_key == "patterns":
+                for pos, neg in _CONTRADICTIONS:
+                    if by_key.get(pos, set()) & by_key.get(neg, set()):
+                        issues.append(f"{rule_id} contains contradictory pattern clauses")
+        for key in _CLAUSE_CONTAINER_KEYS:
+            child = node.get(key)
+            if isinstance(child, (dict, list)):
+                pending.append(child)
+    return list(dict.fromkeys(issues))
+
+
 def _snapshot(
     sources: Sequence[Path],
     root: Path,
     examples: Mapping[str, str] | None,
     load: YamlLoader,
     budget: SourceBudget,
+    *,
+    offline: bool = False,
 ) -> tuple[tuple[Path, ...], tuple[str, ...], dict[Path, str], list[str]]:
     configs, rules, problems = [], [], []
     fixtures: dict[Path, str] = {}
@@ -332,6 +446,8 @@ def _snapshot(
                 rules.append(rule_id)
                 if str(rule.get("pattern", "")).strip().startswith("TODO"):
                     problems.append(f"{rule_id} is an unauthored skeleton")
+                if offline:
+                    problems.extend(_lint_rule(rule, rule_id))
             for fixture in fixture_files(path, budget=budget):
                 staged = fixture_target(path, fixture, destination)
                 text = read_rule_text(fixture, boundary, budget=budget)
@@ -371,27 +487,80 @@ def _process_failure(error: ServiceError | ValidationError) -> str:
     return "native process could not complete"
 
 
+OFFLINE_VALIDATE_DETAIL = "offline validation (dry-run + local rule lints)"
+_VALIDATE_CONFIG_CHUNK = 256
+
+
+def _offline_validate_batches(root: Path, configs: Sequence[Path]) -> list[tuple[str, ...]]:
+    directories, ordinary = [], []
+    for config in configs:
+        (directories if config.with_suffix("").is_dir() else ordinary).append(config)
+    targets: list[str] = []
+    if ordinary:
+        targets.append(str(root / "ordinary"))
+    targets.extend(str(config) for config in directories)
+    return [
+        tuple(targets[i : i + _VALIDATE_CONFIG_CHUNK])
+        for i in range(0, len(targets), _VALIDATE_CONFIG_CHUNK)
+    ]
+
+
 def _validate(
     root: Path,
+    configs: Sequence[Path],
     runner: ProcessRunner,
     binary: str,
     timeout: int,
     problems: Sequence[str],
     budget: NativeBudget | None,
+    *,
+    offline: bool = False,
 ) -> ProposalCheck:
     issues = list(problems)
     try:
-        result = _run(runner, [binary, "validate", str(root)], timeout, budget)
-        output = (result.stdout + result.stderr).decode(errors="replace")
-        if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
-            issues.append(f"native validate exited {result.returncode} or reported errors")
+        if offline:
+            batches = _offline_validate_batches(root, configs)
+            if batches:
+                empty = root / "empty"
+                empty.mkdir(exist_ok=True)
+            for batch in batches:
+                argv = [
+                    binary,
+                    "scan",
+                    "--dryrun",
+                    "--strict",
+                    "--no-git-ignore",
+                    "--json",
+                    "--quiet",
+                    *(arg for target in batch for arg in ("--config", target)),
+                    "--",
+                    str(empty),
+                ]
+                result = _run(runner, argv, timeout, budget)
+                output = (result.stdout + result.stderr).decode(errors="replace")
+                if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
+                    issues.append(f"native validate exited {result.returncode} or reported errors")
+                    break
+                dryrun = _DryRun.model_validate_json(result.stdout)
+                if dryrun.errors:
+                    issues.append("native validate reported errors")
+                if dryrun.skipped_rules:
+                    issues.append("native validate skipped rules")
+                if dryrun.errors or dryrun.skipped_rules:
+                    break
+        else:
+            result = _run(runner, [binary, "validate", str(root)], timeout, budget)
+            output = (result.stdout + result.stderr).decode(errors="replace")
+            if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
+                issues.append(f"native validate exited {result.returncode} or reported errors")
     except NativeBudgetError:
         raise
+    except ModelValidationError:
+        issues.append("native validate returned invalid output")
     except (ServiceError, ValidationError) as error:
         issues.append(_process_failure(error))
-    return ProposalCheck(
-        name=ProposalCheckName.VALIDATE, passed=not issues, detail="; ".join(issues)[:3000]
-    )
+    detail = "; ".join(issues)[:3000] if issues else (OFFLINE_VALIDATE_DETAIL if offline else "")
+    return ProposalCheck(name=ProposalCheckName.VALIDATE, passed=not issues, detail=detail)
 
 
 def _test_targets(root: Path, configs: Sequence[Path]) -> Iterator[tuple[str, ...]]:
@@ -407,8 +576,9 @@ def _test_targets(root: Path, configs: Sequence[Path]) -> Iterator[tuple[str, ..
                 yield ("--config", str(config), str(target))
 
 
-def native_calls(configs: Sequence[Path]) -> int:
-    return 1 + sum(1 for _ in _test_targets(Path(), configs))
+def native_calls(configs: Sequence[Path], *, offline: bool = False) -> int:
+    validate_calls = max(1, len(_offline_validate_batches(Path(), configs))) if offline else 1
+    return validate_calls + sum(1 for _ in _test_targets(Path(), configs))
 
 
 def _test_runs(
@@ -536,16 +706,19 @@ def checked_rules(
     examples: Mapping[str, str] | None = None,
     limits: SourceLimits | None = None,
     budget: NativeBudget | None = None,
+    offline: bool = False,
 ) -> Iterator[CheckedRules]:
     """Validate and test a private snapshot; only that snapshot may be scanned."""
     with tempfile.TemporaryDirectory(prefix="opengrep-quality-") as temporary:
         root = Path(temporary).resolve()
         configs, rules, fixtures, problems = _snapshot(
-            sources, root, examples, load, SourceBudget(limits)
+            sources, root, examples, load, SourceBudget(limits), offline=offline
         )
         if budget is not None:
-            budget.plan(native_calls(configs))
-        validation = _validate(root, runner, binary, timeout, problems, budget)
+            budget.plan(native_calls(configs, offline=offline))
+        validation = _validate(
+            root, configs, runner, binary, timeout, problems, budget, offline=offline
+        )
         testing = (
             _tests(root, configs, rules, fixtures, runner, binary, timeout, budget)
             if validation.passed

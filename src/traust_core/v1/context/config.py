@@ -514,6 +514,11 @@ class Config(_Model):
         """The directory this config was loaded from; None when nothing was loaded."""
         return self._config_home
 
+    @property
+    def air_gapped(self) -> bool:
+        """Whether air-gapped mode is active (currently driven by `feeds.osv_access`)."""
+        return self.feeds.osv_access == "air-gapped"
+
     @pydantic.field_validator("home")
     @classmethod
     def _expand_home(cls, value: Path) -> Path:
