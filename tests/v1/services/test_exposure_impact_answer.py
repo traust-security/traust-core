@@ -24,6 +24,8 @@ from traust_core.v1.models.dependencies import (
     AffectedPackage,
     AffectedSpan,
     DependencyEvidenceLevel,
+    DependencyVia,
+    ImpactGroupBy,
     ImpactState,
     Version,
 )
@@ -213,8 +215,8 @@ def test_every_state_over_the_tracked_fleet(engine: Engine, tmp_path: Path) -> N
         ImpactState.UNRESOLVED_MANIFEST,
     }
     assert by_state[ImpactState.LIKELY_AFFECTED].evidence == "manifest"  # no verdict recorded
-    [held] = by_state[ImpactState.LIKELY_AFFECTED].held
-    assert (held.name, held.version, held.in_range) == ("lodash", Version("4.17.20"), True)
+    [dep] = by_state[ImpactState.LIKELY_AFFECTED].dependencies
+    assert (dep.name, dep.version, dep.vulnerable) == ("lodash", Version("4.17.20"), True)
     assert by_state[ImpactState.UNRESOLVED_MANIFEST].reason == "ui/package.json"
     assert by_state[ImpactState.NOT_IMPORTED].product_slugs == ()
     assert by_state[ImpactState.LIKELY_AFFECTED].repository_ref_id == affected
@@ -404,8 +406,8 @@ def test_a_fixed_version_behind_an_unresolved_manifest_is_not_proven(
     by_state = {row.state: row for row in answer.rows}
     row = by_state[ImpactState.UNRESOLVED_MANIFEST]
     assert row.reason == "ui/package.json"
-    [held] = row.held  # what the SBOM does say is kept as evidence
-    assert (held.name, held.version, held.in_range) == ("lodash", Version("4.17.21"), False)
+    [dep] = row.dependencies  # what the SBOM does say is kept as evidence
+    assert (dep.name, dep.version, dep.vulnerable) == ("lodash", Version("4.17.21"), False)
     assert answer.complete is False
 
 
@@ -580,8 +582,8 @@ def test_a_carrier_through_a_base_image_is_held_never_not_imported(
     answer = exposure(engine, tool, objects).impact(CVE)
     [row] = answer.rows
     assert row.state is ImpactState.LIKELY_AFFECTED  # the image's hold, not a verdict
-    [held] = row.held
-    assert (held.version, held.carried) == (Version("4.17.20"), True)
+    [dep] = row.dependencies
+    assert (dep.version, dep.via) == (Version("4.17.20"), DependencyVia.TRANSITIVE)
 
 
 def test_an_unprotected_ecosystem_never_asserts_absence(engine: Engine, tmp_path: Path) -> None:
@@ -657,7 +659,7 @@ def test_one_packages_verdict_never_clears_another_held_on_the_ref(
     _record(service, head, "lodash", ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED)
     [row] = service.impact(CVE).rows
     assert row.state is ImpactState.LIKELY_AFFECTED
-    assert {h.name for h in row.held} == {"lodash", "minimist"}
+    assert {d.name for d in row.dependencies} == {"lodash", "minimist"}
 
 
 def test_a_rescan_holding_another_in_range_version_drops_the_old_verdict(
@@ -703,7 +705,7 @@ def test_a_fixed_pin_in_one_ecosystem_never_proves_an_uncovered_other_absent(
     answer = exposure(engine, tool, objects, mixed).impact(CVE)
     [row] = answer.rows
     assert row.state is ImpactState.UNDETERMINED and "go" in (row.reason or "")
-    assert [h.version for h in row.held] == [Version("4.17.21")]
+    assert [d.version for d in row.dependencies] == [Version("4.17.21")]
     assert answer.complete is False
 
 
@@ -776,3 +778,78 @@ def test_a_scan_from_a_probe_without_the_ecosystems_rules_is_coverage_unknown(
     answer = service.impact(CVE)
     assert answer.counts == {ImpactState.COVERAGE_UNKNOWN: 1}
     assert answer.complete is False
+
+
+def test_the_repository_rollup_groups_branches_and_ranks_the_worst_state(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        affected = default_ref(uow, seed, repository=repo)
+        seed.repository_ref(repo, name="dev", sha="b" * 40)  # an attached line, never scanned
+        uow.commit()
+
+    ingest(engine, tool, objects, affected, AFFECTED, tmp_path / "a", locked=True)
+
+    answer = exposure(engine, tool, objects).impact(CVE)
+    [group] = answer.repositories
+    assert group.repository_id == repo.id
+    assert group.url == repo.url
+    assert group.branch_count == 2
+    assert group.affected_count == 1
+    # a judged-dangerous branch outranks the never-scanned gap
+    assert group.worst_state is ImpactState.LIKELY_AFFECTED
+    assert {b.branch for b in group.branches} == {"main", "dev"}
+    assert all(b.repository_url == repo.url for b in group.branches)
+    assert answer.products == ()  # the default grouping answers repositories only
+    assert answer.unshipped is None
+
+
+def test_a_gap_outranks_a_proven_safe_branch_in_a_group(engine: Engine, tmp_path: Path) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        fixed = default_ref(uow, seed, repository=repo)
+        seed.repository_ref(repo, name="dev", sha="b" * 40)  # never scanned: a gap
+        uow.commit()
+
+    ingest(engine, tool, objects, fixed, FIXED, tmp_path / "a", locked=True)
+
+    [group] = exposure(engine, tool, objects).impact(CVE).repositories
+    # unknown is never read as safe: the gap is the repository's worst state
+    assert group.worst_state is ImpactState.NO_SBOM
+
+
+def test_the_product_rollup_groups_by_release_and_keeps_unshipped_rows(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        shipped = seed.repository_ref(name="release-4.16")
+        product = seed.product(slug="ocp")
+        release = seed.release(product, version="4.16.0")
+        seed.component(release, shipped)
+        own = seed.repository_ref(is_default=True)  # no release ships this one
+        uow.commit()
+        assert shipped.id is not None
+        assert own.id is not None
+
+    ingest(engine, tool, objects, shipped.id, AFFECTED, tmp_path / "a", locked=True)
+    ingest(engine, tool, objects, own.id, AFFECTED, tmp_path / "b", locked=True)
+
+    answer = exposure(engine, tool, objects).impact(CVE, group_by=ImpactGroupBy.PRODUCT)
+    [group] = answer.products
+    assert (group.slug, group.name) == ("ocp", product.name)
+    [by_release] = group.releases
+    assert by_release.version == "4.16.0"
+    [repo_group] = by_release.repositories
+    assert repo_group.repository_id == shipped.repository_id
+    [unshipped] = answer.unshipped.repositories
+    assert unshipped.repository_id == own.repository_id
+    # membership overlaps by design; the answer's counts stay per-ref
+    assert answer.counts[ImpactState.LIKELY_AFFECTED] == 2
+    assert answer.repositories == ()  # the product grouping answers products only

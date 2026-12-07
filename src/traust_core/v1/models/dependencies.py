@@ -23,6 +23,7 @@ from traust_core.v1.models.common import RepoPath
 from traust_core.v1.models.cvss import cvss_base_score
 from traust_core.v1.models.findings import SkillInput
 from traust_core.v1.models.integrity import sha256_hex
+from traust_core.v1.models.inventory import ProductMembership
 from traust_core.v1.models.vocabulary import (
     DependencyEvidenceLevel,
     Ecosystem,
@@ -914,19 +915,27 @@ class ImpactState(StrEnum):
     COVERAGE_UNKNOWN = "coverage_unknown"
 
 
-class HeldPackage(Model):
-    """One of the advisory's packages a commit's SBOM holds, at its installed version."""
+class DependencyVia(StrEnum):
+    """How a ref comes to depend on one of the advisory's packages."""
+
+    DIRECT = "direct"
+    # reached through a base image or an internal library, not a direct pin
+    TRANSITIVE = "transitive"
+
+
+class AdvisoryDependency(Model):
+    """One of the advisory's packages a commit depends on, at its installed version."""
 
     ecosystem: Ecosystem
     name: str
     version: Version
-    in_range: bool | None  # None: the version can't be ordered against the advisory's spans
-    carried: bool = False  # reached through a base image or an internal library, not held direct
+    vulnerable: bool | None  # None: the version can't be ordered against the advisory's spans
+    via: DependencyVia = DependencyVia.DIRECT
 
 
 class RefImpact(Model):
     """One tracked ref's answer for one advisory: its state, why if it can't be judged, what
-    it holds of the advisory's packages, and the products shipping the commit."""
+    it depends on of the advisory's packages, and the products shipping the commit."""
 
     repository_ref_id: UUID
     repository_id: UUID
@@ -935,13 +944,58 @@ class RefImpact(Model):
     state: ImpactState
     reason: str | None = None
     evidence: DependencyEvidenceLevel | None = None  # the grade the state rests on
-    held: tuple[HeldPackage, ...] = ()
+    dependencies: tuple[AdvisoryDependency, ...] = ()
+    repository_url: str | None = None  # the repository's URL, its display identity
     product_slugs: tuple[str, ...] = ()
+
+
+class ImpactGroupBy(StrEnum):
+    """The rollup an impact answer is grouped by: the engineer's repository view, or the
+    prod-sec product view (products, releases, repositories, branches)."""
+
+    REPOSITORY = "repository"
+    PRODUCT = "product"
+
+
+class RepositoryImpactGroup(Model):
+    """One repository's part of an impact answer: its worst state, its counts, the product
+    releases shipping its commits, and the branch rows that produced them."""
+
+    repository_id: UUID
+    url: str | None = None
+    worst_state: ImpactState
+    branch_count: int
+    affected_count: int  # affected or likely_affected branches
+    products: tuple[ProductMembership, ...] = ()
+    branches: tuple[RefImpact, ...] = ()
+
+
+class ReleaseImpactGroup(Model):
+    """One product release's part of an impact answer: its repositories and their branches."""
+
+    version: str
+    repositories: tuple[RepositoryImpactGroup, ...] = ()
+
+
+class ProductImpactGroup(Model):
+    """One product's part of an impact answer, by release."""
+
+    slug: str
+    name: str
+    releases: tuple[ReleaseImpactGroup, ...] = ()
+
+
+class UnshippedImpact(Model):
+    """The answer's rows no product release ships — an engineer's own repository, an
+    unattached branch: reported, never silently dropped from the product view."""
+
+    repositories: tuple[RepositoryImpactGroup, ...] = ()
 
 
 class ImpactAnswer(Model):
     """The whole-fleet answer for one advisory. Rows carry the refs whose SBOM uses the
-    advisory's ecosystems; the judged rest and every gap are counts by state."""
+    advisory's ecosystems; the judged rest and every gap are counts by state. The rollup
+    (group_by) folds the same rows: repositories by default, products on request."""
 
     advisory_id: UUID | None
     identifier: AdvisoryIdentifier
@@ -954,6 +1008,11 @@ class ImpactAnswer(Model):
     fixable: int = 0
     # the oldest time a tracked line's head was last confirmed (named at import or observation)
     as_of: datetime | None = None
+    # the requested rollup of the same rows (group_by=repository)
+    repositories: tuple[RepositoryImpactGroup, ...] = ()
+    # the product rollup (group_by=product): rows no release ships stay in unshipped
+    products: tuple[ProductImpactGroup, ...] = ()
+    unshipped: UnshippedImpact | None = None
 
 
 class ImpactScopeMember(Model):

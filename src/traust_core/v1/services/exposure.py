@@ -51,6 +51,7 @@ from traust_core.v1.models.cvss import (
 )
 from traust_core.v1.models.dependencies import (
     Advisory,
+    AdvisoryDependency,
     AdvisoryIdentifier,
     AdvisoryMatch,
     AdvisoryNames,
@@ -63,6 +64,7 @@ from traust_core.v1.models.dependencies import (
     ConsumedVersion,
     Dependency,
     DependencyIngest,
+    DependencyVia,
     ExploitSignal,
     ExposureDimension,
     ExposureFilter,
@@ -71,7 +73,6 @@ from traust_core.v1.models.dependencies import (
     FeedName,
     FixUptake,
     FixUptakeState,
-    HeldPackage,
     Image,
     ImpactAnalysis,
     ImpactAnswer,
@@ -79,6 +80,7 @@ from traust_core.v1.models.dependencies import (
     ImpactExport,
     ImpactExportRepo,
     ImpactFilter,
+    ImpactGroupBy,
     ImpactInput,
     ImpactPreparationScope,
     ImpactQuery,
@@ -96,11 +98,15 @@ from traust_core.v1.models.dependencies import (
     Package,
     PackageAdvisories,
     PackageVersion,
+    ProductImpactGroup,
+    ProductMembership,
     ProvenanceCheck,
     ProvenanceMatch,
     RangeStatement,
     RefDependency,
     RefImpact,
+    ReleaseImpactGroup,
+    RepositoryImpactGroup,
     RepositoryReach,
     Sbom,
     SbomContents,
@@ -113,6 +119,7 @@ from traust_core.v1.models.dependencies import (
     SymbolSource,
     SymbolStatus,
     UnresolvedManifest,
+    UnshippedImpact,
     Version,
     VexStatus,
     VulnerableSymbol,
@@ -290,6 +297,23 @@ _RECORDED_STATE = {
     ImpactClassification.VERSION_NOT_IN_RANGE: ImpactState.VERSION_NOT_IN_RANGE,
 }
 # The judged states: an answer about the advisory. Every other state is a counted gap.
+# A repository group's worst state: the judged states keep _IMPACT_RANK's order; a gap
+# (anything unjudged) outranks every proven-safe state and ranks below likely_affected —
+# unknown is never read as safe, the answer's trust rule. Ties among gaps keep the first.
+_STATE_RANK = {
+    ImpactState.AFFECTED: 7,
+    ImpactState.LIKELY_AFFECTED: 6,
+    ImpactState.UNDETERMINED: 5,
+    ImpactState.UNRESOLVED_MANIFEST: 5,
+    ImpactState.STALE: 5,
+    ImpactState.NO_SBOM: 5,
+    ImpactState.COVERAGE_UNKNOWN: 5,
+    ImpactState.NOT_IN_ECOSYSTEM: 3,
+    ImpactState.NOT_OBSERVED: 2,
+    ImpactState.VERSION_NOT_IN_RANGE: 1,
+    ImpactState.NOT_IMPORTED: 0,
+}
+
 _JUDGED = frozenset(
     {
         ImpactState.AFFECTED,
@@ -1869,11 +1893,17 @@ class ExposureService:
             for d, ref_id, image_id in self._reach(vulnerable)
         ]
 
-    def impact(self, advisory: AdvisoryIdentifier | UUID) -> ImpactAnswer:
+    def impact(
+        self,
+        advisory: AdvisoryIdentifier | UUID,
+        group_by: ImpactGroupBy = ImpactGroupBy.REPOSITORY,
+    ) -> ImpactAnswer:
         """Every tracked ref's outcome for one advisory, with what makes the answer incomplete.
-        Rows carry the refs whose SBOM uses the advisory's ecosystems; the proven rest and
-        every gap are counts by state, never silently missing. An advisory its source doesn't
-        know raises; one naming nothing modelled answers empty (its ecosystems say so)."""
+        Rows carry the refs whose SBOMs use the advisory's ecosystems; the proven rest and
+        every gap are counts by state, never silently missing. The rollup folds the same rows
+        as the caller asks: repositories (the engineer's view) or products (prod-sec's). An
+        advisory its source doesn't know raises; one naming nothing modelled answers empty
+        (its ecosystems say so)."""
         record = self._impact_record(advisory)
         portfolio = self._require_portfolio()
         ecosystems = tuple(dict.fromkeys(p.ecosystem for p in record.affected))
@@ -1894,9 +1924,19 @@ class ExposureService:
             if answer.row is not None:
                 rows.append(answer.row)
         unprotected = set(ecosystems) - PROTECTED_ECOSYSTEMS
-        products = portfolio.product_slugs_by_ref({r.repository_ref_id for r in rows})
+        membership = portfolio.product_membership_by_ref({r.repository_ref_id for r in rows})
+        repository_ids = {r.repository_id for r in rows}
+        with self._uow as uow:
+            urls = {r.id: r.url for r in uow.repositories.list_by_ids(repository_ids) if r.id}
         rows = [
-            r.model_copy(update={"product_slugs": products.get(r.repository_ref_id, ())})
+            r.model_copy(
+                update={
+                    "product_slugs": tuple(
+                        sorted({m.slug for m in membership.get(r.repository_ref_id, ())})
+                    ),
+                    "repository_url": urls.get(r.repository_id),
+                }
+            )
             for r in rows
         ]
         rows.sort(key=lambda r: (r.product_slugs, r.repository_id, r.branch or "", r.sha))
@@ -1908,6 +1948,14 @@ class ExposureService:
                 "(a ref using the ecosystem shows undetermined, never not_imported)"
             )
         gaps = [s for s in counted if s not in _JUDGED]
+        tracked_by_id = {r.id: r for r in tracked if r.id is not None}
+        groups: tuple[RepositoryImpactGroup, ...] = ()
+        products: tuple[ProductImpactGroup, ...] = ()
+        unshipped: UnshippedImpact | None = None
+        if group_by == ImpactGroupBy.REPOSITORY:
+            groups = self._fold_repositories(answers, tracked_by_id, membership, urls)
+        else:
+            products, unshipped = self._fold_products(answers, tracked_by_id, membership, urls)
         return ImpactAnswer(
             advisory_id=record.advisory_id,
             identifier=record.identifier,
@@ -1922,7 +1970,123 @@ class ExposureService:
                 (r.default_named_at or r.created_at for r in tracked),
                 default=None,
             ),
+            repositories=groups,
+            products=products,
+            unshipped=unshipped,
         )
+
+    @classmethod
+    def _fold_repositories(
+        cls,
+        answers: Sequence[_Answer],
+        tracked: Mapping[UUID, RepositoryRef],
+        membership: Mapping[UUID, tuple[ProductMembership, ...]],
+        urls: Mapping[UUID, str],
+    ) -> tuple[RepositoryImpactGroup, ...]:
+        """The engineer's rollup: one group per repository, every tracked line of it — gaps
+        included, a branch with no detail row yet carrying its state alone (the answer's rows
+        never silently drop what its counts say). The group's worst state ranks a gap above
+        every proven-safe branch: unknown is never read as safe, the trust rule.
+
+        An empty answer set folds to no groups; the answers are the refs in scope (the whole
+        fleet, or one product release's slice of it)."""
+        by_repo: defaultdict[UUID, list[_Answer]] = defaultdict(list)
+        for answer in answers:
+            by_repo[tracked[answer.ref_id].repository_id].append(answer)
+        groups = []
+        for repository_id, repo_answers in sorted(by_repo.items(), key=lambda kv: str(kv[0])):
+            branches = []
+            for answer in repo_answers:
+                if answer.row is not None:
+                    if answer.row.repository_url is None and repository_id in urls:
+                        branches.append(
+                            answer.row.model_copy(update={"repository_url": urls[repository_id]})
+                        )
+                    else:
+                        branches.append(answer.row)
+                else:  # a gap: no detail row, but never a missing branch
+                    branches.append(
+                        RefImpact(
+                            repository_ref_id=answer.ref_id,
+                            repository_id=repository_id,
+                            branch=tracked[answer.ref_id].name,
+                            sha=tracked[answer.ref_id].sha,
+                            state=answer.state,
+                            repository_url=urls.get(repository_id),
+                        )
+                    )
+            url = urls.get(repository_id)
+            groups.append(
+                RepositoryImpactGroup(
+                    repository_id=repository_id,
+                    url=url,
+                    worst_state=max((b.state for b in branches), key=lambda s: _STATE_RANK[s]),
+                    branch_count=len(branches),
+                    affected_count=sum(
+                        b.state in (ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED)
+                        for b in branches
+                    ),
+                    products=cls._merge_membership(branches, membership),
+                    branches=branches,
+                )
+            )
+        return tuple(groups)
+
+    @classmethod
+    def _fold_products(
+        cls,
+        answers: Sequence[_Answer],
+        tracked: Mapping[UUID, RepositoryRef],
+        membership: Mapping[UUID, tuple[ProductMembership, ...]],
+        urls: Mapping[UUID, str],
+    ) -> tuple[tuple[ProductImpactGroup, ...], UnshippedImpact]:
+        """Prod-sec's rollup: products, by release, by repository. Membership is per commit,
+        so a commit ships in each product that carries it (the groups overlap by design while
+        the answer's counts stay per-ref) and a commit no release ships — an engineer's own
+        repository, an unattached branch, an unscanned line — stays in `unshipped`, reported
+        never dropped."""
+        shipped: defaultdict[tuple[str, str, str], list[_Answer]] = defaultdict(list)
+        unshipped_rows: list[_Answer] = []
+        for answer in answers:
+            members = membership.get(answer.ref_id, ())
+            if not members:
+                unshipped_rows.append(answer)
+            for m in members:
+                shipped[(m.slug, m.name, m.version)].append(answer)
+        products: defaultdict[tuple[str, str], defaultdict[str, list[RepositoryImpactGroup]]] = (
+            defaultdict(lambda: defaultdict(list))
+        )
+        for (slug, name, version), product_answers in shipped.items():
+            for group in cls._fold_repositories(product_answers, tracked, membership, urls):
+                products[(slug, name)][version].append(group)
+        return (
+            tuple(
+                ProductImpactGroup(
+                    slug=slug,
+                    name=name,
+                    releases=tuple(
+                        ReleaseImpactGroup(version=version, repositories=tuple(repositories))
+                        for version, repositories in sorted(releases.items())
+                    ),
+                )
+                for (slug, name), releases in sorted(products.items())
+            ),
+            UnshippedImpact(
+                repositories=cls._fold_repositories(unshipped_rows, tracked, membership, urls)
+            ),
+        )
+
+    @staticmethod
+    def _merge_membership(
+        branches: Sequence[RefImpact], membership: Mapping[UUID, tuple[ProductMembership, ...]]
+    ) -> tuple[ProductMembership, ...]:
+        """The product releases shipping any of the group's branches, (slug, version) once
+        each, sorted."""
+        merged: dict[tuple[str, str], ProductMembership] = {}
+        for branch in branches:
+            for m in membership.get(branch.repository_ref_id, ()):
+                merged[(m.slug, m.version)] = m
+        return tuple(sorted(merged.values(), key=lambda m: (m.slug, m.version)))
 
     @staticmethod
     def scanner_matches(
@@ -2139,7 +2303,7 @@ class ExposureService:
         )
         held = [
             h
-            for h in (answer.row.held if answer.row is not None else ())
+            for h in (answer.row.dependencies if answer.row is not None else ())
             if (h.ecosystem, h.name) == (eco, name)
         ]
         # The commit's answer is its worst pin (the fleet read's rule). A coverage gap speaks
@@ -2156,7 +2320,7 @@ class ExposureService:
         pin = next((h for h in held if _same_version(h.version, version, eco)), None)
         # Another of the advisory's ecosystems without a coverage rule, and not held here: its
         # absence is unproven, so the commit's answer isn't safe and nothing here eliminates.
-        held_ecosystems = {h.ecosystem for h in (answer.row.held if answer.row else ())}
+        held_ecosystems = {d.ecosystem for d in (answer.row.dependencies if answer.row else ())}
         unproven = _unproven(set(ecosystems) - PROTECTED_ECOSYSTEMS, held_ecosystems | {eco})
         if pin is None:
             if held:
@@ -2194,9 +2358,9 @@ class ExposureService:
         conflict = statements if {True, False} <= {s.in_range for s in statements} else ()
         disagreeing[0] = conflict
         # the pin's own answer, by the fleet read's rule; D8's gates are added on top of it
-        state, _, evidence = self._pin_outcome(eco, name, pin.version, pin.in_range, recorded)
+        state, _, evidence = self._pin_outcome(eco, name, pin.version, pin.vulnerable, recorded)
         found = _pin_record(eco, name, pin.version, recorded)
-        if pin.in_range is None:
+        if pin.vulnerable is None:
             return finding(
                 f"{version} can't be ordered against {record.identifier}'s ranges: undecided, "
                 "never safe",
@@ -2616,13 +2780,13 @@ class ExposureService:
             state=state,
             reason=reason,
             evidence=evidence,
-            held=tuple(
-                HeldPackage(
+            dependencies=tuple(
+                AdvisoryDependency(
                     ecosystem=Ecosystem(packages[d.package_id].ecosystem),
                     name=packages[d.package_id].name,
                     version=Version(d.version),
-                    in_range=v,
-                    carried=via,
+                    vulnerable=v,
+                    via=DependencyVia.TRANSITIVE if via else DependencyVia.DIRECT,
                 )
                 for (d, via), v in zip(held, verdicts, strict=True)
             ),
