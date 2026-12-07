@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+import sqlalchemy as sa
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
@@ -98,3 +99,14 @@ def test_an_existing_store_gets_every_findings_score_from_the_fold(
                 )
             }
         assert again == rows
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_pending_reads_a_store_without_touching_its_schema(backend: str, tmp_path: Path) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("DROP TABLE core_upgrade")
+
+        assert data_migrations.pending(engine) == list(data_migrations.ENTRIES)
+        with engine.connect() as conn:
+            assert not sa.inspect(conn).has_table("core_upgrade")
