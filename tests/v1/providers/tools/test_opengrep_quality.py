@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from tests.v1.conftest import NoCheckouts
 from tests.v1.providers.tools.opengrep_fixtures import native_output, write_rule
@@ -900,6 +901,7 @@ def test_real_offline_validation_handles_directory_fixture_yaml_and_bad_patterns
         [rule], ProcessRunner(["opengrep"]), load=yaml_documents, offline=True
     ) as checked:
         assert checked.report.passed
+        assert checked.report.checks[0].detail == quality.OFFLINE_VALIDATE_DETAIL
 
     sentinel = "PRIVATE_NATIVE_SENTINEL"
     bad = write_rule(tmp_path / "bad")
@@ -969,3 +971,142 @@ def test_offline_validation_batches_ordinary_dir_and_chunks_directory_fixtures(
     first_configs = [dryruns[0][i + 1] for i, arg in enumerate(dryruns[0]) if arg == "--config"]
     assert any(Path(c).name == "ordinary" for c in first_configs)
     assert all(sum(1 for arg in call if arg == "--config") <= 2 for call in dryruns)
+
+
+@pytest.mark.parametrize(
+    ("rule_body", "expected_issue"),
+    [
+        (
+            {
+                "id": "empty-msg-rule",
+                "languages": ["python"],
+                "severity": "ERROR",
+                "message": "   ",
+                "metadata": {"cwe": ["CWE-78"]},
+                "pattern": "dangerous($X)",
+            },
+            "empty message",
+        ),
+        (
+            {
+                "id": "dup-either-rule",
+                "languages": ["python"],
+                "severity": "ERROR",
+                "message": "Unsafe call",
+                "metadata": {"cwe": ["CWE-78"]},
+                "pattern-either": [{"pattern": "dangerous($X)"}, {"pattern": "dangerous($X)"}],
+            },
+            "duplicate pattern clauses",
+        ),
+        (
+            {
+                "id": "dup-patterns-rule",
+                "languages": ["python"],
+                "severity": "ERROR",
+                "message": "Unsafe call",
+                "metadata": {"cwe": ["CWE-78"]},
+                "patterns": [{"pattern": "dangerous($X)"}, {"pattern": "dangerous($X)"}],
+            },
+            "duplicate pattern clauses",
+        ),
+        (
+            {
+                "id": "contradictory-rule",
+                "languages": ["python"],
+                "severity": "ERROR",
+                "message": "Unsafe call",
+                "metadata": {"cwe": ["CWE-78"]},
+                "patterns": [{"pattern": "dangerous($X)"}, {"pattern-not": "dangerous($X)"}],
+            },
+            "contradictory pattern clauses",
+        ),
+        (
+            {
+                "id": "nested-dup-rule",
+                "languages": ["python"],
+                "severity": "ERROR",
+                "message": "Unsafe call",
+                "metadata": {"cwe": ["CWE-78"]},
+                "patterns": [
+                    {
+                        "pattern-either": [
+                            {"pattern": "PRIVATE_NATIVE_SENTINEL($X)"},
+                            {"pattern": "PRIVATE_NATIVE_SENTINEL($X)"},
+                        ]
+                    }
+                ],
+            },
+            "duplicate pattern clauses",
+        ),
+    ],
+)
+def test_offline_validation_rejects_local_rule_lint_violations(
+    tmp_path: Path, rule_body: dict[str, Any], expected_issue: str
+) -> None:
+    baseline = write_rule(tmp_path / "baseline", "baseline-rule")
+    source = tmp_path / "proposed"
+    source.mkdir()
+    rule_path = source / "linted.yaml"
+    rule_path.write_text(yaml.safe_dump({"rules": [rule_body]}, sort_keys=False), encoding="utf-8")
+    rule_id = rule_body["id"]
+    rule_path.with_suffix(".py").write_text(
+        f"# ruleid: {rule_id}\ndangerous(value)\n# ok: {rule_id}\nsafe(value)\n",
+        encoding="utf-8",
+    )
+
+    direct_runner = NativeRunner()
+    with checked_rules([rule_path], direct_runner, load=yaml_documents, offline=True) as checked:
+        assert not checked.report.passed
+        assert expected_issue in checked.report.checks[0].detail
+        assert "PRIVATE_NATIVE_SENTINEL" not in checked.report.model_dump_json()
+    assert not any(call[1] == "test" for call in direct_runner.calls)
+
+    intake_runner = NativeRunner()
+    report = intake_rules(
+        [str(rule_path)],
+        tmp_path / "accepted",
+        pack=baseline.parent,
+        supplements=(),
+        runner=intake_runner,
+        clock=FIXED_CLOCK,
+        checkouts=NoCheckouts(),
+        load=yaml_documents,
+        timeout=30,
+        binary="opengrep",
+        offline=True,
+    )
+    assert report["admitted"] is False
+    assert "PRIVATE_NATIVE_SENTINEL" not in json.dumps(report)
+    assert not any(call[1] == "test" for call in intake_runner.calls)
+    if report["quality_checks"]:
+        assert expected_issue in report["quality_checks"][0]["detail"]
+
+
+@pytest.mark.skipif(not shutil.which("opengrep"), reason="real Opengrep integration")
+def test_real_offline_validation_rejects_syntactically_valid_rule_with_duplicate_pattern(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    rule = source / "dup.yaml"
+    rule.write_text(
+        "rules:\n"
+        "  - id: dup-pattern-rule\n"
+        "    languages: [python]\n"
+        "    severity: ERROR\n"
+        "    message: Unsafe call\n"
+        "    pattern-either:\n"
+        "      - pattern: dangerous($X)\n"
+        "      - pattern: dangerous($X)\n",
+        encoding="utf-8",
+    )
+    rule.with_suffix(".py").write_text(
+        "# ruleid: dup-pattern-rule\ndangerous(value)\n# ok: dup-pattern-rule\nsafe(value)\n",
+        encoding="utf-8",
+    )
+    with checked_rules(
+        [rule], ProcessRunner(["opengrep"]), load=yaml_documents, offline=True
+    ) as checked:
+        assert not checked.report.passed
+        assert "duplicate pattern clauses" in checked.report.checks[0].detail
+        assert not checked.report.checks[1].passed

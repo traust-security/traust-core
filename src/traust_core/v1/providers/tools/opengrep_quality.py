@@ -277,12 +277,72 @@ def fixture_target(rule: Path, fixture: Path, staged_rule: Path) -> Path:
     return staged_rule.with_name(staged_rule.stem + fixture.name[len(rule.stem) :])
 
 
+_CLAUSE_LIST_KEYS = ("patterns", "pattern-either")
+_CLAUSE_LEAF_KEYS = frozenset(
+    {
+        "pattern",
+        "pattern-not",
+        "pattern-inside",
+        "pattern-not-inside",
+        "pattern-regex",
+        "pattern-not-regex",
+    }
+)
+_CONTRADICTIONS = (
+    ("pattern", "pattern-not"),
+    ("pattern-inside", "pattern-not-inside"),
+    ("pattern-regex", "pattern-not-regex"),
+)
+
+
+def _lint_rule(rule: Mapping[str, object], rule_id: str) -> list[str]:
+    issues: list[str] = []
+    message = rule.get("message")
+    if isinstance(message, str) and not message.strip():
+        issues.append(f"{rule_id} has an empty message")
+    pending: list[object] = [rule]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+            continue
+        if not isinstance(node, dict):
+            continue
+        for list_key in _CLAUSE_LIST_KEYS:
+            items = node.get(list_key)
+            if not isinstance(items, list):
+                continue
+            seen: set[tuple[str, str]] = set()
+            by_key: dict[str, set[str]] = {}
+            for item in items:
+                if not isinstance(item, dict) or len(item) != 1:
+                    continue
+                key, value = next(iter(item.items()))
+                if key in _CLAUSE_LEAF_KEYS and isinstance(value, str):
+                    normalized = value.strip()
+                    pair = (key, normalized)
+                    if pair in seen:
+                        issues.append(f"{rule_id} contains duplicate pattern clauses")
+                    seen.add(pair)
+                    by_key.setdefault(key, set()).add(normalized)
+            if list_key == "patterns":
+                for pos, neg in _CONTRADICTIONS:
+                    if by_key.get(pos, set()) & by_key.get(neg, set()):
+                        issues.append(f"{rule_id} contains contradictory pattern clauses")
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                pending.append(value)
+    return list(dict.fromkeys(issues))
+
+
 def _snapshot(
     sources: Sequence[Path],
     root: Path,
     examples: Mapping[str, str] | None,
     load: YamlLoader,
     budget: SourceBudget,
+    *,
+    offline: bool = False,
 ) -> tuple[tuple[Path, ...], tuple[str, ...], dict[Path, str], list[str]]:
     configs, rules, problems = [], [], []
     fixtures: dict[Path, str] = {}
@@ -337,6 +397,8 @@ def _snapshot(
                 rules.append(rule_id)
                 if str(rule.get("pattern", "")).strip().startswith("TODO"):
                     problems.append(f"{rule_id} is an unauthored skeleton")
+                if offline:
+                    problems.extend(_lint_rule(rule, rule_id))
             for fixture in fixture_files(path, budget=budget):
                 staged = fixture_target(path, fixture, destination)
                 text = read_rule_text(fixture, boundary, budget=budget)
@@ -376,7 +438,7 @@ def _process_failure(error: ServiceError | ValidationError) -> str:
     return "native process could not complete"
 
 
-OFFLINE_VALIDATE_DETAIL = "offline dry-run validation (remote metachecks skipped)"
+OFFLINE_VALIDATE_DETAIL = "offline validation (dry-run + local rule lints)"
 _VALIDATE_CONFIG_CHUNK = 256
 
 
@@ -601,7 +663,7 @@ def checked_rules(
     with tempfile.TemporaryDirectory(prefix="opengrep-quality-") as temporary:
         root = Path(temporary).resolve()
         configs, rules, fixtures, problems = _snapshot(
-            sources, root, examples, load, SourceBudget(limits)
+            sources, root, examples, load, SourceBudget(limits), offline=offline
         )
         if budget is not None:
             budget.plan(native_calls(configs, offline=offline))
