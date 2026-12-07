@@ -555,6 +555,7 @@ class _AdditionGate:
     binary: str
     timeout: int
     budget: NativeBudget
+    offline: bool = False
 
     def reserve(self, supplements: Sequence[SupplementalPack]) -> dict[str, str]:
         ids = dict.fromkeys(protected_ids(self.pack, self.load), "traust rule pack")
@@ -595,6 +596,7 @@ class _AdditionGate:
                         protected=protected,
                         budget=self.budget,
                         languages=languages,
+                        offline=self.offline,
                     )
                 )
             except (TraustError, OSError, RecursionError) as error:
@@ -625,6 +627,7 @@ def intake_rules(
     load: YamlLoader,
     timeout: int,
     binary: str,
+    offline: bool = False,
 ) -> _IntakeReport:
     """Publish a whole optional pack only after static policy and native checks pass."""
     if not sources:
@@ -641,6 +644,7 @@ def intake_rules(
         binary,
         timeout,
         NativeBudget(clock, seconds=timeout),
+        offline=offline,
     )
     resolved, workspaces = resolve_rules(sources, pack, pack, checkouts)
     try:
@@ -678,7 +682,13 @@ def intake_rules(
             digest = pack_digest(snapshot)
             if not refused:
                 with checked_rules(
-                    inputs, runner, load=load, binary=binary, timeout=timeout, budget=gate.budget
+                    inputs,
+                    runner,
+                    load=load,
+                    binary=binary,
+                    timeout=timeout,
+                    budget=gate.budget,
+                    offline=offline,
                 ) as checked:
                     checks.extend(checked.report.checks)
                     if not checked.report.passed:
@@ -941,6 +951,7 @@ def execute_scan(
     additive: Sequence[str] = (),
     timeout: int = SCAN_TIMEOUT,
     opengrep_bin: str = "opengrep",
+    offline: bool = False,
 ) -> dict[str, Any]:
     """Scan only rule snapshots that passed native validation and strict fixture tests."""
     if rule_sources and additive:
@@ -981,6 +992,7 @@ def execute_scan(
                     load=load,
                     binary=opengrep_bin,
                     timeout=timeout,
+                    offline=offline,
                 )
             )
             quality_checks.extend(checked.report.checks)
@@ -1016,6 +1028,7 @@ def execute_scan(
             opengrep_bin,
             timeout,
             NativeBudget(clock, seconds=timeout),
+            offline=offline,
         )
         extra = _scan_additions(gate, additive, target, origins)
         facts.extend(extra.facts)
@@ -1249,6 +1262,7 @@ def scan(
     rule_allow: RuleAllowlist | None = None,
     timeout: int = SCAN_TIMEOUT,
     opengrep_bin: str = "opengrep",
+    offline: bool = False,
 ) -> AdapterResultArtifact:
     """opengrep's facts over `target` as an adapter result."""
     target = target.resolve()
@@ -1270,6 +1284,7 @@ def scan(
         additive=additive,
         timeout=timeout,
         opengrep_bin=opengrep_bin,
+        offline=offline,
     )
     if report["outcome"] != "succeeded" or report["stats"]["skipped_rules"]:
         raise ScannerError(

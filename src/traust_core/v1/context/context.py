@@ -580,7 +580,7 @@ class Context:
             http=self.http,
             clock=self.clock,
             packages=package_sources,
-            air_gapped=self.config.feeds.osv_access == "air-gapped",
+            air_gapped=self.config.air_gapped,
         )
         for feed in feeds:
             self.feeds.register(feed.name, lambda feed=feed: feed)
@@ -807,7 +807,11 @@ class Context:
             checkouts=self.checkouts,
         )
         self.rule_sweeper = OpengrepRuleSweep(
-            self.rule_pack, self.config.process.keep_env, self.checkouts, load=yaml_documents
+            self.rule_pack,
+            self.config.process.keep_env,
+            self.checkouts,
+            load=yaml_documents,
+            offline=self.config.air_gapped,
         )
 
     def register_rule_drafts(self, root: Path) -> None:

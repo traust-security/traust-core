@@ -14,8 +14,9 @@ from tests.v1.models.test_elf_formats import elf
 from tests.v1.providers.tools.opengrep_fixtures import write_rule
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context import tool_reports as reports
-from traust_core.v1.context.config import Locations
+from traust_core.v1.context.config import FeedsConfig, Locations
 from traust_core.v1.errors import ConfigError, ValidationError
+from traust_core.v1.models.rule_mining import RuleFile, SweepRepo
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.tools import osv, osv_sbom
 from traust_core.v1.providers.tools.toolchain import ToolCheck
@@ -577,6 +578,48 @@ def test_osv_scanner_offline_reads_its_candidates_and_version(tmp_path: Path, bi
     assert cand["sources"] == ["go.mod"]
 
 
+def test_osv_scanner_offline_forwards_local_db_cache_env(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_dir = str(tmp_path / "osv-db")
+    cache_dir = str(tmp_path / "xdg-cache")
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", db_dir)
+    monkeypatch.setenv("XDG_CACHE_HOME", cache_dir)
+    fake(
+        bindir,
+        "osv-scanner",
+        "import os\n"
+        "if args == ['--version']:\n"
+        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
+        f"if os.environ.get('OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY') != {db_dir!r}:\n"
+        "    print('Error: unable to load db', file=sys.stderr); sys.exit(127)\n"
+        f"if os.environ.get('XDG_CACHE_HOME') != {cache_dir!r}:\n"
+        "    print('Error: missing XDG_CACHE_HOME', file=sys.stderr); sys.exit(127)\n"
+        "print(json.dumps({'results': []}))\n",
+    )
+    body = reports.osv_report(context(tmp_path), tmp_path, scanner="osv-scanner", timeout=60)
+    assert body["provenance"]["status"] == "complete"
+    assert body["candidates"] == []
+
+
+def test_osv_scanner_exit_128_no_packages_without_json_is_empty_complete(
+    tmp_path: Path, bindir: Path
+) -> None:
+    fake(
+        bindir,
+        "osv-scanner",
+        "if args == ['--version']:\n"
+        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
+        "if args[:2] != ['scan', 'source']:\n"
+        "    print('unexpected v1 fallback', file=sys.stderr); sys.exit(2)\n"
+        "print('No package sources found, --help for usage information.', file=sys.stderr)\n"
+        "sys.exit(128)\n",
+    )
+    body = reports.osv_report(context(tmp_path), tmp_path, scanner="osv-scanner", timeout=60)
+    assert body["provenance"]["status"] == "complete"
+    assert body["candidates"] == []
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -658,6 +701,58 @@ def test_osv_sbom_offline_counts_the_sbom_and_marks_grype_duplicates(
     assert [c["also_in_grype"] for c in body["candidates"]] == [True]
 
 
+def test_osv_sbom_offline_forwards_local_db_cache_env(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_dir = str(tmp_path / "osv-db")
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", db_dir)
+    fake(
+        bindir,
+        "osv-scanner",
+        "import os\n"
+        f"if os.environ.get('OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY') != {db_dir!r}:\n"
+        "    print('Error: unable to load db', file=sys.stderr); sys.exit(127)\n"
+        "print(json.dumps({'results': []}))\n",
+    )
+    body = reports.osv_sbom_report(
+        context(tmp_path), syft(tmp_path), scanner="osv-scanner", timeout=60
+    )
+    assert body["provenance"]["status"] == "complete"
+    assert body["candidates"] == []
+
+
+def test_osv_sbom_exit_128_fails_when_packages_were_supplied_and_completes_when_empty(
+    tmp_path: Path, bindir: Path
+) -> None:
+    fake(
+        bindir,
+        "osv-scanner",
+        "print('No package sources found, --help for usage information.', file=sys.stderr)\n"
+        "sys.exit(128)\n",
+    )
+    nonempty = reports.osv_sbom_report(
+        context(tmp_path), syft(tmp_path), scanner="osv-scanner", timeout=60
+    )
+    assert nonempty["provenance"]["status"] == "failed"
+    assert nonempty["candidates"] == []
+
+    empty_sbom = tmp_path / "empty.syft.json"
+    empty_sbom.write_text(
+        json.dumps(
+            {
+                "source": {"name": "img", "metadata": {"userInput": "registry.example.test/img"}},
+                "artifacts": [],
+                "artifactRelationships": [],
+            }
+        )
+    )
+    empty = reports.osv_sbom_report(
+        context(tmp_path), empty_sbom, scanner="osv-scanner", timeout=60
+    )
+    assert empty["provenance"]["status"] == "complete"
+    assert empty["candidates"] == []
+
+
 def test_a_failed_sbom_scan_keeps_its_counts_and_lists_grypes_matches_undeduped(
     tmp_path: Path,
 ) -> None:
@@ -715,3 +810,53 @@ def test_the_toolchain_doctors_doors() -> None:
     assert reports.populatable_tools() == {"grype"}
     assert reports.toolchain_failures([missing, ready]) == ["gitleaks: not found on PATH"]
     assert reports.tool_stamp(ready) == "opengrep 1.25.0"
+
+
+def test_air_gapped_config_validates_opengrep_rules_offline(tmp_path: Path, bindir: Path) -> None:
+    fake(
+        bindir,
+        "opengrep",
+        "if args and args[0] == 'validate':\n"
+        "    sys.stderr.write('offline: semgrep.dev unreachable\\n')\n"
+        "    sys.exit(2)\n"
+        + OPENGREP.replace(
+            '[{"level": "warn", "type": "Syntax", "message": "skipped", "path": "x.go"}]',
+            "[]",
+        ),
+    )
+    ctx = Context(
+        Config(
+            home=tmp_path / "store",
+            feeds=FeedsConfig(osv_access="air-gapped"),
+        ),
+        clock=FixedClock(NOW),
+    )
+    ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
+    baseline = pack(tmp_path)
+    ctx.register_rule_pack(baseline)
+    canaries = tmp_path / "canaries"
+    canaries.mkdir()
+    ctx.register_detection_quality("1.0", canaries, tmp_path / "canary-repos")
+    repo = checkout(tmp_path, {"main.go": "package main\n"})
+
+    quality_report = reports.opengrep_quality_report(ctx, [baseline])
+    assert quality_report.passed
+
+    scan_report = reports.opengrep_report(ctx, repo, [])
+    assert scan_report["outcome"] == "succeeded"
+
+    source = write_rule(tmp_path / "proposed", "proposed-rule")
+    intake = reports.intake_opengrep_rules(ctx, [str(source)], tmp_path / "accepted")
+    assert intake["admitted"] is True
+
+    adapter_artifact = ctx.tools.get("opengrep").scan(repo)
+    assert len(adapter_artifact.findings) == 1
+
+    assert ctx.rule_sweeper is not None
+    swept = ctx.rule_sweeper.scan(
+        SweepRepo(slug="demo", url=f"dir:{repo}"),
+        RuleFile(path=baseline / "go" / "weak-hash.yaml", ids=("weak-hash",), unauthored=False),
+        "opengrep",
+        30,
+    )
+    assert swept.error is None

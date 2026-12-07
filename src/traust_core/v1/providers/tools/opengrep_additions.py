@@ -498,6 +498,7 @@ def vet_rules(
     languages: set[str] | None,
     limits: SourceLimits | None = None,
     budget: NativeBudget,
+    offline: bool = False,
 ) -> Iterator[RuleBatch]:
     """Isolate native failures by bounded bisection, retaining accepted snapshots."""
     native_budget = budget
@@ -515,7 +516,7 @@ def vet_rules(
                 )
                 candidates.update(good)
                 refused.extend(bad)
-            native_budget.plan(native_calls(tuple(candidates)) + 128, extend=True)
+            native_budget.plan(native_calls(tuple(candidates), offline=offline) + 128, extend=True)
         except (SourceBudgetError, NativeBudgetError) as error:
             check = (
                 AdditionCheck.BUDGET
@@ -540,6 +541,7 @@ def vet_rules(
                         timeout=timeout,
                         limits=limits,
                         budget=native_budget,
+                        offline=offline,
                     )
                 )
             except (NativeBudgetError, SourceBudgetError) as error:

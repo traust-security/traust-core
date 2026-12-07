@@ -49,7 +49,9 @@ Doc = dict[str, Any]
 HEAD_SECONDS = 15.0
 # osv-scanner exits 0 (no vulnerabilities), 1 (found) or 128 (no packages); anything else is an
 # error even with JSON: a missing offline database exits 127 with a clean-looking result.
-OSV_SCANNER_OK_EXITS = (0, 1, 128)
+OSV_SCANNER_OK_EXITS = (0, 1, osv.OSV_SCANNER_NO_PACKAGES_EXIT)
+# Env vars osv-scanner reads to locate an adopter-provided offline OSV database.
+OSV_SCANNER_KEEP_ENV = ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME")
 OSV_AIR_GAPPED_HELP = (
     "air-gapped OSV scanning needs osv-scanner and an offline OSV database, both "
     "provided by you (the harness installs neither) — see docs/setup.md "
@@ -71,7 +73,12 @@ def opengrep_quality_report(
     """Run the native rule-quality gate without opening the record store."""
     runner = _runner(ctx, ("opengrep", binary), max(timeout, opengrep.SCAN_TIMEOUT))
     with checked_rules(
-        rules, runner, load=yaml_documents, binary=binary, timeout=timeout
+        rules,
+        runner,
+        load=yaml_documents,
+        binary=binary,
+        timeout=timeout,
+        offline=ctx.config.air_gapped,
     ) as checked:
         return checked.report
 
@@ -105,6 +112,7 @@ def opengrep_report(
         additive=((adopter_pack,) if adopter_pack else ()) + tuple(add_rules),
         timeout=timeout,
         opengrep_bin=binary,
+        offline=ctx.config.air_gapped,
     )
 
 
@@ -130,6 +138,7 @@ def intake_opengrep_rules(
         load=yaml_documents,
         timeout=timeout,
         binary=binary,
+        offline=ctx.config.air_gapped,
     )
 
 
@@ -259,11 +268,11 @@ def osv_report(
     when `scanner` names its binary (`freeze` adds `--offline`)."""
     if scanner is None:
         return osv.scan_api(repo, osv_lookup(ctx), ctx.clock, resolver=ctx.deps_dev)
-    process = _runner(ctx, (scanner,), timeout)
+    process = _runner(ctx, (scanner,), timeout, extra_keep_env=OSV_SCANNER_KEEP_ENV)
 
     def run() -> Doc:
         done, invocation = osv.run_scanner(process, scanner, repo, timeout, freeze=freeze)
-        scan = _scanner_json(done, json_first=True)
+        scan = _scanner_json(done, json_first=True, allow_empty_no_packages=True)
         return {
             "provenance": {
                 "source": "osv-scanner",
@@ -298,7 +307,10 @@ def osv_sbom_report(
 
         def run() -> Doc:
             done, invocation = osv_sbom.run_offline(
-                _runner(ctx, (scanner,), timeout), scanner, packages, timeout
+                _runner(ctx, (scanner,), timeout, extra_keep_env=OSV_SCANNER_KEEP_ENV),
+                scanner,
+                packages,
+                timeout,
             )
             return {
                 "provenance": {
@@ -306,7 +318,9 @@ def osv_sbom_report(
                     "invocation": invocation,
                     "status": "complete",
                 },
-                "candidates": osv_sbom.parse_offline(_scanner_json(done), packages),
+                "candidates": osv_sbom.parse_offline(
+                    _scanner_json(done, allow_empty_no_packages=not packages), packages
+                ),
             }
 
         body = _offline(scanner, run)
@@ -382,16 +396,28 @@ def _failed_body(detail: str) -> Doc:
     }
 
 
-def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:
+def _scanner_json(
+    done: ProcessResult,
+    *,
+    json_first: bool = False,
+    allow_empty_no_packages: bool = False,
+) -> Doc:
     stdout = done.stdout.decode(errors="replace")
     stderr = done.stderr.decode(errors="replace")
+    if (
+        allow_empty_no_packages
+        and done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT
+        and not stdout.strip()
+    ):
+        return {"results": []}
     printed_json = stdout.strip().startswith("{")
     if json_first and not printed_json:
         raise RuntimeError(
             f"osv-scanner produced no JSON (exit {done.returncode}):\n"
             f"{(stderr or stdout).strip()[:2000]}"
         )
-    if done.returncode not in OSV_SCANNER_OK_EXITS or not printed_json:
+    ok_exits = OSV_SCANNER_OK_EXITS if allow_empty_no_packages else (0, 1)
+    if done.returncode not in ok_exits or not printed_json:
         errors = [ln for ln in stderr.splitlines() if "rror" in ln or "unable" in ln]
         raise RuntimeError(
             f"osv-scanner failed (exit {done.returncode}): "
@@ -403,10 +429,16 @@ def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:
         raise RuntimeError(f"osv-scanner printed invalid JSON (exit {done.returncode}): {e}") from e
 
 
-def _runner(ctx: Context, binaries: Sequence[str], timeout: float) -> ProcessRunner:
+def _runner(
+    ctx: Context,
+    binaries: Sequence[str],
+    timeout: float,
+    *,
+    extra_keep_env: Sequence[str] = (),
+) -> ProcessRunner:
     return ProcessRunner(
         {Path(b).name for b in binaries},
-        keep_env=ctx.config.process.keep_env,
+        keep_env=tuple(dict.fromkeys((*ctx.config.process.keep_env, *extra_keep_env))),
         timeout_seconds=timeout,
     )
 
