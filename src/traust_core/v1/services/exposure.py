@@ -2015,6 +2015,10 @@ class ExposureService:
                 result = result.model_copy(
                     update={
                         "outcome": MatchOutcome.FINDING,
+                        # filed though its row eliminates: the block says why it stands
+                        "dependency": result.dependency.model_copy(
+                            update={"gap": ImpactState.UNDETERMINED}
+                        ),
                         "unverified": True,
                         "gap": ImpactState.UNDETERMINED,
                         "rationale": "its impact analysis failed this run, so what it recorded "

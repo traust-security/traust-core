@@ -18,8 +18,10 @@ from tests.v1.services.reporting.documents import (
     severity_evidence_scan,
     write,
 )
+from traust_core.v1 import contracts
 from traust_core.v1.services.reporting import ReportingService, ReportValidation
 from traust_core.v1.services.reporting.checks import (
+    _ELIMINATING,
     SEVERITY_EVIDENCE_SINCE,
     cross_validate,
     cross_validate_vuln_findings,
@@ -103,17 +105,67 @@ def test_a_vector_the_calculator_cannot_score_is_an_error(
 
 
 @pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
-@pytest.mark.parametrize("gates", [None, "ran", []])
-def test_a_missing_precision_gates_block_is_an_error(
+def test_a_missing_precision_gates_block_is_an_error(build: Build, check: Any, name: str) -> None:
+    document = build()
+    del document["metadata"]["additional"]["precision_gates"]
+    [error] = _evidence_errors(check, document)
+    assert "metadata.additional.precision_gates is required" in error
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+@pytest.mark.parametrize(
+    "gates",
+    [
+        "ran",
+        [],
+        {},
+        {"crit_high_evaluated": 1},
+        {"fired": []},
+        {"crit_high_evaluated": -1, "fired": []},
+        {"crit_high_evaluated": True, "fired": []},
+        {"crit_high_evaluated": 1, "fired": [{"candidate": "x", "gate": "dependency"}]},
+    ],
+)
+def test_a_precision_gates_block_that_records_nothing_is_an_error(
     build: Build, check: Any, name: str, gates: Any
 ) -> None:
     document = build()
-    if gates is None:
-        del document["metadata"]["additional"]["precision_gates"]
-    else:
-        document["metadata"]["additional"]["precision_gates"] = gates
+    document["metadata"]["additional"]["precision_gates"] = gates
     [error] = _evidence_errors(check, document)
-    assert "metadata.additional.precision_gates is required" in error
+    assert "metadata.additional.precision_gates is malformed" in error
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+def test_a_fired_gate_record_passes(build: Build, check: Any, name: str) -> None:
+    document = build()
+    document["metadata"]["additional"]["precision_gates"] = {
+        "crit_high_evaluated": 2,
+        "fired": [{"candidate": "x", "gate": "dependency", "action": "dependency_audit"}],
+    }
+    assert _evidence_errors(check, document) == []
+
+
+def test_a_new_scan_is_checked_by_its_own_date_never_a_cumulative_stamp() -> None:
+    scan = severity_evidence_scan()
+    scan["metadata"]["additional"]["cumulative"] = {"original_report_date": "2026-01-01"}
+    scan["findings"][0]["severity"] = "low"
+    assert any("is not 'high'" in e for e in _errors(cross_validate_vuln_findings, scan))
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+@pytest.mark.parametrize(("score", "errs"), [(7.5, False), (7, True), (9.8, True), (5.3, True)])
+def test_a_stated_score_is_the_one_its_vector_computes(
+    build: Build, check: Any, name: str, score: float, errs: bool
+) -> None:
+    document = build()
+    document["findings"][0]["cvss"]["score"] = score
+    found = [e for e in _evidence_errors(check, document) if "cvss.score" in e]
+    assert bool(found) is errs, found
+
+
+def test_the_eliminating_classifications_are_the_contracts_own() -> None:
+    assert {str(c) for c in _ELIMINATING} == {"version_not_in_range", "not_imported"}
+    assert {str(c) for c in _ELIMINATING} <= set(contracts.enum_values("impact-classification"))
 
 
 @pytest.mark.parametrize(("build", "check", "name"), FAMILIES)

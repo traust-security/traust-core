@@ -420,8 +420,12 @@ def test_an_advisory_whose_analysis_failed_is_never_eliminated(
         ImpactState.UNDETERMINED,
     )
     assert "failed this run" in result.rationale
+    # its block still names the eliminating row, so it says why the match stands
+    assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
+    assert result.dependency.gap is ImpactState.UNDETERMINED
     [other] = service.adjudicate(head, [match("4.17.21")], unanalysed=[GHSA]).results
     assert other.outcome is MatchOutcome.NOT_AFFECTED
+    assert other.dependency.gap is None
 
 
 ALIASED = LODASH.model_copy(update={"aliases": (GHSA,)})
