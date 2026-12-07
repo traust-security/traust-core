@@ -73,7 +73,12 @@ def opengrep_quality_report(
     """Run the native rule-quality gate without opening the record store."""
     runner = _runner(ctx, ("opengrep", binary), max(timeout, opengrep.SCAN_TIMEOUT))
     with checked_rules(
-        rules, runner, load=yaml_documents, binary=binary, timeout=timeout
+        rules,
+        runner,
+        load=yaml_documents,
+        binary=binary,
+        timeout=timeout,
+        offline=ctx.config.feeds.osv_access == "air-gapped",
     ) as checked:
         return checked.report
 
@@ -107,6 +112,7 @@ def opengrep_report(
         additive=((adopter_pack,) if adopter_pack else ()) + tuple(add_rules),
         timeout=timeout,
         opengrep_bin=binary,
+        offline=ctx.config.feeds.osv_access == "air-gapped",
     )
 
 
@@ -132,6 +138,7 @@ def intake_opengrep_rules(
         load=yaml_documents,
         timeout=timeout,
         binary=binary,
+        offline=ctx.config.feeds.osv_access == "air-gapped",
     )
 
 

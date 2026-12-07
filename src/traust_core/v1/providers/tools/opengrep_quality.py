@@ -177,6 +177,11 @@ class _Tests(Dto):
     fixtest_results: dict[str, JsonValue]
 
 
+class _DryRun(Dto):
+    errors: tuple[JsonValue, ...]
+    skipped_rules: tuple[JsonValue, ...] = ()
+
+
 @dataclass(frozen=True, slots=True)
 class CheckedRules:
     configs: tuple[Path, ...]
@@ -373,20 +378,52 @@ def _process_failure(error: ServiceError | ValidationError) -> str:
 
 def _validate(
     root: Path,
+    configs: Sequence[Path],
     runner: ProcessRunner,
     binary: str,
     timeout: int,
     problems: Sequence[str],
     budget: NativeBudget | None,
+    *,
+    offline: bool = False,
 ) -> ProposalCheck:
     issues = list(problems)
     try:
-        result = _run(runner, [binary, "validate", str(root)], timeout, budget)
-        output = (result.stdout + result.stderr).decode(errors="replace")
-        if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
-            issues.append(f"native validate exited {result.returncode} or reported errors")
+        if offline:
+            if configs:
+                empty = root / "empty"
+                empty.mkdir(exist_ok=True)
+                argv = [
+                    binary,
+                    "scan",
+                    "--dryrun",
+                    "--strict",
+                    "--no-git-ignore",
+                    "--json",
+                    "--quiet",
+                    *(arg for config in configs for arg in ("--config", str(config))),
+                    "--",
+                    str(empty),
+                ]
+                result = _run(runner, argv, timeout, budget)
+                output = (result.stdout + result.stderr).decode(errors="replace")
+                if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
+                    issues.append(f"native validate exited {result.returncode} or reported errors")
+                else:
+                    dryrun = _DryRun.model_validate_json(result.stdout)
+                    if dryrun.errors or dryrun.skipped_rules:
+                        issues.append(
+                            f"native validate exited {result.returncode} or reported errors"
+                        )
+        else:
+            result = _run(runner, [binary, "validate", str(root)], timeout, budget)
+            output = (result.stdout + result.stderr).decode(errors="replace")
+            if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
+                issues.append(f"native validate exited {result.returncode} or reported errors")
     except NativeBudgetError:
         raise
+    except ModelValidationError:
+        issues.append("native validate returned invalid output")
     except (ServiceError, ValidationError) as error:
         issues.append(_process_failure(error))
     return ProposalCheck(
@@ -536,6 +573,7 @@ def checked_rules(
     examples: Mapping[str, str] | None = None,
     limits: SourceLimits | None = None,
     budget: NativeBudget | None = None,
+    offline: bool = False,
 ) -> Iterator[CheckedRules]:
     """Validate and test a private snapshot; only that snapshot may be scanned."""
     with tempfile.TemporaryDirectory(prefix="opengrep-quality-") as temporary:
@@ -545,7 +583,9 @@ def checked_rules(
         )
         if budget is not None:
             budget.plan(native_calls(configs))
-        validation = _validate(root, runner, binary, timeout, problems, budget)
+        validation = _validate(
+            root, configs, runner, binary, timeout, problems, budget, offline=offline
+        )
         testing = (
             _tests(root, configs, rules, fixtures, runner, binary, timeout, budget)
             if validation.passed

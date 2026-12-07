@@ -27,7 +27,7 @@ from traust_core.v1.providers.process import (
 from traust_core.v1.providers.tools import detection_quality as sweep_provider
 from traust_core.v1.providers.tools import opengrep_additions as additions
 from traust_core.v1.providers.tools import opengrep_quality as quality
-from traust_core.v1.providers.tools.opengrep import SupplementalPack, execute_scan
+from traust_core.v1.providers.tools.opengrep import SupplementalPack, execute_scan, intake_rules
 from traust_core.v1.providers.tools.opengrep_quality import (
     NativeBudget,
     RuleQualityError,
@@ -76,6 +76,18 @@ class NativeRunner:
             elif self.failure == "test-wrong-type":
                 check["passed"] = "true"
             output = json.dumps(data).encode()
+        elif args[1] == "scan" and "--dryrun" in args:
+            if self.failure == "dryrun-exit":
+                code = 7
+                output = b"PRIVATE_NATIVE_SENTINEL"
+            elif self.failure == "dryrun-errors":
+                output = b'{"errors":[{"type":"InvalidRuleSchemaError"}],"skipped_rules":[]}'
+            elif self.failure == "dryrun-skipped":
+                output = b'{"errors":[],"skipped_rules":[{"rule_id":"example-rule"}]}'
+            elif self.failure == "dryrun-invalid-json":
+                output = b"PRIVATE_NATIVE_SENTINEL"
+            elif self.failure == "dryrun-bad-schema":
+                output = b'{"errors":"PRIVATE_NATIVE_SENTINEL"}'
         elif args[1] == "scan":
             self.scanned = True
             output = b'{"results":[],"errors":[],"paths":{"scanned":["app.py"]}}'
@@ -756,3 +768,142 @@ def test_large_mixed_packs_plan_single_target_native_work(
             assert len(runner.calls) == 2 + fixture_count
             assert sum(call[1] == "test" and "--config" not in call for call in runner.calls) == 1
             assert sum("--config" in call for call in runner.calls) == fixture_count
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "dryrun-exit",
+        "dryrun-errors",
+        "dryrun-skipped",
+        "dryrun-invalid-json",
+        "dryrun-bad-schema",
+    ],
+)
+def test_offline_validation_fails_closed_without_scanning_or_leaking(
+    tmp_path: Path, failure: str
+) -> None:
+    config = write_rule(tmp_path / "pack")
+    target = tmp_path / "checkout"
+    target.mkdir()
+    (target / "app.py").write_text("dangerous(value)\n")
+    runner = NativeRunner(failure)
+    with pytest.raises(RuleQualityError) as caught:
+        execute_scan(
+            target,
+            [],
+            pack=config.parent,
+            runner=runner,
+            checkouts=NoCheckouts(),
+            load=yaml_documents,
+            clock=FIXED_CLOCK,
+            offline=True,
+        )
+    assert not runner.scanned
+    assert all(call[1] != "validate" for call in runner.calls)
+    assert "PRIVATE_NATIVE_SENTINEL" not in str(caught.value)
+    assert "PRIVATE_NATIVE_SENTINEL" not in caught.value.report.model_dump_json()
+
+
+def test_offline_validation_threads_through_scan_additions_intake_and_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    baseline = write_rule(tmp_path / "pack", "baseline-rule")
+    extra = write_rule(tmp_path / "extra", "extra-rule")
+    target = tmp_path / "checkout"
+    target.mkdir()
+    (target / "app.py").write_text("dangerous(value)\n")
+
+    scan_runner = NativeRunner()
+    report = execute_scan(
+        target,
+        [],
+        pack=baseline.parent,
+        runner=scan_runner,
+        checkouts=NoCheckouts(),
+        load=yaml_documents,
+        additive=(str(extra),),
+        clock=FIXED_CLOCK,
+        offline=True,
+    )
+    assert report["outcome"] == "succeeded"
+    assert all(call[1] != "validate" for call in scan_runner.calls)
+    assert sum(call[1] == "scan" and "--dryrun" in call for call in scan_runner.calls) == 2
+
+    intake_runner = NativeRunner()
+    intake = intake_rules(
+        [str(extra)],
+        tmp_path / "accepted",
+        pack=baseline.parent,
+        supplements=(),
+        runner=intake_runner,
+        clock=FIXED_CLOCK,
+        checkouts=NoCheckouts(),
+        load=yaml_documents,
+        timeout=30,
+        binary="opengrep",
+        offline=True,
+    )
+    assert intake["admitted"] is True
+    assert all(call[1] != "validate" for call in intake_runner.calls)
+    assert sum(call[1] == "scan" and "--dryrun" in call for call in intake_runner.calls) == 1
+
+    sweep_runner = NativeRunner()
+    monkeypatch.setattr(sweep_provider, "ProcessRunner", lambda *a, **kw: sweep_runner)
+    sweeper = sweep_provider.OpengrepRuleSweep(
+        baseline.parent, (), NoCheckouts(), load=yaml_documents, offline=True
+    )
+    swept = sweeper.scan(
+        SweepRepo(slug="demo", url=f"dir:{target}"),
+        RuleFile(path=baseline, ids=("baseline-rule",), unauthored=False),
+        "opengrep",
+        30,
+    )
+    assert swept.error is None
+    assert all(call[1] != "validate" for call in sweep_runner.calls)
+    assert sum(call[1] == "scan" and "--dryrun" in call for call in sweep_runner.calls) == 1
+
+    empty_dir = tmp_path / "empty-pack"
+    empty_dir.mkdir()
+    empty_runner = NativeRunner()
+    with checked_rules([empty_dir], empty_runner, load=yaml_documents, offline=True) as checked:
+        assert not checked.report.passed
+        assert "no authored rules found" in checked.report.checks[0].detail
+    assert empty_runner.calls == []
+
+
+@pytest.mark.skipif(not shutil.which("opengrep"), reason="real Opengrep integration")
+def test_real_offline_validation_handles_directory_fixture_yaml_and_bad_patterns(
+    tmp_path: Path,
+) -> None:
+    rule_dir = tmp_path / "pack"
+    rule_dir.mkdir()
+    rule = rule_dir / "policy.yaml"
+    rule.write_text(
+        "rules:\n"
+        "  - id: yaml-policy\n"
+        "    languages: [yaml]\n"
+        "    severity: WARNING\n"
+        "    message: privileged\n"
+        '    pattern: "privileged: true"\n',
+        encoding="utf-8",
+    )
+    fixtures = rule_dir / "policy"
+    fixtures.mkdir()
+    (fixtures / "k8s.yaml").write_text(
+        "# ruleid: yaml-policy\nprivileged: true\n# ok: yaml-policy\nprivileged: false\n",
+        encoding="utf-8",
+    )
+    with checked_rules(
+        [rule], ProcessRunner(["opengrep"]), load=yaml_documents, offline=True
+    ) as checked:
+        assert checked.report.passed
+
+    sentinel = "PRIVATE_NATIVE_SENTINEL"
+    bad = write_rule(tmp_path / "bad")
+    bad.write_text(bad.read_text().replace("dangerous($X)", f"{sentinel}("))
+    with checked_rules(
+        [bad], ProcessRunner(["opengrep"]), load=yaml_documents, offline=True
+    ) as checked:
+        assert not checked.report.passed
+        assert sentinel not in checked.report.model_dump_json()

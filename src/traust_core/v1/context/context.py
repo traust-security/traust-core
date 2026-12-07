@@ -807,7 +807,11 @@ class Context:
             checkouts=self.checkouts,
         )
         self.rule_sweeper = OpengrepRuleSweep(
-            self.rule_pack, self.config.process.keep_env, self.checkouts, load=yaml_documents
+            self.rule_pack,
+            self.config.process.keep_env,
+            self.checkouts,
+            load=yaml_documents,
+            offline=self.config.feeds.osv_access == "air-gapped",
         )
 
     def register_rule_drafts(self, root: Path) -> None:
