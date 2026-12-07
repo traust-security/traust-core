@@ -304,10 +304,10 @@ def osv_sbom_report(
     or by offline osv-scanner when `scanner` names its binary. With `grype`'s JSON for the same
     SBOM: grype's matches on OS-installed packages (`grype_os_installed`), duplicates tagged."""
     doc = osv_sbom.load_syft(sbom)
+    packages, stats = osv_sbom.collect_sbom_packages(doc)
     if scanner is None:
         body = osv_sbom.scan_sbom(doc, osv_lookup(ctx), ctx.clock)
     else:
-        packages, stats = osv_sbom.collect_sbom_packages(doc)
 
         def run() -> Doc:
             done, invocation = osv_sbom.run_offline(
@@ -330,6 +330,15 @@ def osv_sbom_report(
 
         body = _offline(scanner, run)
         osv_sbom.with_stats(body["provenance"], stats, doc)
+    if not packages and stats["skipped_unversioned"] and body["provenance"]["status"] != "failed":
+        body["provenance"].update(
+            status="failed",
+            failure={
+                "status": ImpactState.COVERAGE_UNKNOWN.value,
+                "detail": f"{stats['skipped_unversioned']} language package(s) in the SBOM carry "
+                "no usable version, so none was looked up: their advisories are unknown",
+            },
+        )
     if grype is not None:
         grype_doc = dict(grype)
         matches = osv_sbom.grype_os_installed_matches(grype_doc, doc)
@@ -403,12 +412,11 @@ def _failed_body(detail: str, status: str = "error") -> Doc:
 
 def _not_scanned(done: ProcessResult, invocation: str, tool_version: str) -> Doc:
     """osv-scanner found no package source (exit 128): nothing was scanned, so the checkout's
-    dependencies are a coverage gap, never zero advisories."""
-    stderr = done.stderr.decode(errors="replace").strip()
+    dependencies are a coverage gap, never zero advisories. Its stderr stays out of the report."""
     body = _failed_body(
-        "osv-scanner found no package source it can scan (exit 128), so no dependency was "
-        "checked: a checkout without a lockfile needs one, an SBOM or a build to establish its "
-        f"installed versions. {stderr[-500:]}".strip(),
+        f"osv-scanner found no package source it can scan (exit {done.returncode}), so no "
+        "dependency was checked: a checkout without a lockfile needs one, an SBOM or a build to "
+        "establish its installed versions",
         ImpactState.COVERAGE_UNKNOWN.value,
     )
     body["provenance"].update(tool_version=tool_version, invocation=invocation)
@@ -443,9 +451,13 @@ def _runner(
     *,
     extra_keep_env: Sequence[str] = (),
 ) -> ProcessRunner:
+    process = ctx.config.process
+    # an operator's explicit process.keep_env is the whole policy; extras only extend the default
+    explicit = "keep_env" in process.model_fields_set
+    keep = process.keep_env if explicit else (*process.keep_env, *extra_keep_env)
     return ProcessRunner(
         {Path(b).name for b in binaries},
-        keep_env=tuple(dict.fromkeys((*ctx.config.process.keep_env, *extra_keep_env))),
+        keep_env=tuple(dict.fromkeys(keep)),
         timeout_seconds=timeout,
     )
 

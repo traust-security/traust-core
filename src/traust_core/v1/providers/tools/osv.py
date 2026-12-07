@@ -823,6 +823,10 @@ def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLe
     )
 
 
+# the failure reasons the OSV runs write; any other value is never echoed into an error
+_FAILURE_REASONS = frozenset({"error", "quota-deferred", "unreachable", "coverage_unknown"})
+
+
 def _refuse_unscanned(doc: ScanOutput) -> None:
     """Core's body states its run in `provenance`; `traust adapters osv` writes it as `metadata`."""
     if not isinstance(doc, Mapping):
@@ -832,7 +836,8 @@ def _refuse_unscanned(doc: ScanOutput) -> None:
         if isinstance(run, Mapping) and run.get("status") == "failed":
             failure = run.get("failure")
             why = failure.get("status") if isinstance(failure, Mapping) else None
+            reason = why if isinstance(why, str) and why in _FAILURE_REASONS else "unknown"
             raise ValidationError(
-                f"OSV pre-scan output: the run did not scan (failed: {why or 'unknown'}), so its "
+                f"OSV pre-scan output: the run did not scan (failed: {reason}), so its "
                 "empty candidates are not a clean scan; record a coverage gap instead"
             )

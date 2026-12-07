@@ -206,3 +206,13 @@ def test_an_osv_run_that_scanned_keeps_its_candidates_whatever_its_coverage(stat
     }
     [match], leads = read_matches(osv=doc)
     assert match.module == "lodash" and leads == []
+
+
+@pytest.mark.parametrize(
+    "reason", ["private-detail-marker", ["private-detail-marker"], {"k": "private-detail-marker"}]
+)
+def test_an_unrecognised_failure_reason_is_refused_without_being_echoed(reason: object) -> None:
+    failed = {"metadata": {"status": "failed", "failure": {"status": reason}}, "candidates": []}
+    with pytest.raises(ValidationError, match=r"did not scan \(failed: unknown\)") as raised:
+        read_matches(osv=failed)
+    assert "private-detail-marker" not in str(raised.value)
