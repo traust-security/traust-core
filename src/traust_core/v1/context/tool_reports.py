@@ -78,7 +78,7 @@ def opengrep_quality_report(
         load=yaml_documents,
         binary=binary,
         timeout=timeout,
-        offline=ctx.config.feeds.osv_access == "air-gapped",
+        offline=ctx.config.air_gapped,
     ) as checked:
         return checked.report
 
@@ -112,7 +112,7 @@ def opengrep_report(
         additive=((adopter_pack,) if adopter_pack else ()) + tuple(add_rules),
         timeout=timeout,
         opengrep_bin=binary,
-        offline=ctx.config.feeds.osv_access == "air-gapped",
+        offline=ctx.config.air_gapped,
     )
 
 
@@ -138,7 +138,7 @@ def intake_opengrep_rules(
         load=yaml_documents,
         timeout=timeout,
         binary=binary,
-        offline=ctx.config.feeds.osv_access == "air-gapped",
+        offline=ctx.config.air_gapped,
     )
 
 

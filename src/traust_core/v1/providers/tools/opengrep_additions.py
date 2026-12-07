@@ -516,7 +516,7 @@ def vet_rules(
                 )
                 candidates.update(good)
                 refused.extend(bad)
-            native_budget.plan(native_calls(tuple(candidates)) + 128, extend=True)
+            native_budget.plan(native_calls(tuple(candidates), offline=offline) + 128, extend=True)
         except (SourceBudgetError, NativeBudgetError) as error:
             check = (
                 AdditionCheck.BUDGET

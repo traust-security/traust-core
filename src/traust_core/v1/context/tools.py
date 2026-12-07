@@ -102,7 +102,7 @@ def scanner_tools(ctx: Context) -> tuple[AdapterTool[Any], ...]:
                 if ctx.config.locations.opengrep_adopter_rules is not None
                 else ()
             ),
-            offline=ctx.config.feeds.osv_access == "air-gapped",
+            offline=ctx.config.air_gapped,
         )
 
     java_opts = os.environ.get("JOERN_JAVA_OPTS", joern.DEFAULT_JAVA_OPTS)

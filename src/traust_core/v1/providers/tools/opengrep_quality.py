@@ -376,6 +376,24 @@ def _process_failure(error: ServiceError | ValidationError) -> str:
     return "native process could not complete"
 
 
+OFFLINE_VALIDATE_DETAIL = "offline dry-run validation (remote metachecks skipped)"
+_VALIDATE_CONFIG_CHUNK = 256
+
+
+def _offline_validate_batches(root: Path, configs: Sequence[Path]) -> list[tuple[str, ...]]:
+    directories, ordinary = [], []
+    for config in configs:
+        (directories if config.with_suffix("").is_dir() else ordinary).append(config)
+    targets: list[str] = []
+    if ordinary:
+        targets.append(str(root / "ordinary"))
+    targets.extend(str(config) for config in directories)
+    return [
+        tuple(targets[i : i + _VALIDATE_CONFIG_CHUNK])
+        for i in range(0, len(targets), _VALIDATE_CONFIG_CHUNK)
+    ]
+
+
 def _validate(
     root: Path,
     configs: Sequence[Path],
@@ -390,9 +408,11 @@ def _validate(
     issues = list(problems)
     try:
         if offline:
-            if configs:
+            batches = _offline_validate_batches(root, configs)
+            if batches:
                 empty = root / "empty"
                 empty.mkdir(exist_ok=True)
+            for batch in batches:
                 argv = [
                     binary,
                     "scan",
@@ -401,7 +421,7 @@ def _validate(
                     "--no-git-ignore",
                     "--json",
                     "--quiet",
-                    *(arg for config in configs for arg in ("--config", str(config))),
+                    *(arg for target in batch for arg in ("--config", target)),
                     "--",
                     str(empty),
                 ]
@@ -409,12 +429,14 @@ def _validate(
                 output = (result.stdout + result.stderr).decode(errors="replace")
                 if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
                     issues.append(f"native validate exited {result.returncode} or reported errors")
-                else:
-                    dryrun = _DryRun.model_validate_json(result.stdout)
-                    if dryrun.errors or dryrun.skipped_rules:
-                        issues.append(
-                            f"native validate exited {result.returncode} or reported errors"
-                        )
+                    break
+                dryrun = _DryRun.model_validate_json(result.stdout)
+                if dryrun.errors:
+                    issues.append("native validate reported errors")
+                if dryrun.skipped_rules:
+                    issues.append("native validate skipped rules")
+                if dryrun.errors or dryrun.skipped_rules:
+                    break
         else:
             result = _run(runner, [binary, "validate", str(root)], timeout, budget)
             output = (result.stdout + result.stderr).decode(errors="replace")
@@ -426,9 +448,8 @@ def _validate(
         issues.append("native validate returned invalid output")
     except (ServiceError, ValidationError) as error:
         issues.append(_process_failure(error))
-    return ProposalCheck(
-        name=ProposalCheckName.VALIDATE, passed=not issues, detail="; ".join(issues)[:3000]
-    )
+    detail = "; ".join(issues)[:3000] if issues else (OFFLINE_VALIDATE_DETAIL if offline else "")
+    return ProposalCheck(name=ProposalCheckName.VALIDATE, passed=not issues, detail=detail)
 
 
 def _test_targets(root: Path, configs: Sequence[Path]) -> Iterator[tuple[str, ...]]:
@@ -444,8 +465,9 @@ def _test_targets(root: Path, configs: Sequence[Path]) -> Iterator[tuple[str, ..
                 yield ("--config", str(config), str(target))
 
 
-def native_calls(configs: Sequence[Path]) -> int:
-    return 1 + sum(1 for _ in _test_targets(Path(), configs))
+def native_calls(configs: Sequence[Path], *, offline: bool = False) -> int:
+    validate_calls = max(1, len(_offline_validate_batches(Path(), configs))) if offline else 1
+    return validate_calls + sum(1 for _ in _test_targets(Path(), configs))
 
 
 def _test_runs(
@@ -582,7 +604,7 @@ def checked_rules(
             sources, root, examples, load, SourceBudget(limits)
         )
         if budget is not None:
-            budget.plan(native_calls(configs))
+            budget.plan(native_calls(configs, offline=offline))
         validation = _validate(
             root, configs, runner, binary, timeout, problems, budget, offline=offline
         )
