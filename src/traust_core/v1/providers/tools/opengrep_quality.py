@@ -49,6 +49,7 @@ class SourceLimits:
     depth: int = 64
     staged_files: int = 50_000
     staged_bytes: int = 256 << 20
+    lint_nodes: int = 5_000_000
 
 
 class SourceBudgetError(ValidationError):
@@ -178,6 +179,7 @@ class _Tests(Dto):
 
 
 class _DryRun(Dto):
+    results: tuple[JsonValue, ...]
     errors: tuple[JsonValue, ...]
     skipped_rules: tuple[JsonValue, ...] = ()
 
@@ -304,9 +306,18 @@ _CONTRADICTIONS = (
     ("pattern-regex", "pattern-not-regex"),
 )
 _MAX_LINT_NODES = 10_000
+_RULE_LABEL_CHARS = 120
 
 
-def _check_structure_bounds(rule: Mapping[str, object], rule_id: str) -> str | None:
+def _rule_label(rule_id: str) -> str:
+    """A single-line, bounded form of an authored rule id for diagnostics."""
+    label = "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in rule_id)
+    return label if len(label) <= _RULE_LABEL_CHARS else label[:_RULE_LABEL_CHARS] + "..."
+
+
+def _check_structure_bounds(
+    rule: Mapping[str, object], rule_id: str, budget: SourceBudget
+) -> str | None:
     active: set[int] = set()
     visited: set[int] = set()
     stack: list[tuple[object, bool]] = [(rule, False)]
@@ -327,6 +338,7 @@ def _check_structure_bounds(rule: Mapping[str, object], rule_id: str) -> str | N
         steps += 1
         if steps > _MAX_LINT_NODES:
             return f"{rule_id} exceeds rule lint traversal limit"
+        budget.charge("lint_nodes", 1 + len(node))
         active.add(node_id)
         stack.append((node, True))
         children = node.values() if isinstance(node, dict) else node
@@ -336,14 +348,15 @@ def _check_structure_bounds(rule: Mapping[str, object], rule_id: str) -> str | N
     return None
 
 
-def _lint_rule(rule: Mapping[str, object], rule_id: str) -> list[str]:
-    if bound_issue := _check_structure_bounds(rule, rule_id):
+def _lint_rule(rule: Mapping[str, object], rule_id: str, budget: SourceBudget) -> list[str]:
+    if bound_issue := _check_structure_bounds(rule, rule_id, budget):
         return [bound_issue]
-    issues: list[str] = []
+    issues: dict[str, None] = {}
     message = rule.get("message")
     if isinstance(message, str) and not message.strip():
-        issues.append(f"{rule_id} has an empty message")
+        issues[f"{rule_id} has an empty message"] = None
     visited: set[int] = set()
+    linted: set[tuple[int, bool]] = set()
     pending: list[object] = [rule]
     while pending:
         node = pending.pop()
@@ -353,13 +366,17 @@ def _lint_rule(rule: Mapping[str, object], rule_id: str) -> list[str]:
         if node_id in visited:
             continue
         visited.add(node_id)
+        budget.charge("lint_nodes", 1 + len(node))
         if isinstance(node, list):
             pending.extend(node)
             continue
         for list_key in _CLAUSE_LIST_KEYS:
             items = node.get(list_key)
-            if not isinstance(items, list):
+            contradictions = list_key == "patterns"
+            if not isinstance(items, list) or (id(items), contradictions) in linted:
                 continue
+            linted.add((id(items), contradictions))
+            budget.charge("lint_nodes", len(items))
             seen: set[tuple[str, str]] = set()
             by_key: dict[str, set[str]] = {}
             for item in items:
@@ -370,18 +387,18 @@ def _lint_rule(rule: Mapping[str, object], rule_id: str) -> list[str]:
                     normalized = value if key in _REGEX_LEAF_KEYS else value.strip()
                     pair = (key, normalized)
                     if pair in seen:
-                        issues.append(f"{rule_id} contains duplicate pattern clauses")
+                        issues[f"{rule_id} contains duplicate pattern clauses"] = None
                     seen.add(pair)
                     by_key.setdefault(key, set()).add(normalized)
-            if list_key == "patterns":
+            if contradictions:
                 for pos, neg in _CONTRADICTIONS:
                     if by_key.get(pos, set()) & by_key.get(neg, set()):
-                        issues.append(f"{rule_id} contains contradictory pattern clauses")
+                        issues[f"{rule_id} contains contradictory pattern clauses"] = None
         for key in _CLAUSE_CONTAINER_KEYS:
             child = node.get(key)
             if isinstance(child, (dict, list)):
                 pending.append(child)
-    return list(dict.fromkeys(issues))
+    return list(issues)
 
 
 def _snapshot(
@@ -408,10 +425,11 @@ def _snapshot(
             relative = path.relative_to(boundary)
             seen.add(path)
             text = read_rule_text(path, boundary, budget=budget)
+            paired = path.with_suffix("").is_dir()
             # Native pairing ignores dotted config basenames such as rule.skeleton.yaml.
             destination = (
                 root
-                / ("directory-fixtures" if path.with_suffix("").is_dir() else "ordinary")
+                / ("directory-fixtures" if paired else "ordinary")
                 / f"source-{index}"
                 / relative.parent
                 / (relative.name + ".rules")
@@ -431,6 +449,9 @@ def _snapshot(
             budget.stage(len(text.encode("utf-8")))
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_text(text, encoding="utf-8", newline="")
+            if paired:
+                # Batching reads the staged pair, so an empty fixture folder must stage too.
+                destination.with_suffix("").mkdir(exist_ok=True)
             configs.append(destination)
             if len(documents) != 1 or not authored or not isinstance(authored[0]["rules"], list):
                 problems.append(f"{path.name} must contain one rule document")
@@ -441,13 +462,14 @@ def _snapshot(
                     problems.append(f"{path.name} contains a rule without a string id")
                     continue
                 rule_id = rule["id"]
+                label = _rule_label(rule_id)
                 if rule_id in rules:
-                    problems.append(f"duplicate rule id: {rule_id}")
+                    problems.append(f"duplicate rule id: {label}")
                 rules.append(rule_id)
                 if str(rule.get("pattern", "")).strip().startswith("TODO"):
-                    problems.append(f"{rule_id} is an unauthored skeleton")
+                    problems.append(f"{label} is an unauthored skeleton")
                 if offline:
-                    problems.extend(_lint_rule(rule, rule_id))
+                    problems.extend(_lint_rule(rule, label, budget))
             for fixture in fixture_files(path, budget=budget):
                 staged = fixture_target(path, fixture, destination)
                 text = read_rule_text(fixture, boundary, budget=budget)
@@ -489,6 +511,8 @@ def _process_failure(error: ServiceError | ValidationError) -> str:
 
 OFFLINE_VALIDATE_DETAIL = "offline validation (dry-run + local rule lints)"
 _VALIDATE_CONFIG_CHUNK = 256
+# Well under argv limits (ARG_MAX is 256 KiB on older macOS), whatever the staged path length.
+_VALIDATE_ARGV_BYTES = 64 << 10
 
 
 def _offline_validate_batches(root: Path, configs: Sequence[Path]) -> list[tuple[str, ...]]:
@@ -499,10 +523,19 @@ def _offline_validate_batches(root: Path, configs: Sequence[Path]) -> list[tuple
     if ordinary:
         targets.append(str(root / "ordinary"))
     targets.extend(str(config) for config in directories)
-    return [
-        tuple(targets[i : i + _VALIDATE_CONFIG_CHUNK])
-        for i in range(0, len(targets), _VALIDATE_CONFIG_CHUNK)
-    ]
+    batches: list[tuple[str, ...]] = []
+    batch: list[str] = []
+    size = 0
+    for target in targets:
+        cost = len(os.fsencode(target)) + len("--config") + 2
+        if batch and (len(batch) >= _VALIDATE_CONFIG_CHUNK or size + cost > _VALIDATE_ARGV_BYTES):
+            batches.append(tuple(batch))
+            batch, size = [], 0
+        batch.append(target)
+        size += cost
+    if batch:
+        batches.append(tuple(batch))
+    return batches
 
 
 def _validate(
@@ -518,7 +551,7 @@ def _validate(
 ) -> ProposalCheck:
     issues = list(problems)
     try:
-        if offline:
+        if offline and not issues:
             batches = _offline_validate_batches(root, configs)
             if batches:
                 empty = root / "empty"
@@ -548,7 +581,7 @@ def _validate(
                     issues.append("native validate skipped rules")
                 if dryrun.errors or dryrun.skipped_rules:
                     break
-        else:
+        elif not offline:
             result = _run(runner, [binary, "validate", str(root)], timeout, budget)
             output = (result.stdout + result.stderr).decode(errors="replace")
             if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
@@ -628,7 +661,9 @@ def _tests(
                     if previous is None:
                         checks[rule_id] = check
                     elif previous.matches.keys() & check.matches.keys():
-                        issues.append(f"native test returned duplicate fixtures for {rule_id}")
+                        issues.append(
+                            f"native test returned duplicate fixtures for {_rule_label(rule_id)}"
+                        )
                     else:
                         checks[rule_id] = _Check(
                             passed=previous.passed and check.passed,
@@ -642,8 +677,9 @@ def _tests(
                 if rule_id not in rules:
                     issues.append("native test returned an unrecognized rule id")
                     continue
+                label = _rule_label(rule_id)
                 if rule_id in tested:
-                    issues.append(f"native test returned duplicate receipts for {rule_id}")
+                    issues.append(f"native test returned duplicate receipts for {label}")
                 tested.add(rule_id)
                 annotations = [
                     example_lines(rule_id, fixtures[path])
@@ -654,24 +690,24 @@ def _tests(
                     quiet for _, quiet in annotations
                 ):
                     issues.append(
-                        f"{rule_id} needs both ruleid: and ok: examples in native matching fixtures"
+                        f"{label} needs both ruleid: and ok: examples in native matching fixtures"
                     )
                 if (
                     not check.passed
                     or check.errors
                     or not any(match.expected_lines for match in check.matches.values())
                 ):
-                    issues.append(f"native test did not pass {rule_id}")
+                    issues.append(f"native test did not pass {label}")
                 for name, match in check.matches.items():
                     path = Path(name).resolve()
                     if path not in fixtures:
-                        issues.append(f"native test returned an unknown fixture for {rule_id}")
+                        issues.append(f"native test returned an unknown fixture for {label}")
                         continue
                     fire, _ = example_lines(rule_id, fixtures[path])
                     if set(match.expected_lines) != fire or set(match.expected_lines) != set(
                         match.reported_lines
                     ):
-                        issues.append(f"unexpected or missing matches for {rule_id}")
+                        issues.append(f"unexpected or missing matches for {label}")
         if tested != set(rules):
             issues.append("native test did not exercise exactly the supplied rule ids")
         if any(_failed_fix(report.fixtest_results) for report in reports):
