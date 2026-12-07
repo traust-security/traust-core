@@ -311,8 +311,9 @@ _RULE_LABEL_CHARS = 120
 
 def _rule_label(rule_id: str) -> str:
     """A single-line, bounded form of an authored rule id for diagnostics."""
-    label = "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in rule_id)
-    return label if len(label) <= _RULE_LABEL_CHARS else label[:_RULE_LABEL_CHARS] + "..."
+    head = rule_id[:_RULE_LABEL_CHARS]
+    label = "".join(c if c.isprintable() else f"\\u{ord(c):04x}" for c in head)
+    return label if len(rule_id) <= _RULE_LABEL_CHARS else label + "..."
 
 
 def _check_structure_bounds(
@@ -609,8 +610,9 @@ def _test_targets(root: Path, configs: Sequence[Path]) -> Iterator[tuple[str, ..
                 yield ("--config", str(config), str(target))
 
 
-def native_calls(configs: Sequence[Path], *, offline: bool = False) -> int:
-    validate_calls = max(1, len(_offline_validate_batches(Path(), configs))) if offline else 1
+def native_calls(configs: Sequence[Path], *, offline: bool = False, root: Path = Path()) -> int:
+    """Native processes a snapshot needs; pass its staging `root` for exact offline batching."""
+    validate_calls = max(1, len(_offline_validate_batches(root, configs))) if offline else 1
     return validate_calls + sum(1 for _ in _test_targets(Path(), configs))
 
 
@@ -751,7 +753,7 @@ def checked_rules(
             sources, root, examples, load, SourceBudget(limits), offline=offline
         )
         if budget is not None:
-            budget.plan(native_calls(configs, offline=offline))
+            budget.plan(native_calls(configs, offline=offline, root=root))
         validation = _validate(
             root, configs, runner, binary, timeout, problems, budget, offline=offline
         )

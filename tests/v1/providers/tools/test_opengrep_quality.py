@@ -1397,3 +1397,59 @@ def test_rule_ids_cannot_forge_diagnostic_lines(tmp_path: Path, offline: bool) -
     assert "y" * 200 not in message
     if offline:
         assert "has an empty message" in message
+
+
+def test_rule_label_escapes_only_the_bounded_head_of_a_long_id() -> None:
+    class Tail(str):
+        def __iter__(self) -> Any:
+            pytest.fail("the label must not walk the whole id")
+
+    assert quality._rule_label(Tail("a\x1b" + "\u4e00" * 1_000_000)) == (
+        "a\\u001b" + "\u4e00" * (quality._RULE_LABEL_CHARS - 2) + "..."
+    )
+    assert quality._rule_label("short\nid") == "short\\u000aid"
+
+
+def test_offline_budget_plans_batches_on_the_real_staging_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack = tmp_path / "pack"
+    write_rule(pack, "ordinary-rule", name="ordinary")
+    rule = write_rule(pack, "dir-rule", name="dir")
+    rule.with_suffix(".py").unlink()
+    rule.with_suffix("").mkdir()
+    (rule.with_suffix("") / "sample.py").write_text(
+        "# ruleid: dir-rule\ndangerous(value)\n# ok: dir-rule\nsafe(value)\n"
+    )
+    base = (tmp_path / "t").resolve()
+    base.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(base))
+    root_length = len(str(base)) + len("/opengrep-quality-") + 8
+    ordinary_cost = root_length + len("/ordinary") + len("--config") + 2
+    staged = "/directory-fixtures/source-0/dir.yaml.rules/rule.yaml"
+    dir_cost = root_length + len(staged) + len("--config") + 2
+    # Room for both targets only when ordinary/ is counted without its staging root.
+    monkeypatch.setattr(quality, "_VALIDATE_ARGV_BYTES", ordinary_cost + dir_cost - 1)
+
+    class DirRunner(NativeRunner):
+        def run(self, argv: Sequence[str], **kwargs: Any) -> ProcessResult:
+            if argv[1] == "test" and "--config" in argv:
+                fixture = str(Path(argv[-1]))
+                match = {fixture: {"expected_lines": [2], "reported_lines": [2]}}
+                check = {"passed": True, "errors": [], "matches": match}
+                data = {
+                    "results": {argv[argv.index("--config") + 1]: {"checks": {"dir-rule": check}}},
+                    "config_missing_tests": [],
+                    "config_missing_fixtests": [],
+                    "config_with_errors": [],
+                    "fixtest_results": {},
+                }
+                return ProcessResult(tuple(argv), 0, json.dumps(data).encode(), b"", 0.01)
+            return super().run(argv, **kwargs)
+
+    runner = DirRunner()
+    budget = NativeBudget(FIXED_CLOCK)
+    with checked_rules([pack], runner, load=yaml_documents, budget=budget, offline=True) as checked:
+        assert checked.report.passed, checked.report.checks
+    assert sum(call[1] == "scan" and "--dryrun" in call for call in runner.calls) == 2
+    assert budget.calls == 0
