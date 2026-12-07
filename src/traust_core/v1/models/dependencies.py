@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from enum import StrEnum
-from typing import Any, Literal, NamedTuple, NewType, Self
+from typing import Any, NamedTuple, NewType, Self
 from uuid import UUID
 
 from pydantic import Field, JsonValue, computed_field
@@ -1185,8 +1185,6 @@ class MatchDependency(FindingDependency):
     ecosystem: Ecosystem
     installed_version: Version
     fixed_version: Version | None = None
-    # a filed match whose row says out of range or not imported: why it stands (contracts gap)
-    gap: Literal[ImpactState.UNDETERMINED] | None = None
 
 
 class RangeStatement(Model):

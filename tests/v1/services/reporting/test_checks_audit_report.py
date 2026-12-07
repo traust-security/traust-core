@@ -309,7 +309,15 @@ def test_strict_an_informational_finding_is_never_scored(
     assert (("error" if result.errors else "warn") if banded else None) == outcome, banded
 
 
-@pytest.mark.parametrize("cvss", [{"score": 7.7}, {"score": 7.7, "vector": "CVSS:3.1/AV:N"}])
+@pytest.mark.parametrize(
+    "cvss",
+    [
+        {"score": 7.7},
+        {"score": 7.7, "vector": "CVSS:3.1/AV:N"},
+        # computes 0.0: its band is informational already, so the score is what to drop
+        {"score": 7.7, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"},
+    ],
+)
 def test_strict_an_unscorable_informational_score_says_drop_the_block(
     context: CheckContext, cvss: dict[str, Any]
 ) -> None:

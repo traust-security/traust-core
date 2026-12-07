@@ -309,14 +309,22 @@ class FindingIntake:
                 if isinstance(doc, ReportArtifact)
                 else FindingCandidate.of_scan(doc.findings, repository_id)
             )
-            for candidate in with_exposures(doc, stated, advisories):
-                fingerprint = self._fingerprint(
-                    repository, self._validate(candidate), "intake binding"
-                )
-                found = self._match(
-                    uow, repository_id, (fingerprint.algo, fingerprint.value), identities
-                )
-                rows.append(found.id if found is not None and found.id in admitted else None)
+            exposed = with_exposures(doc, stated, advisories)
+            for plain, candidate in zip(stated, exposed, strict=True):
+                # the exposure identity, else the report's own: an advisory stored only after
+                # the assessment was recorded leaves its occurrence under the report identity
+                bound = None
+                for tried in dict.fromkeys((candidate, plain)):
+                    fingerprint = self._fingerprint(
+                        repository, self._validate(tried), "intake binding"
+                    )
+                    found = self._match(
+                        uow, repository_id, (fingerprint.algo, fingerprint.value), identities
+                    )
+                    if found is not None and found.id in admitted:
+                        bound = found.id
+                        break
+                rows.append(bound)
         if strict and {f for f in rows if f is not None} != admitted:
             raise IntegrityError(
                 f"assessment {assessment.id}: report labels do not cover its admitted findings"

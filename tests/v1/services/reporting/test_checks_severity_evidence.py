@@ -124,6 +124,19 @@ def test_a_missing_precision_gates_block_is_an_error(build: Build, check: Any, n
         {"crit_high_evaluated": -1, "fired": []},
         {"crit_high_evaluated": True, "fired": []},
         {"crit_high_evaluated": 1, "fired": [{"candidate": "x", "gate": "dependency"}]},
+        {"crit_high_evaluated": 1.5, "fired": []},
+        {
+            "crit_high_evaluated": 1,
+            "fired": [{"candidate": "x", "gate": "g", "action": "downgard"}],
+        },
+        {
+            "crit_high_evaluated": 1,
+            "fired": [{"candidate": " ", "gate": "g", "action": "downgraded"}],
+        },
+        {
+            "crit_high_evaluated": 1,
+            "fired": [{"candidate": "x", "gate": "", "action": "downgraded"}],
+        },
     ],
 )
 def test_a_precision_gates_block_that_records_nothing_is_an_error(
@@ -285,3 +298,14 @@ def test_a_dependency_with_no_impact_row_names_no_classification(
     document = build()
     _advisory(document, classification=None, evidence_level=None, impact_artifact=None)
     assert _errors(check, document) == []
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+def test_a_whole_number_count_is_a_count(build: Build, check: Any, name: str) -> None:
+    # JSON Schema's integer admits 0.0, so the content check does too
+    document = build()
+    document["metadata"]["additional"]["precision_gates"] = {
+        "crit_high_evaluated": 0.0,
+        "fired": [],
+    }
+    assert _evidence_errors(check, document) == []

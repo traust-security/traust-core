@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+import pydantic
+
 from traust_core.v1 import contracts
 from traust_core.v1.errors import (
     ConfigError,
@@ -18,7 +20,6 @@ from traust_core.v1.errors import (
     ForbiddenError,
     IntegrityError,
     NotFoundError,
-    TraustError,
     ValidationError,
 )
 from traust_core.v1.models.artifacts import (
@@ -49,7 +50,6 @@ from traust_core.v1.models.findings import (
     Disposition,
     Finding,
     FindingContext,
-    FindingDependency,
     FindingExternalRef,
     Label,
     Location,
@@ -566,38 +566,43 @@ class FindingDecisions:
             ),
         )
 
-    def _stated(self, assessment: Assessment) -> dict[UUID, StatedAdvisory]:
-        """Each admitted finding's advisory evidence as its own row of the assessment's report or
-        scan states it, the row bound as recording identified it. A finding no row binds (or
-        a document that can't be bound) is left out: unknown, never "no gap"."""
+    def _stated(self, assessment: Assessment) -> dict[UUID, tuple[StatedAdvisory, ...]]:
+        """Each admitted finding's advisory evidence, every row of the assessment's report or
+        scan bound to it in row order, each bound as recording identified it. A finding with
+        no readable bound row is left out: unknown, never "no gap". A missing or unbindable
+        document only leaves its findings unknown; a store failure still raises."""
         if self._intake is None:
             return {}
-        stated: dict[UUID, StatedAdvisory] = {}
+        stated: dict[UUID, list[StatedAdvisory]] = defaultdict(list)
+        unreadable: set[UUID] = set()
         for _, artifact in self._log.documents([assessment], list(_STATED_DOCUMENTS)):
-            doc = _STATED_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
             try:
+                doc = _STATED_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
                 rows = self._intake.row_findings(assessment, doc, advisories=self._advisories)
-            except TraustError:
+            except (NotFoundError, DocumentError, ValidationError, ConflictError, IntegrityError):
                 log.warning(
-                    "assessment %s: artifact %s cannot be bound to its findings",
+                    "assessment %s: artifact %s can't be read or bound to its findings",
                     assessment.id,
                     artifact.id,
                     exc_info=True,
                 )
                 continue
             for row, finding_id in zip(json.loads(doc.payload)["findings"], rows, strict=True):
-                if finding_id is not None:
-                    dependency = row.get("dependency")
-                    stated.setdefault(
+                if finding_id is None:
+                    continue
+                try:
+                    stated[finding_id].append(StatedAdvisory.of_row(row))
+                except pydantic.ValidationError:
+                    log.warning(
+                        "assessment %s: finding %s's row in artifact %s states unreadable "
+                        "advisory evidence",
+                        assessment.id,
                         finding_id,
-                        StatedAdvisory(
-                            advisory_backed=row.get("advisory_backed"),
-                            dependency=FindingDependency.model_validate(dependency)
-                            if dependency is not None
-                            else None,
-                        ),
+                        artifact.id,
+                        exc_info=True,
                     )
-        return stated
+                    unreadable.add(finding_id)
+        return {f: tuple(rows) for f, rows in stated.items() if f not in unreadable}
 
     def check(self, doc: TriageArtifact, checkout: Path) -> LintReport:
         """Lint the triage against the target checkout: after the votes, before `record`."""

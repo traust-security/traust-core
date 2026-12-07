@@ -1739,17 +1739,26 @@ class StatedAdvisory(Model):
     advisory_backed: bool | None = None
     dependency: FindingDependency | None = None
 
+    @classmethod
+    def of_row(cls, row: Mapping[str, Any]) -> StatedAdvisory:
+        dependency = row.get("dependency")
+        return cls(
+            advisory_backed=row.get("advisory_backed"),
+            dependency=None if dependency is None else FindingDependency.model_validate(dependency),
+        )
+
 
 class TriageItem(Model):
     """One reported finding to judge: the finding, how this assessment reported it, and where.
-    `stated` is its row's advisory evidence; None when no row of the assessment's report or
-    scan is bound to the finding, so an absent gap is unknown, never known absent."""
+    `stated` is the advisory evidence of every row of the assessment's report or scan bound
+    to it, in row order (one exposure may span pins); None when no readable row is bound, so
+    an absent gap is unknown, never known absent."""
 
     finding: Finding
     occurrence: Occurrence
     locations: tuple[Location, ...] = ()
     precedents: tuple[Precedent, ...] = ()
-    stated: StatedAdvisory | None = None
+    stated: tuple[StatedAdvisory, ...] | None = None
 
 
 class TriageInput(SkillInput):

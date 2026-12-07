@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import PurePath
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import pydantic
@@ -22,7 +22,7 @@ from traust_core.v1.models.base import Dto
 from traust_core.v1.models.component_target import normalize_module_path, parse_component_purl
 from traust_core.v1.models.cvss import cvss_computed_score, severity_of
 from traust_core.v1.models.ledger import DocumentVerification
-from traust_core.v1.models.vocabulary import ImpactClassification
+from traust_core.v1.models.vocabulary import ImpactClassification, Severity
 from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.services.artifact_publishing import RedactionPolicy
 
@@ -192,15 +192,33 @@ class _StatedFinding(Dto):
     dependency: _StatedDependency | None = None
 
 
+_Named = Annotated[StrictStr, pydantic.StringConstraints(pattern=r"\S")]
+
+
 class _FiredGate(Dto):
-    candidate: StrictStr
-    gate: StrictStr
+    candidate: _Named
+    gate: _Named
     action: StrictStr
+
+    @pydantic.field_validator("action")
+    @classmethod
+    def _contract_action(cls, value: str) -> str:
+        if value not in contracts.enum_values("precision-gate-action"):
+            raise ValueError(f"{value!r} is not a precision-gate-action")
+        return value
 
 
 class _PrecisionGates(Dto):
-    crit_high_evaluated: StrictInt = pydantic.Field(ge=0)
+    crit_high_evaluated: StrictInt | StrictFloat
     fired: tuple[_FiredGate, ...]
+
+    @pydantic.field_validator("crit_high_evaluated")
+    @classmethod
+    def _a_count(cls, value: float) -> float:
+        # JSON Schema's integer: a whole number, 0.0 included
+        if value < 0 or value != int(value):
+            raise ValueError("crit_high_evaluated is a count")
+        return value
 
 
 class StatedEvidence(Dto):
@@ -1533,8 +1551,8 @@ def strict_checks(report: Report, result: ReportValidation, context: CheckContex
             band = severity_of(cvss.get("vector"))
             fix = (
                 f"set the severity its vector computes ('{band}') or drop the cvss block"
-                if band is not None
-                else "its vector computes no band, so drop the cvss block"
+                if band not in (None, Severity.INFORMATIONAL)
+                else "its vector computes no scored band, so drop the cvss block"
             )
             msg = (
                 f"findings[{i}] ({f.get('id', '?')}): 'informational' "

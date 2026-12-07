@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+import pydantic
 import pytest
 
 from tests.v1.services import test_assessment_record as recording
@@ -15,6 +16,7 @@ from tests.v1.services.test_assessment_record import REPORT, fixture, provenance
 from traust_core.v1.errors import ConfigError, ValidationError
 from traust_core.v1.models.artifacts import SecurityAuditArtifact, VulnFindingsArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentKind
+from traust_core.v1.models.findings import StatedAdvisory
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import PublishSpec, PublishSpecs
 from traust_core.v1.services.assessment import AssessmentService
@@ -553,13 +555,104 @@ def test_a_prepared_triage_item_carries_its_rows_advisory_evidence(context: Any,
     assert assessment.id is not None
     items = context.services().findings.decisions.prepare(assessment.id).items
     by_title = {i.finding.title: i.stated for i in items}
-    advisory = by_title[undetermined["title"]]
-    assert advisory is not None and advisory.advisory_backed is True
-    assert advisory.dependency is not None
+    [advisory] = by_title[undetermined["title"]] or ()
+    assert advisory.advisory_backed is True and advisory.dependency is not None
     assert (advisory.dependency.classification, advisory.dependency.gap) == (
         "version_not_in_range",
         "undetermined",
     )
-    stated = by_title[code["title"]]
-    assert stated is not None  # the row is known: it states no advisory, so no gap
-    assert (stated.advisory_backed, stated.dependency) == (None, None)
+    # the row is known: it states no advisory, so no gap
+    assert by_title[code["title"]] == (StatedAdvisory(),)
+
+
+def _prepared(context: Any, assessment: Assessment) -> dict[str, Any]:
+    assert assessment.id is not None
+    items = context.services().findings.decisions.prepare(assessment.id).items
+    return {i.finding.title: i.stated for i in items}
+
+
+def test_every_row_of_one_exposure_is_stated_whatever_their_order(context: Any, ref: UUID) -> None:
+    """Two pins of one advisory and package are one exposure finding: a gap on either row
+    reaches triage, in row order."""
+    _store_advisory(context, "GHSA-m425-mq94-257g")
+    settled = _dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")
+    gapped = _dependency_finding("GRPC-2", "GHSA-m425-mq94-257g")
+    gapped["locations"] = [{"path": "tools/go.mod"}]
+    gapped["dependency"].update(
+        installed_version="v1.57.0",
+        classification="not_imported",
+        impact_artifact="0b0e6c2c-3f7e-4d0a-9d3c-7e1f2a4b5c6d",
+        gap="undetermined",
+    )
+    for rows in ((settled, gapped), (gapped, settled)):
+        stated = _prepared(context, record(context, report(*rows), ref, AssessmentKind.CONTAINER))
+        [evidence] = [v for t, v in stated.items() if "grpc" in t]
+        assert evidence is not None
+        assert [e.dependency.gap if e.dependency else None for e in evidence] == [
+            r["dependency"].get("gap") for r in rows
+        ]
+
+
+def test_a_row_recorded_before_its_advisory_was_stored_still_binds(context: Any, ref: UUID) -> None:
+    """An advisory stored after the report was recorded leaves the occurrence under the
+    report's own identity: the row binds by that identity."""
+    row = _dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")
+    assessment = record(context, report(row), ref, AssessmentKind.CONTAINER)
+    _store_advisory(context, "GHSA-m425-mq94-257g")
+    [evidence] = _prepared(context, assessment)[row["title"]] or ()
+    assert evidence.dependency is not None
+    assert evidence.dependency.advisory == "GHSA-m425-mq94-257g"
+
+
+def test_a_missing_document_leaves_the_items_unknown_not_the_request_failed(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.errors import NotFoundError
+    from traust_core.v1.services.findings import decisions
+
+    assessment = record(
+        context, report(finding("CODE-1", "cmd/main.go")), ref, AssessmentKind.CONTAINER
+    )
+
+    def gone(*_: Any) -> bytes:
+        raise NotFoundError("object missing")
+
+    monkeypatch.setattr(decisions, "stored_bytes", gone)
+    assert [s for s in _prepared(context, assessment).values()] == [None]
+
+
+def test_a_store_failure_is_raised_not_read_as_unknown(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.errors import RepositoryError
+    from traust_core.v1.services.findings import decisions
+
+    assessment = record(
+        context, report(finding("CODE-1", "cmd/main.go")), ref, AssessmentKind.CONTAINER
+    )
+
+    def failed(*_: Any) -> bytes:
+        raise RepositoryError("the store is down")
+
+    monkeypatch.setattr(decisions, "stored_bytes", failed)
+    with pytest.raises(RepositoryError):
+        _prepared(context, assessment)
+
+
+def test_an_unreadable_row_is_refused_and_the_gap_is_one_vocabulary() -> None:
+    import typing
+
+    from traust_core.v1 import contracts
+    from traust_core.v1.models.dependencies import ImpactState, MatchDependency
+    from traust_core.v1.models.findings import FindingDependency
+
+    with pytest.raises(pydantic.ValidationError):
+        StatedAdvisory.of_row({"dependency": {"advisory": "x", "module": "y", "gap": "stale"}})
+    [literal, _] = typing.get_args(FindingDependency.model_fields["gap"].annotation)
+    assert typing.get_args(literal) == (ImpactState.UNDETERMINED.value,)
+    assert (
+        MatchDependency.model_fields["gap"].annotation
+        == FindingDependency.model_fields["gap"].annotation
+    )
+    schema = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
+    assert schema["properties"]["gap"]["enum"] == [ImpactState.UNDETERMINED.value]
