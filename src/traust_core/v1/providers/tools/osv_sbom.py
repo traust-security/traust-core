@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from traust_core.v1.errors import ValidationError
+from traust_core.v1.models.dependencies import ImpactState
 from traust_core.v1.models.purl import Purl
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
@@ -139,6 +140,21 @@ def with_stats(provenance: Doc, stats: Doc, doc: Doc) -> Doc:
     return provenance
 
 
+def unversioned_gap(provenance: Doc, packages: dict[Key, Doc], stats: Doc) -> Doc:
+    """An SBOM whose language packages all lack a usable version looked nothing up: a coverage
+    gap, never zero advisories. One with no language package stays complete."""
+    if not packages and stats["skipped_unversioned"] and provenance.get("status") != "failed":
+        provenance.update(
+            status="failed",
+            failure={
+                "status": ImpactState.COVERAGE_UNKNOWN.value,
+                "detail": f"{stats['skipped_unversioned']} language package(s) in the SBOM carry "
+                "no usable version, so none was looked up: their advisories are unknown",
+            },
+        )
+    return provenance
+
+
 def scan_sbom(sbom: Path | Doc, advisories: OsvAdvisoryLookup, clock: Clock) -> Doc:
     """An image's language packages not installed by an OS package, looked up in OSV."""
     doc = (
@@ -148,15 +164,19 @@ def scan_sbom(sbom: Path | Doc, advisories: OsvAdvisoryLookup, clock: Clock) -> 
     )
     packages, stats = collect_sbom_packages(doc)
     candidates, provenance = lookup(packages, advisories, clock)
-    return {"provenance": with_stats(provenance, stats, doc), "candidates": candidates}
+    provenance = unversioned_gap(with_stats(provenance, stats, doc), packages, stats)
+    return {"provenance": provenance, "candidates": candidates}
 
 
 def scan(sbom: Path, advisories: OsvAdvisoryLookup, clock: Clock) -> Doc:
-    """`scan_sbom` as a tool run: RuntimeError when OSV answered no package."""
+    """`scan_sbom` as a tool run: RuntimeError when OSV answered no package, or none was asked."""
     doc = scan_sbom(sbom, advisories, clock)
     prov = doc["provenance"]
     if prov["status"] == "failed":
-        detail = (prov.get("failure") or {}).get("detail") or "no package was answered"
+        failure = prov.get("failure") or {}
+        detail = failure.get("detail") or "no package was answered"
+        if failure.get("status") == ImpactState.COVERAGE_UNKNOWN:
+            raise RuntimeError(f"OSV over the SBOM looked nothing up: {detail}")
         raise RuntimeError(f"OSV API unavailable at {prov['base_url']}: {detail}")
     return doc
 

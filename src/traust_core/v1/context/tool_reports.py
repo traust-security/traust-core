@@ -304,10 +304,10 @@ def osv_sbom_report(
     or by offline osv-scanner when `scanner` names its binary. With `grype`'s JSON for the same
     SBOM: grype's matches on OS-installed packages (`grype_os_installed`), duplicates tagged."""
     doc = osv_sbom.load_syft(sbom)
-    packages, stats = osv_sbom.collect_sbom_packages(doc)
     if scanner is None:
         body = osv_sbom.scan_sbom(doc, osv_lookup(ctx), ctx.clock)
     else:
+        packages, stats = osv_sbom.collect_sbom_packages(doc)
 
         def run() -> Doc:
             done, invocation = osv_sbom.run_offline(
@@ -330,15 +330,7 @@ def osv_sbom_report(
 
         body = _offline(scanner, run)
         osv_sbom.with_stats(body["provenance"], stats, doc)
-    if not packages and stats["skipped_unversioned"] and body["provenance"]["status"] != "failed":
-        body["provenance"].update(
-            status="failed",
-            failure={
-                "status": ImpactState.COVERAGE_UNKNOWN.value,
-                "detail": f"{stats['skipped_unversioned']} language package(s) in the SBOM carry "
-                "no usable version, so none was looked up: their advisories are unknown",
-            },
-        )
+        osv_sbom.unversioned_gap(body["provenance"], packages, stats)
     if grype is not None:
         grype_doc = dict(grype)
         matches = osv_sbom.grype_os_installed_matches(grype_doc, doc)
