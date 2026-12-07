@@ -193,7 +193,9 @@ def test_a_filed_finding_its_row_eliminates_belongs_in_not_affected(
 
 
 @pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
-def test_a_range_conflict_is_a_finding_not_an_error(build: Build, check: Any, name: str) -> None:
+def test_a_range_conflict_is_a_finding_not_an_error(
+    reporting: ReportingService, tmp_path: Path, build: Build, check: Any, name: str
+) -> None:
     # D7: the sources' ranges disagree on the installed version; the adjudicator files it,
     # marked undetermined, at the published score
     document = build()
@@ -208,6 +210,8 @@ def test_a_range_conflict_is_a_finding_not_an_error(build: Build, check: Any, na
         "(< 1.2.4) includes it."
     )
     assert _errors(check, document) == []
+    (result,) = reporting.validate_reports(write(tmp_path, name, document))
+    assert result.passed, result.errors
 
 
 @pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
