@@ -337,9 +337,10 @@ def osv_sbom_report(
             }
 
         # decided first: a missing or failing scanner never hides the missing versions
-        failure = osv_sbom.unversioned_gap(
-            len(packages), stats["skipped_unversioned"]
-        ) or _hidden_cache(ctx)
+        # nothing to look up reads no database, so only a lookup needs the configured one
+        failure = osv_sbom.unversioned_gap(len(packages), stats["skipped_unversioned"]) or (
+            _hidden_cache(ctx) if packages else None
+        )
         body = _failed_body(failure) if failure is not None else _offline(scanner, run)
         osv_sbom.with_stats(body["provenance"], stats, doc)
     if grype is not None:

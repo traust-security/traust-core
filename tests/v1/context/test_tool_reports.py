@@ -820,6 +820,33 @@ def test_an_explicit_keep_env_dropping_the_hosts_cache_selector_never_scans_anot
 
 
 @pytest.mark.parametrize(
+    "artifacts",
+    [
+        [],
+        [{"id": "o1", "type": "rpm", "name": "bash", "purl": "pkg:rpm/redhat/bash@5.1-1"}],
+    ],
+)
+def test_an_sbom_with_nothing_to_look_up_completes_whatever_keep_env_drops(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch, artifacts: list
+) -> None:
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", str(tmp_path / "osv-db"))
+    fake(bindir, "osv-scanner", "sys.exit(128)")
+    sbom = tmp_path / "nothing.syft.json"
+    sbom.write_text(
+        json.dumps({"source": {"name": "img"}, "artifacts": artifacts, "artifactRelationships": []})
+    )
+    ctx = Context(
+        Config(home=tmp_path / "store", process=ProcessConfig(keep_env=("PATH",))),
+        clock=FixedClock(NOW),
+    )
+    ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
+    body = reports.osv_sbom_report(ctx, sbom, scanner="osv-scanner", timeout=60, grype=GRYPE)
+    prov = body["provenance"]
+    assert prov["status"] == "complete" and body["candidates"] == []
+    assert prov["grype_dedupe"] == {"also_in_grype": 0, "osv_only": 0}
+
+
+@pytest.mark.parametrize(
     ("platform", "selectors"),
     [
         ("linux", ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME", "HOME")),
