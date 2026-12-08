@@ -279,7 +279,7 @@ def osv_report(
         if done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT:
             body = _failed_body(_not_scanned(done.returncode))
             body["provenance"].update(
-                tool_version=osv.scanner_version(process, scanner) or "", invocation=invocation
+                tool_version=osv.scanner_version(process, scanner), invocation=invocation
             )
             return body
         scan = _scanner_json(done, json_first=True)
@@ -287,8 +287,7 @@ def osv_report(
             "provenance": {
                 "source": "osv-scanner",
                 "tool_version": (scan.get("experimental_config") or {}).get("version")
-                or osv.scanner_version(process, scanner)
-                or "",
+                or osv.scanner_version(process, scanner),
                 "invocation": invocation,
                 "status": "complete",
             },

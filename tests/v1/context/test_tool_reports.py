@@ -636,6 +636,23 @@ def test_a_lockfile_less_checkout_with_no_package_source_is_not_covered_never_cl
 
 
 @pytest.mark.parametrize(
+    ("stdout", "exit_code"),
+    [("", 128), ('{"results": []}', 0)],
+)
+def test_a_scanner_version_that_cannot_be_read_is_recorded_as_unknown_never_blank(
+    tmp_path: Path, bindir: Path, stdout: str, exit_code: int
+) -> None:
+    fake(
+        bindir,
+        "osv-scanner",
+        f"if args == ['--version']:\n    sys.exit(0)\nprint({stdout!r})\nsys.exit({exit_code})\n",
+    )
+    body = reports.osv_report(context(tmp_path), tmp_path, scanner="osv-scanner", timeout=60)
+    assert body["provenance"]["status"] == ("failed" if exit_code == 128 else "complete")
+    assert body["provenance"]["tool_version"] is None
+
+
+@pytest.mark.parametrize(
     "body",
     [
         "print('no db', file=sys.stderr); sys.exit(127)",
