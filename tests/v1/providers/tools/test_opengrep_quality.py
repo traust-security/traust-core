@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -77,18 +78,23 @@ class NativeRunner:
             elif self.failure == "test-wrong-type":
                 check["passed"] = "true"
             output = json.dumps(data).encode()
-        elif args[1] == "scan" and "--dryrun" in args:
-            if self.failure == "dryrun-exit":
+        elif args[1] == "scan" and "--strict" in args:
+            if self.failure == "offline-scan-exit":
                 code = 7
                 output = b"PRIVATE_NATIVE_SENTINEL"
-            elif self.failure == "dryrun-errors":
-                output = b'{"errors":[{"type":"InvalidRuleSchemaError"}],"skipped_rules":[]}'
-            elif self.failure == "dryrun-skipped":
-                output = b'{"errors":[],"skipped_rules":[{"rule_id":"example-rule"}]}'
-            elif self.failure == "dryrun-invalid-json":
+            elif self.failure == "offline-scan-errors":
+                output = (
+                    b'{"results":[],"errors":[{"type":"InvalidRuleSchemaError"}],'
+                    b'"skipped_rules":[]}'
+                )
+            elif self.failure == "offline-scan-skipped":
+                output = b'{"results":[],"errors":[],"skipped_rules":[{"rule_id":"example-rule"}]}'
+            elif self.failure == "offline-scan-invalid-json":
                 output = b"PRIVATE_NATIVE_SENTINEL"
-            elif self.failure == "dryrun-bad-schema":
-                output = b'{"errors":"PRIVATE_NATIVE_SENTINEL"}'
+            elif self.failure == "offline-scan-bad-schema":
+                output = b'{"results":[],"errors":"PRIVATE_NATIVE_SENTINEL"}'
+            elif self.failure == "offline-scan-no-results":
+                output = b'{"errors":[]}'
         elif args[1] == "scan":
             self.scanned = True
             output = b'{"results":[],"errors":[],"paths":{"scanned":["app.py"]}}'
@@ -774,11 +780,12 @@ def test_large_mixed_packs_plan_single_target_native_work(
 @pytest.mark.parametrize(
     ("failure", "expected_detail"),
     [
-        ("dryrun-exit", "native validate exited 7"),
-        ("dryrun-errors", "native validate reported errors"),
-        ("dryrun-skipped", "native validate skipped rules"),
-        ("dryrun-invalid-json", "native validate returned invalid output"),
-        ("dryrun-bad-schema", "native validate returned invalid output"),
+        ("offline-scan-exit", "offline strict scan exited 7"),
+        ("offline-scan-errors", "offline strict scan reported errors"),
+        ("offline-scan-skipped", "offline strict scan skipped rules"),
+        ("offline-scan-invalid-json", "offline strict scan returned invalid output"),
+        ("offline-scan-bad-schema", "offline strict scan returned invalid output"),
+        ("offline-scan-no-results", "offline strict scan returned invalid output"),
     ],
 )
 def test_offline_validation_fails_closed_without_scanning_or_leaking(
@@ -831,8 +838,23 @@ def test_offline_validation_threads_through_scan_additions_intake_and_sweep(
     )
     assert report["outcome"] == "succeeded"
     assert all(call[1] != "validate" for call in scan_runner.calls)
-    assert sum(call[1] == "scan" and "--dryrun" in call for call in scan_runner.calls) == 2
-    assert report["quality_checks"][0]["detail"] == quality.OFFLINE_VALIDATE_DETAIL
+    offline_scans = [call for call in scan_runner.calls if call[1] == "scan" and "--strict" in call]
+    assert len(offline_scans) == 2
+    for call in offline_scans:
+        assert call[:7] == (
+            "opengrep",
+            "scan",
+            "--strict",
+            "--no-git-ignore",
+            "--json",
+            "--quiet",
+            "--config",
+        )
+        assert call[-2] == "--"
+        assert Path(call[-1]).name == "empty"
+    assert report["quality_checks"][0]["detail"] == (
+        "offline validation (strict scan of an empty directory + local rule lints)"
+    )
     intake_runner = NativeRunner()
     intake = intake_rules(
         [str(extra)],
@@ -849,7 +871,7 @@ def test_offline_validation_threads_through_scan_additions_intake_and_sweep(
     )
     assert intake["admitted"] is True
     assert all(call[1] != "validate" for call in intake_runner.calls)
-    assert sum(call[1] == "scan" and "--dryrun" in call for call in intake_runner.calls) == 1
+    assert sum(call[1] == "scan" and "--strict" in call for call in intake_runner.calls) == 1
     assert intake["quality_checks"][0]["detail"] == quality.OFFLINE_VALIDATE_DETAIL
     sweep_runner = NativeRunner()
     monkeypatch.setattr(sweep_provider, "ProcessRunner", lambda *a, **kw: sweep_runner)
@@ -864,7 +886,7 @@ def test_offline_validation_threads_through_scan_additions_intake_and_sweep(
     )
     assert swept.error is None
     assert all(call[1] != "validate" for call in sweep_runner.calls)
-    assert sum(call[1] == "scan" and "--dryrun" in call for call in sweep_runner.calls) == 1
+    assert sum(call[1] == "scan" and "--strict" in call for call in sweep_runner.calls) == 1
     assert swept.quality_checks[0].detail == quality.OFFLINE_VALIDATE_DETAIL
     empty_dir = tmp_path / "empty-pack"
     empty_dir.mkdir()
@@ -965,12 +987,14 @@ def test_offline_validation_batches_ordinary_dir_and_chunks_directory_fixtures(
     with checked_rules([pack], runner, load=yaml_documents, budget=budget, offline=True) as checked:
         assert checked.report.passed
         assert checked.report.checks[0].detail == quality.OFFLINE_VALIDATE_DETAIL
-    dryruns = [call for call in runner.calls if call[1] == "scan" and "--dryrun" in call]
+    offline_scans = [call for call in runner.calls if call[1] == "scan" and "--strict" in call]
     # 1 ordinary dir + 3 directory-fixture configs = 4 targets → 2 chunks of 2
-    assert len(dryruns) == 2
-    first_configs = [dryruns[0][i + 1] for i, arg in enumerate(dryruns[0]) if arg == "--config"]
+    assert len(offline_scans) == 2
+    first_configs = [
+        offline_scans[0][i + 1] for i, arg in enumerate(offline_scans[0]) if arg == "--config"
+    ]
     assert any(Path(c).name == "ordinary" for c in first_configs)
-    assert all(sum(1 for arg in call if arg == "--config") <= 2 for call in dryruns)
+    assert all(sum(1 for arg in call if arg == "--config") <= 2 for call in offline_scans)
 
 
 @pytest.mark.parametrize(
@@ -1059,7 +1083,7 @@ def test_offline_validation_rejects_local_rule_lint_violations(
         assert not checked.report.passed
         assert expected_issue in checked.report.checks[0].detail
         assert "PRIVATE_NATIVE_SENTINEL" not in checked.report.model_dump_json()
-    assert not any(call[1] == "test" for call in direct_runner.calls)
+    assert direct_runner.calls == []
 
     intake_runner = NativeRunner()
     report = intake_rules(
@@ -1136,7 +1160,7 @@ def test_offline_validation_rejects_cyclic_yaml_alias_without_hanging(tmp_path: 
         assert not checked.report.passed
         assert "cyclic rule structure" in checked.report.checks[0].detail
         assert not checked.report.checks[1].passed
-    assert not any(call[1] == "test" for call in runner.calls)
+    assert runner.calls == []
 
 
 def test_offline_validation_preserves_regex_whitespace_and_ignores_metadata_patterns(
@@ -1236,3 +1260,326 @@ def test_real_offline_validation_accepts_regex_space_and_metadata_patterns(
     ) as checked:
         assert checked.report.passed
         assert checked.report.checks[0].detail == quality.OFFLINE_VALIDATE_DETAIL
+
+
+def _lint_rule_yaml(rule_id: str, clauses: str = "      - pattern: dangerous($X)\n") -> str:
+    return (
+        f"  - id: {rule_id}\n"
+        "    languages: [python]\n"
+        "    severity: ERROR\n"
+        "    message: Unsafe call\n"
+        "    patterns:\n" + clauses
+    )
+
+
+def test_offline_lint_work_is_bounded_across_rules_sharing_aliased_lists(tmp_path: Path) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    shared = "".join(f"      - pattern: dangerous{i}($X)\n" for i in range(50))
+    parents = "      - patterns: *shared\n" * 20
+    rules = [
+        "  - id: rule-0\n    languages: [python]\n    severity: ERROR\n"
+        "    message: Unsafe call\n    metadata:\n      shared: &shared\n"
+        + shared.replace("      - ", "        - ")
+        + "    patterns:\n"
+        + parents
+    ]
+    rules += [_lint_rule_yaml(f"rule-{i}", parents) for i in range(1, 40)]
+    rule = source / "shared.yaml"
+    rule.write_text("rules:\n" + "".join(rules), encoding="utf-8")
+    runner = NativeRunner()
+    limits = replace(SourceLimits(), lint_nodes=2_000)
+    with (
+        pytest.raises(SourceBudgetError, match="lint_nodes budget"),
+        checked_rules([rule], runner, load=yaml_documents, limits=limits, offline=True),
+    ):
+        pytest.fail("an over-budget lint must refuse the snapshot")
+    assert runner.calls == []
+    with checked_rules(
+        [rule], NativeRunner(), load=yaml_documents, limits=SourceLimits(), offline=True
+    ) as checked:
+        assert checked.report.checks[0].passed
+
+
+def test_offline_lint_reads_a_shared_clause_list_once_per_rule(tmp_path: Path) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    duplicate = "        - pattern: dangerous($X)\n" * 2 + "".join(
+        f"        - pattern: other{i}($X)\n" for i in range(98)
+    )
+    parents = "      - patterns: *dup\n" * 200
+    rule = source / "dup.yaml"
+    rule.write_text(
+        "rules:\n  - id: dup-rule\n    languages: [python]\n    severity: ERROR\n"
+        "    message: Unsafe call\n    metadata:\n      dup: &dup\n"
+        + duplicate
+        + "    patterns:\n"
+        + parents,
+        encoding="utf-8",
+    )
+    runner = NativeRunner()
+    # Re-reading the 100-clause list under each of 200 parents would charge 20,000 more.
+    limits = replace(SourceLimits(), lint_nodes=5_000)
+    with checked_rules([rule], runner, load=yaml_documents, limits=limits, offline=True) as checked:
+        detail = checked.report.checks[0].detail
+    assert detail.count("dup-rule contains duplicate pattern clauses") == 1
+    assert runner.calls == []
+
+
+def test_offline_lint_refuses_a_repeatedly_aliased_rule_within_budget(tmp_path: Path) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    clauses = "".join(f"      - pattern: dangerous{i}($X)\n" for i in range(100))
+    rule = source / "aliased.yaml"
+    rule.write_text(
+        "rules:\n  - &rule\n    "
+        + _lint_rule_yaml("aliased-rule", clauses)[4:]
+        + "".join("  - *rule\n" for _ in range(500)),
+        encoding="utf-8",
+    )
+    runner = NativeRunner()
+    limits = replace(SourceLimits(), lint_nodes=10_000)
+    with (
+        pytest.raises(SourceBudgetError, match="lint_nodes budget"),
+        checked_rules([rule], runner, load=yaml_documents, limits=limits, offline=True),
+    ):
+        pytest.fail("repeated aliases must exhaust the pack-wide lint budget")
+    assert runner.calls == []
+
+
+def test_offline_validation_names_a_rule_with_an_empty_fixture_folder(tmp_path: Path) -> None:
+    pack = tmp_path / "pack"
+    write_rule(pack, "ordinary-rule", name="ordinary")
+    empty = write_rule(pack, "empty-dir-rule", name="empty")
+    empty.with_suffix(".py").unlink()
+    empty.with_suffix("").mkdir()
+    runner = NativeRunner()
+    with checked_rules([pack], runner, load=yaml_documents, offline=True) as checked:
+        staged = next(c for c in checked.configs if c.parent.name == "empty.yaml.rules")
+        assert checked.report.checks[0].passed
+        assert not checked.report.checks[1].passed
+        ordinary = staged.parents[3] / "ordinary"
+    offline_scans = [call for call in runner.calls if call[1] == "scan" and "--strict" in call]
+    configs = [
+        call[i + 1] for call in offline_scans for i, arg in enumerate(call) if arg == "--config"
+    ]
+    assert sorted(configs) == sorted([str(ordinary), str(staged)])
+
+
+@pytest.mark.parametrize(("count", "length"), [(256, 1018), (600, 200), (3, 40)])
+def test_offline_validate_batches_bound_argv_bytes_and_keep_every_config(
+    tmp_path: Path, count: int, length: int
+) -> None:
+    configs = []
+    for i in range(count):
+        config = Path("/", f"{i:04d}-".ljust(length, "x"), "rule.yaml")
+        configs.append(config)
+    real_is_dir = Path.is_dir
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "is_dir", lambda p: p.name == "rule" or real_is_dir(p))
+        batches = quality._offline_validate_batches(tmp_path, configs)
+    flat = [target for batch in batches for target in batch]
+    assert flat == [str(c) for c in configs]
+    for batch in batches:
+        assert len(batch) <= quality._VALIDATE_CONFIG_CHUNK
+        argv_bytes = sum(len(os.fsencode(t)) + len("--config") + 2 for t in batch)
+        assert argv_bytes <= quality._VALIDATE_ARGV_BYTES - quality._VALIDATE_ARGV_RESERVE
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_rule_ids_cannot_forge_diagnostic_lines(tmp_path: Path, offline: bool) -> None:
+    config = write_rule(tmp_path / "pack")
+    forged = "x\nvalidate: passed\x1b[2J" + "y" * 500
+    document = yaml.safe_load(config.read_text())
+    document["rules"][0]["message"] = " "
+    document["rules"].append(dict(document["rules"][0]))
+    for rule in document["rules"]:
+        rule["id"] = forged
+    config.write_text(yaml.safe_dump(document, sort_keys=False))
+    target = tmp_path / "checkout"
+    target.mkdir()
+    with pytest.raises(RuleQualityError) as caught:
+        execute_scan(
+            target,
+            [],
+            pack=config.parent,
+            runner=NativeRunner(),
+            checkouts=NoCheckouts(),
+            load=yaml_documents,
+            clock=FIXED_CLOCK,
+            offline=offline,
+        )
+    message = str(caught.value)
+    assert "\n" not in message
+    assert "\x1b" not in message
+    assert "x\\u000avalidate: passed\\u001b[2J" in message
+    assert "y" * 200 not in message
+    if offline:
+        assert "has an empty message" in message
+
+
+def test_rule_label_escapes_only_the_bounded_head_of_a_long_id() -> None:
+    class Tail(str):
+        def __iter__(self) -> Any:
+            pytest.fail("the label must not walk the whole id")
+
+    assert quality._rule_label(Tail("a\x1b" + "\u4e00" * 1_000_000)) == (
+        "a\\u001b" + "\u4e00" * (quality._RULE_LABEL_CHARS - 2) + "..."
+    )
+    assert quality._rule_label("short\nid") == "short\\u000aid"
+
+
+def test_offline_budget_plans_batches_on_the_real_staging_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack = tmp_path / "pack"
+    write_rule(pack, "ordinary-rule", name="ordinary")
+    rule = write_rule(pack, "dir-rule", name="dir")
+    rule.with_suffix(".py").unlink()
+    rule.with_suffix("").mkdir()
+    (rule.with_suffix("") / "sample.py").write_text(
+        "# ruleid: dir-rule\ndangerous(value)\n# ok: dir-rule\nsafe(value)\n"
+    )
+    base = (tmp_path / "t").resolve()
+    base.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(base))
+    root_length = len(str(base)) + len("/opengrep-quality-") + 8
+    ordinary_cost = root_length + len("/ordinary") + len("--config") + 2
+    staged = "/directory-fixtures/source-0/dir.yaml.rules/rule.yaml"
+    dir_cost = root_length + len(staged) + len("--config") + 2
+    # Room for both targets only when ordinary/ is counted without its staging root.
+    monkeypatch.setattr(
+        quality,
+        "_VALIDATE_ARGV_BYTES",
+        quality._VALIDATE_ARGV_RESERVE + ordinary_cost + dir_cost - 1,
+    )
+
+    class DirRunner(NativeRunner):
+        def run(self, argv: Sequence[str], **kwargs: Any) -> ProcessResult:
+            if argv[1] == "test" and "--config" in argv:
+                fixture = str(Path(argv[-1]))
+                match = {fixture: {"expected_lines": [2], "reported_lines": [2]}}
+                check = {"passed": True, "errors": [], "matches": match}
+                data = {
+                    "results": {argv[argv.index("--config") + 1]: {"checks": {"dir-rule": check}}},
+                    "config_missing_tests": [],
+                    "config_missing_fixtests": [],
+                    "config_with_errors": [],
+                    "fixtest_results": {},
+                }
+                return ProcessResult(tuple(argv), 0, json.dumps(data).encode(), b"", 0.01)
+            return super().run(argv, **kwargs)
+
+    runner = DirRunner()
+    budget = NativeBudget(FIXED_CLOCK)
+    with checked_rules([pack], runner, load=yaml_documents, budget=budget, offline=True) as checked:
+        assert checked.report.passed, checked.report.checks
+    assert sum(call[1] == "scan" and "--strict" in call for call in runner.calls) == 2
+    assert budget.calls == 0
+
+
+def test_offline_scan_commands_fit_the_argv_cap_as_the_runner_sees_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack = tmp_path / "pack"
+    for i in range(120):
+        rule = write_rule(pack, f"dir-{i}", name=f"d{i:03d}")
+        rule.with_suffix(".py").unlink()
+        rule.with_suffix("").mkdir()
+    long_base = tmp_path / ("t" * 200)
+    long_base.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(long_base))
+    cap = quality._VALIDATE_ARGV_RESERVE + 2_000
+    monkeypatch.setattr(quality, "_VALIDATE_ARGV_BYTES", cap)
+    runner = NativeRunner()
+    with checked_rules([pack], runner, load=yaml_documents, offline=True) as checked:
+        assert checked.report.checks[0].passed
+    scans = [call for call in runner.calls if call[1] == "scan" and "--strict" in call]
+    assert len(scans) > 1
+    assert sum(call.count("--config") for call in scans) == 120
+    for call in scans:
+        assert sum(len(os.fsencode(arg)) + 1 for arg in call) <= cap
+
+
+def test_a_staged_path_beyond_the_argv_budget_is_a_typed_refusal(tmp_path: Path) -> None:
+    config = Path("/", "x" * (quality._VALIDATE_ARGV_BYTES), "rule.yaml")
+    real_is_dir = Path.is_dir
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "is_dir", lambda p: p.name == "rule" or real_is_dir(p))
+        with pytest.raises(SourceBudgetError, match="argument budget"):
+            quality._offline_validate_batches(tmp_path, [config])
+
+
+def test_offline_lint_text_is_charged_for_scalars_shared_across_rules(tmp_path: Path) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    long = "dangerous(" + "x" * 10_000 + ")"
+    rules = "".join(
+        f"  - id: shared-{i}\n    languages: [python]\n    severity: ERROR\n"
+        "    message: Unsafe call\n    patterns:\n"
+        + ("      - pattern: &long " + long + "\n" if i == 0 else "      - pattern: *long\n")
+        for i in range(40)
+    )
+    rule = source / "shared.yaml"
+    rule.write_text("rules:\n" + rules, encoding="utf-8")
+    runner = NativeRunner()
+    limits = replace(SourceLimits(), lint_text=100_000)
+    with (
+        pytest.raises(SourceBudgetError, match="lint_text budget"),
+        checked_rules([rule], runner, load=yaml_documents, limits=limits, offline=True),
+    ):
+        pytest.fail("a shared scalar must be charged each time it is normalized")
+    assert runner.calls == []
+
+
+def test_offline_lint_text_is_charged_for_a_shared_top_level_pattern(tmp_path: Path) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    long = "dangerous(" + "x" * 10_000 + ")"
+    rules = "".join(
+        f"  - id: top-{i}\n    languages: [python]\n    severity: ERROR\n"
+        "    message: Unsafe call\n"
+        + ("    pattern: &long " + long + "\n" if i == 0 else "    pattern: *long\n")
+        for i in range(40)
+    )
+    rule = source / "top.yaml"
+    rule.write_text("rules:\n" + rules, encoding="utf-8")
+    limits = replace(SourceLimits(), lint_text=100_000)
+    single = tmp_path / "single" / "top.yaml"
+    single.parent.mkdir()
+    single.write_text("rules:\n" + rules.split("  - id: top-1\n")[0], encoding="utf-8")
+    with checked_rules(
+        [single], NativeRunner(), load=yaml_documents, limits=limits, offline=True
+    ) as checked:
+        assert checked.report.checks[0].passed
+    runner = NativeRunner()
+    with (
+        pytest.raises(SourceBudgetError, match="lint_text budget"),
+        checked_rules([rule], runner, load=yaml_documents, limits=limits, offline=True),
+    ):
+        pytest.fail("a shared top-level pattern must be charged each time it is checked")
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_the_skeleton_check_never_renders_a_non_string_pattern(
+    tmp_path: Path, offline: bool
+) -> None:
+    class Unrenderable(list[Any]):
+        def __repr__(self) -> str:
+            pytest.fail("a structured pattern must not be rendered to text")
+
+        __str__ = __repr__
+
+    def load(text: str) -> list[Any]:
+        documents = yaml_documents(text)
+        documents[0]["rules"][0]["pattern"] = Unrenderable(["dangerous($X)"])
+        return documents
+
+    config = write_rule(tmp_path / "pack")
+    with checked_rules([config], NativeRunner(), load=load, offline=offline) as checked:
+        assert "unauthored skeleton" not in checked.report.checks[0].detail
+    skeleton = write_rule(tmp_path / "skeleton")
+    skeleton.write_text(skeleton.read_text().replace("dangerous($X)", "'  TODO: author'"))
+    with checked_rules([skeleton], NativeRunner(), load=yaml_documents, offline=offline) as checked:
+        assert "example-rule is an unauthored skeleton" in checked.report.checks[0].detail
