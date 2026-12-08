@@ -406,21 +406,23 @@ def _offline(scanner: str, run: Callable[[], Doc]) -> Doc:
         return _failed_body(_error(f"{e} — {OSV_AIR_GAPPED_HELP}"))
 
 
-def osv_cache_root(env: Mapping[str, str], platform: str = sys.platform) -> str:
-    """Where osv-scanner looks for its offline database under `env`: its own variable, else Go's
-    os.UserCacheDir, else os.TempDir. A relative XDG_CACHE_HOME or no HOME errors in the second."""
+def osv_cache_root(env: Mapping[str, str], platform: str = sys.platform) -> tuple[str | None, str]:
+    """The variable that places osv-scanner's offline database under `env` (None: the default)
+    and where: its own variable, else Go's os.UserCacheDir (a relative XDG_CACHE_HOME or no HOME
+    errors there), else os.TempDir."""
     if root := env.get("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"):
-        return root
+        return "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", root
     home, xdg = env.get("HOME"), env.get("XDG_CACHE_HOME")
     if platform == "darwin":
         if home:
-            return f"{home}/Library/Caches"
+            return "HOME", f"{home}/Library/Caches"
     elif xdg:
         if Path(xdg).is_absolute():
-            return xdg
+            return "XDG_CACHE_HOME", xdg
     elif home:
-        return f"{home}/.cache"
-    return env.get("TMPDIR") or "/tmp"
+        return "HOME", f"{home}/.cache"
+    tmp = env.get("TMPDIR")
+    return ("TMPDIR", tmp) if tmp else (None, "/tmp")
 
 
 def _hidden_cache(ctx: Context) -> RunFailure | None:
@@ -428,9 +430,12 @@ def _hidden_cache(ctx: Context) -> RunFailure | None:
     database: it would read one nobody chose, so the scan never runs. Values are never named."""
     keep = _kept_env(ctx.config.process, OSV_SCANNER_KEEP_ENV)
     child = {name: os.environ[name] for name in keep if name in os.environ}
-    if osv_cache_root(child) == osv_cache_root(os.environ):
+    deciding, root = osv_cache_root(os.environ)
+    if osv_cache_root(child)[1] == root:
         return None
-    dropped = ", ".join(n for n in OSV_CACHE_ENV if os.environ.get(n) and n not in keep)
+    # what the host's location depends on: its deciding variable and any set before it
+    upto = OSV_CACHE_ENV[: OSV_CACHE_ENV.index(deciding) + 1] if deciding else OSV_CACHE_ENV
+    dropped = ", ".join(n for n in upto if os.environ.get(n) and n not in keep)
     return _error(
         f"process.keep_env leaves out {dropped}, which this host uses to locate osv-scanner's "
         "offline database: without them osv-scanner would read another database, so the scan "

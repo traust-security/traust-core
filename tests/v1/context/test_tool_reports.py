@@ -785,7 +785,17 @@ def test_osv_sbom_offline_forwards_local_db_cache_env(
 
 # (host variables set, keep_env, the dropped variables the failure names)
 DROPPED_CACHE = [
-    ({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "db"}, ("PATH", "HOME", "TMPDIR"), "OSV_SCANNER_"),
+    (
+        {"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "db"},
+        ("PATH", "HOME", "TMPDIR"),
+        "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY",
+    ),
+    # a dropped TMPDIR doesn't matter while the override places the database: never named
+    (
+        {"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "db", "TMPDIR": "tmp"},
+        ("PATH", "HOME"),
+        "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY",
+    ),
     ({"HOME": "home"}, ("PATH", "TMPDIR"), "HOME"),
     ({"TMPDIR": "tmp"}, ("PATH",), "TMPDIR"),  # no user cache: os.TempDir
     # a relative XDG_CACHE_HOME is an os.UserCacheDir error, so os.TempDir again
@@ -845,7 +855,7 @@ def test_an_explicit_keep_env_that_moves_the_offline_database_never_scans_anothe
         prov = body["provenance"]
         assert prov["status"] == "failed" and body["candidates"] == []
         assert prov["failure"]["status"] == "error"
-        assert prov["failure"]["detail"].startswith(f"process.keep_env leaves out {named}")
+        assert prov["failure"]["detail"].startswith(f"process.keep_env leaves out {named}, which")
         assert not any(value in json.dumps(body) for value in values.values() if "/" in value)
     assert not launched.exists()
     online = reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60, freeze=False)
@@ -865,21 +875,29 @@ def test_a_dropped_variable_that_does_not_move_the_database_leaves_the_scan_alon
 
 
 @pytest.mark.parametrize(
-    ("env", "platform", "root"),
+    ("env", "platform", "located"),
     [
-        ({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "/db", "HOME": "/h"}, "linux", "/db"),
-        ({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "", "HOME": "/h"}, "linux", "/h/.cache"),
-        ({"XDG_CACHE_HOME": "/x", "HOME": "/h"}, "linux", "/x"),
-        ({"XDG_CACHE_HOME": "rel", "HOME": "/h", "TMPDIR": "/t"}, "linux", "/t"),
-        ({"XDG_CACHE_HOME": "/x", "HOME": "/h"}, "darwin", "/h/Library/Caches"),
-        ({"TMPDIR": "/t"}, "darwin", "/t"),
-        ({}, "linux", "/tmp"),
+        (
+            {"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "/db", "HOME": "/h"},
+            "linux",
+            ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "/db"),
+        ),
+        (
+            {"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "", "HOME": "/h"},
+            "linux",
+            ("HOME", "/h/.cache"),
+        ),
+        ({"XDG_CACHE_HOME": "/x", "HOME": "/h"}, "linux", ("XDG_CACHE_HOME", "/x")),
+        ({"XDG_CACHE_HOME": "rel", "HOME": "/h", "TMPDIR": "/t"}, "linux", ("TMPDIR", "/t")),
+        ({"XDG_CACHE_HOME": "/x", "HOME": "/h"}, "darwin", ("HOME", "/h/Library/Caches")),
+        ({"TMPDIR": "/t"}, "darwin", ("TMPDIR", "/t")),
+        ({}, "linux", (None, "/tmp")),
     ],
 )
 def test_the_cache_root_follows_osv_scanners_own_resolution(
-    env: dict[str, str], platform: str, root: str
+    env: dict[str, str], platform: str, located: tuple[str | None, str]
 ) -> None:
-    assert reports.osv_cache_root(env, platform) == root
+    assert reports.osv_cache_root(env, platform) == located
 
 
 @pytest.mark.parametrize(
