@@ -6,11 +6,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
 from tests.v1.providers.tools.osv_support import CLOCK, FakeLookup, Key
-from traust_core.v1.models.dependencies import AdvisoryHits
+from traust_core.v1.models.dependencies import AdvisoryHits, FailureReason, RunFailure
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.process import ProcessResult
 from traust_core.v1.providers.tools import osv_sbom as m
@@ -96,6 +97,92 @@ def test_what_is_sent() -> None:
     assert packages[("PyPI", "requests", "2.19.0")]["sources"] == ["/opt/app-root/lib/requests"]
     assert stats["skipped_unversioned"] == 1  # the Go main module
     assert stats["unsupported_types"] == {"binary": 1}  # grype's CPE matching covers it
+
+
+def _only(purl: str) -> dict[str, Any]:
+    return {
+        "source": {"name": "img"},
+        "artifacts": [{"id": "a1", "type": "java-archive", "purl": purl}],
+        "artifactRelationships": [],
+    }
+
+
+@pytest.mark.parametrize("version", ["1.0,Final", "r03", "1.0.Final)", "2.0]"])
+def test_a_literal_maven_version_is_looked_up_unchanged(version: str) -> None:
+    key = ("Maven", "org.example:lib", version)
+    purl = "pkg:maven/org.example/lib@" + quote(version, safe="")
+    packages, stats = m.collect_sbom_packages(_only(purl))
+    assert set(packages) == {key} and stats["skipped_unversioned"] == 0
+    lookup = FakeLookup()
+    m.scan_sbom(_only(purl), lookup, CLOCK)
+    assert lookup.asked == [key]
+    [component] = json.loads(m.cyclonedx(packages))["components"]
+    assert component["version"] == version
+
+
+def test_a_published_maven_release_without_a_leading_digit_is_looked_up_exactly() -> None:
+    guava = ("Maven", "com.google.guava:guava", "r03")
+    packages, stats = m.collect_sbom_packages(_only("pkg:maven/com.google.guava/guava@r03"))
+    assert set(packages) == {guava} and stats["skipped_unversioned"] == 0
+    lookup = FakeLookup()
+    out = m.scan_sbom(_only("pkg:maven/com.google.guava/guava@r03"), lookup, CLOCK)
+    assert out["provenance"]["status"] == "complete" and lookup.asked == [guava]
+    [component] = json.loads(m.cyclonedx(packages))["components"]
+    assert (component["version"], component["purl"]) == (
+        "r03",
+        "pkg:maven/com.google.guava/guava@r03",
+    )
+
+
+@pytest.mark.parametrize(
+    "purl",
+    [
+        "pkg:maven/org.example/lib@UNKNOWN",
+        "pkg:maven/org.example/lib@unknown",
+        "pkg:maven/org.example/lib@%24%7Bproject.version%7D",
+        "pkg:maven/org.example/lib@RELEASE",
+        "pkg:maven/org.example/lib@LATEST",
+        "pkg:maven/org.example/lib@unspecified",
+        "pkg:maven/org.example/lib@none",
+        "pkg:maven/org.example/lib@null",
+        "pkg:maven/org.example/lib@%5B1%2C2%29",
+        "pkg:maven/org.example/lib@%28%2C1.0%5D",
+        "pkg:maven/org.example/lib@%5B1%2C2%29%2C%5B3%2C4%29",
+        "pkg:maven/org.example/lib",
+        "pkg:pypi/examplepkg@UNKNOWN",
+        "pkg:golang/example.test/m@(devel)",
+        "pkg:npm/left-pad@latest",
+    ],
+)
+def test_a_missing_or_placeholder_version_is_unversioned_in_every_ecosystem(purl: str) -> None:
+    packages, stats = m.collect_sbom_packages(_only(purl))
+    assert packages == {} and stats["skipped_unversioned"] == 1
+
+
+def test_an_sbom_holding_only_a_maven_range_looks_nothing_up_and_is_not_covered() -> None:
+    lookup = FakeLookup()
+    out = m.scan_sbom(_only("pkg:maven/org.example/lib@%5B1%2C2%29"), lookup, CLOCK)
+    assert lookup.asked == [] and out["candidates"] == []
+    assert out["provenance"]["status"] == "failed"
+    assert out["provenance"]["failure"]["status"] == "coverage_unknown"
+
+
+@pytest.mark.parametrize(
+    ("looked_up", "unversioned", "gap"),
+    [
+        (0, 2, FailureReason.COVERAGE_UNKNOWN),
+        (0, 0, None),  # no language package: the SBOM itself is the coverage
+        (1, 2, None),  # something was looked up
+    ],
+)
+def test_the_unversioned_gap_is_a_typed_failure_decided_from_the_counts(
+    looked_up: int, unversioned: int, gap: FailureReason | None
+) -> None:
+    failure = m.unversioned_gap(looked_up, unversioned)
+    assert (failure.status if failure else None) == gap
+    if failure is not None:
+        assert isinstance(failure, RunFailure)
+        assert failure.detail.startswith("2 language package(s) in the SBOM carry no usable")
 
 
 def test_cyclonedx_is_refused(tmp_path: Path) -> None:

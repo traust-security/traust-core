@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from enum import StrEnum
-from typing import Any, NamedTuple, NewType, Self
+from typing import Any, Literal, NamedTuple, NewType, Self
 from uuid import UUID
 
 from pydantic import Field, JsonValue, computed_field
@@ -1071,6 +1071,24 @@ def repo_label(url: str) -> str:
     return "repo:" + url.removeprefix("https://").removeprefix("http://")
 
 
+class FailureReason(StrEnum):
+    """Why a scanner run didn't scan: `providers.http.failure_status`'s words, or D11's
+    `coverage_unknown` (nothing it could look up). `unknown` reads any other text."""
+
+    ERROR = "error"
+    QUOTA_DEFERRED = "quota-deferred"
+    UNREACHABLE = "unreachable"
+    COVERAGE_UNKNOWN = ImpactState.COVERAGE_UNKNOWN.value
+    UNKNOWN = "unknown"
+
+
+class RunFailure(Model):
+    """A failed scanner run's `failure` block: why, and fixed text saying what to do."""
+
+    status: FailureReason
+    detail: str
+
+
 class MatchScanner(StrEnum):
     """The deterministic scanners whose advisory matches the adjudication joins (plan step 3):
     the OSV pre-scan, grype over a syft SBOM (a checkout's or an image's), and govulncheck."""
@@ -1161,6 +1179,16 @@ def scanner_candidate(
     )
 
 
+class ScannerGap(Model):
+    """A scanner input whose run didn't scan (its document says `failed`): what it would have
+    matched is unknown, never none (D7). `gap` is D11's name, never a verdict; `failure` the
+    run's own reason."""
+
+    scanner: MatchScanner
+    gap: Literal[ImpactState.COVERAGE_UNKNOWN] = ImpactState.COVERAGE_UNKNOWN
+    failure: FailureReason
+
+
 def split_candidates(
     found: Sequence[ScannerMatch | MatchLead],
 ) -> tuple[list[ScannerMatch], list[MatchLead]]:
@@ -1222,8 +1250,9 @@ class MatchAdjudication(Model):
 
 class MatchAdjudications(Model):
     """A commit's scanner matches adjudicated against its impact rows, plus the leads that are
-    not matches yet."""
+    not matches yet and the scanner inputs that didn't scan (`coverage_gaps`)."""
 
     repository_ref_id: UUID
     results: tuple[MatchAdjudication, ...]
     leads: tuple[MatchLead, ...] = ()
+    coverage_gaps: tuple[ScannerGap, ...] = ()

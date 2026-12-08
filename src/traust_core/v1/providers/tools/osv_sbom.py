@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from traust_core.v1.errors import ValidationError
+from traust_core.v1.models.dependencies import FailureReason, RunFailure
 from traust_core.v1.models.purl import Purl
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
@@ -32,6 +33,10 @@ PURL_ECOSYSTEM = {
 OS_PACKAGE_TYPES = frozenset({"rpm", "deb", "apk", "alpm", "portage"})
 OWNERSHIP = "ownership-by-file-overlap"
 _VERSIONED = re.compile(r"^v?[0-9]")
+# what an SBOM writes for a version it doesn't know (Gradle's `unspecified`), or a Maven keyword
+_NOT_A_VERSION = frozenset(
+    {"unknown", "(devel)", "unspecified", "none", "null", "release", "latest"}
+)
 _PURL_TYPE = {v: k for k, v in PURL_ECOSYSTEM.items()}
 
 
@@ -54,6 +59,16 @@ def parse_purl(purl: str) -> Key | None:
         if name == "stdlib":
             version = version.removeprefix("go")
     return eco, name, version
+
+
+def _usable_version(ecosystem: str, version: str) -> bool:
+    """An installed version to look up: Maven releases need no leading digit (Guava `r03`), but a
+    placeholder or a range (`[1,2)`) names no installed version."""
+    if not version or version.lower() in _NOT_A_VERSION or "${" in version:
+        return False
+    if version[0] in "[(":  # Maven parses a range only from its opening delimiter
+        return False
+    return ecosystem == "Maven" or bool(_VERSIONED.match(version))
 
 
 def _require_syft(doc: object, source: str) -> Doc:
@@ -109,7 +124,7 @@ def collect_sbom_packages(doc: Doc) -> tuple[dict[Key, Doc], Doc]:
             stats["skipped_os_installed"] += 1
             by_type[atype] += 1
             continue
-        if not _VERSIONED.match(parsed[2]):  # UNKNOWN, (devel): nothing to look up
+        if not _usable_version(parsed[0], parsed[2]):
             stats["skipped_unversioned"] += 1
             continue
         entry = packages.setdefault(parsed, {"sources": [], "version_basis": "sbom"})
@@ -139,6 +154,18 @@ def with_stats(provenance: Doc, stats: Doc, doc: Doc) -> Doc:
     return provenance
 
 
+def unversioned_gap(looked_up: int, skipped_unversioned: int) -> RunFailure | None:
+    """An SBOM whose language packages all lack a usable version looks nothing up: a coverage
+    gap, never zero advisories. One with no language package stays complete."""
+    if looked_up or not skipped_unversioned:
+        return None
+    return RunFailure(
+        status=FailureReason.COVERAGE_UNKNOWN,
+        detail=f"{skipped_unversioned} language package(s) in the SBOM carry no usable version, "
+        "so none was looked up: their advisories are unknown",
+    )
+
+
 def scan_sbom(sbom: Path | Doc, advisories: OsvAdvisoryLookup, clock: Clock) -> Doc:
     """An image's language packages not installed by an OS package, looked up in OSV."""
     doc = (
@@ -148,15 +175,22 @@ def scan_sbom(sbom: Path | Doc, advisories: OsvAdvisoryLookup, clock: Clock) -> 
     )
     packages, stats = collect_sbom_packages(doc)
     candidates, provenance = lookup(packages, advisories, clock)
-    return {"provenance": with_stats(provenance, stats, doc), "candidates": candidates}
+    with_stats(provenance, stats, doc)
+    gap = unversioned_gap(len(packages), stats["skipped_unversioned"])
+    if gap is not None and provenance["status"] != "failed":
+        provenance.update(status="failed", failure=gap.model_dump(mode="json"))
+    return {"provenance": provenance, "candidates": candidates}
 
 
 def scan(sbom: Path, advisories: OsvAdvisoryLookup, clock: Clock) -> Doc:
-    """`scan_sbom` as a tool run: RuntimeError when OSV answered no package."""
+    """`scan_sbom` as a tool run: RuntimeError when OSV answered no package, or none was asked."""
     doc = scan_sbom(sbom, advisories, clock)
     prov = doc["provenance"]
     if prov["status"] == "failed":
-        detail = (prov.get("failure") or {}).get("detail") or "no package was answered"
+        failure = prov.get("failure") or {}
+        detail = failure.get("detail") or "no package was answered"
+        if failure.get("status") == FailureReason.COVERAGE_UNKNOWN:
+            raise RuntimeError(f"OSV over the SBOM looked nothing up: {detail}")
         raise RuntimeError(f"OSV API unavailable at {prov['base_url']}: {detail}")
     return doc
 

@@ -104,6 +104,7 @@ from traust_core.v1.models.dependencies import (
     RepositoryReach,
     Sbom,
     SbomContents,
+    ScannerGap,
     ScannerMatch,
     SweepStatus,
     SweptAdvisory,
@@ -1932,7 +1933,8 @@ class ExposureService:
         """The scanners' advisory matches and the leads that aren't matches yet, each read by
         the module that already reads that output: the OSV pre-scan's candidates
         (`osv.candidate_matches`), grype's JSON (`grype.scanner_matches`) and
-        govulncheck's candidates (`govulncheck.candidate_matches`). The input to `adjudicate`."""
+        govulncheck's candidates (`govulncheck.candidate_matches`). An OSV run that didn't scan
+        is refused; `scanner_inputs` reads it as a gap beside the others' matches instead."""
         matches: list[ScannerMatch] = []
         leads: list[MatchLead] = []
         readers = (
@@ -1947,6 +1949,21 @@ class ExposureService:
                 leads += held
         return matches, leads
 
+    @staticmethod
+    def scanner_inputs(
+        osv: ScanOutput | None = None,
+        grype: ScanOutput | None = None,
+        govulncheck: ScanOutput | None = None,
+    ) -> tuple[list[ScannerMatch], list[MatchLead], list[ScannerGap]]:
+        """`scanner_matches`, with an OSV run that didn't scan read as a `coverage_unknown` gap
+        beside the other scanners' matches, never zero matches. The input to `adjudicate`."""
+        gaps: list[ScannerGap] = []
+        if osv is not None and (failure := osv_tool.scan_failure(osv)) is not None:
+            gaps.append(ScannerGap(scanner=MatchScanner.OSV, failure=failure))
+            osv = None
+        matches, leads = ExposureService.scanner_matches(osv, grype, govulncheck)
+        return matches, leads, gaps
+
     def adjudicate(
         self,
         repository_ref_id: UUID,
@@ -1954,6 +1971,7 @@ class ExposureService:
         leads: Sequence[MatchLead] = (),
         unanalysed: Collection[AdvisoryIdentifier] = (),
         *,
+        gaps: Collection[ScannerGap] = (),
         read_only: bool = False,
     ) -> MatchAdjudications:
         """A commit's scanner matches joined to its impact rows and filed by the CVSS plan's D8
@@ -1968,7 +1986,8 @@ class ExposureService:
         and one Core doesn't keep has no recorded analysis to read. An `unanalysed` advisory
         (its analysis failed this run) is never eliminated: what it recorded may be partial.
         Severity is never set here (D5), and no reachability is judged beyond what the recorded
-        analysis states (D8a)."""
+        analysis states (D8a). A scanner input that didn't scan (`gaps`) is carried as a coverage
+        gap: its matches are unknown, the other scanners' are still filed."""
         ref = self._inventory.get_ref(repository_ref_id)
         records: dict[str, AdvisoryRecord | None] = {}
         groups: list[tuple[AdvisoryRecord | None, list[ScannerMatch]]] = []
@@ -2022,6 +2041,7 @@ class ExposureService:
             repository_ref_id=repository_ref_id,
             results=tuple(sorted(results, key=_result_key)),
             leads=tuple(sorted(leads, key=_lead_key)),
+            coverage_gaps=tuple(sorted(set(gaps), key=lambda g: (g.scanner, g.failure))),
         )
 
     def _adjudicated(

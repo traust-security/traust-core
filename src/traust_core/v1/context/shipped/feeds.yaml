@@ -191,7 +191,15 @@ sources:
     #               --download-offline-databases --offline-vulnerabilities
     #               <any dir>`), copy the cache directory across, and set
     #               OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY to it on the scanning
-    #               host. The database is only as current as your last copy.
+    #               host. If traust.yaml sets process.keep_env, that list is
+    #               the whole subprocess environment: add
+    #               OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY (or XDG_CACHE_HOME,
+    #               if that is what locates the cache) to it; a list that
+    #               moves the database (leaves out a variable this host uses
+    #               to find it, HOME and TMPDIR included) fails the scan
+    #               (`status: failed`), never scanning another database. The
+    #               default list forwards them all.
+    #               The database is only as current as your last copy.
     #               Missing binary or database = `status: failed`, exit 2.
     #               The other OSV consumers listed below query the API and are
     #               unavailable in this mode; they report the lookup as failed.
