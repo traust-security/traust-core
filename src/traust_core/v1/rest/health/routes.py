@@ -30,6 +30,10 @@ async def healthz() -> Health:
     return Health(status="ok")
 
 
+class _Behind(RuntimeError):
+    """The store is behind a migration channel; the check already logged the entries."""
+
+
 def _check_database(ctx: Any) -> None:
     database_answers(ctx.database)
 
@@ -42,12 +46,12 @@ def _check_migrations(ctx: Any) -> None:
     if pending:
         names = ", ".join(u.name for u in pending)
         log.warning("readyz: %d pending db upgrade(s): %s", len(pending), names)
-        raise RuntimeError("the store is behind the db-contract channel")
+        raise _Behind("the store is behind the db-contract channel")
     waiting = ctx.pending_data_migrations()
     if waiting:
         names = ", ".join(entry.name for entry in waiting)
         log.warning("readyz: %d pending data migration(s): %s", len(waiting), names)
-        raise RuntimeError("the store is behind the data channel")
+        raise _Behind("the store is behind the data channel")
 
 
 def _check_object_store(ctx: Any) -> None:
@@ -75,8 +79,13 @@ def readyz(request: Request) -> JSONResponse | Ready:
     try:
         _check_migrations(ctx)
         checks["migrations"] = "ok"
-    except Exception:
-        log.warning("readyz: store is behind a migration channel", exc_info=True)
+    except _Behind:
+        checks["migrations"] = "failed"
+        ok = False
+    except Exception as error:
+        # the error's text can carry the statement: its class at WARNING, the rest at DEBUG
+        log.warning("readyz: could not read the migration channels (%s)", type(error).__name__)
+        log.debug("readyz: migration channel read failed", exc_info=True)
         checks["migrations"] = "failed"
         ok = False
 

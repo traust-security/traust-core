@@ -603,3 +603,42 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
     assert [upgrade.name for upgrade in applied][-1] == "0009_artifact_role"
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
+
+
+def test_concurrent_first_opens_bootstrap_a_local_store_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # readyz runs in the threadpool, so two first probes open the store at once
+    import threading
+    import time
+
+    from traust_core.v1 import data_migrations
+
+    ran: list[str] = []
+
+    def slow_backfill(engine: sa.Engine, cvss: object) -> None:
+        ran.append("ran")
+        time.sleep(0.2)
+
+    entry = data_migrations.DataMigration("0099_slow_backfill", slow_backfill)
+    monkeypatch.setattr(data_migrations, "ENTRIES", (*data_migrations.ENTRIES, entry))
+    context = Context(Config(home=tmp_path))
+    start = threading.Barrier(2)
+    failures: list[BaseException] = []
+
+    def probe() -> None:
+        start.wait()
+        try:
+            _ = context.database
+        except Exception as error:
+            failures.append(error)
+
+    probes = [threading.Thread(target=probe) for _ in range(2)]
+    for thread in probes:
+        thread.start()
+    for thread in probes:
+        thread.join()
+
+    assert failures == []
+    assert ran == ["ran"]
+    assert context.pending_data_migrations() == []
