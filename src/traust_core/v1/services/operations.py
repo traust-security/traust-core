@@ -1728,6 +1728,17 @@ class OpsService:
         with self._uow as uow:
             return uow.run_orders.latest_with_input(asset, input_artifact_id, states)
 
+    def list_with_input(
+        self,
+        asset: AssetName,
+        input_artifact_id: UUID,
+        states: Collection[OrderState],
+        limit: int,
+    ) -> list[RunOrder]:
+        """The asset's newest `limit` orders in `states` for exactly this input document."""
+        with self._uow as uow:
+            return uow.run_orders.list_with_input(asset, input_artifact_id, states, limit)
+
     def queue_for_core(
         self, asset: AssetName, input_artifact_id: UUID, requested_by: str, priority: int
     ) -> RunOrder:

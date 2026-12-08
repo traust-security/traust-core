@@ -45,6 +45,7 @@ FILE_KIND = "report"
 _PRIORITY = 100  # lower runs sooner; reports queue behind the engine's work
 _IN_FLIGHT = frozenset({OrderState.PLANNED, OrderState.QUEUED, OrderState.LEASED})
 _BUILT = frozenset({OrderState.SUCCEEDED, OrderState.DEGRADED})
+_SERVABLE = 10  # the newest builds tried for a stored file: retention prunes older ones first
 _STATUS = {
     OrderState.PLANNED: ReportStatus.QUEUED,
     OrderState.AWAITING_APPROVAL: ReportStatus.QUEUED,
@@ -94,6 +95,17 @@ class ReportService:
         self._insight.check(request.report, request.scope, request.format)  # 422 now, not later
         payload = canonical_input(request)
         digest = sha256_hex(payload)
+        document = ReportInput.model_validate_json(payload)
+        stored = self._log.imported(digest)
+        seen: UUID | None = None
+        if stored is not None:
+            assert stored.id is not None
+            if not request.refresh:
+                # outside the input's lock: store reads never hold its other callers back
+                last, built, seen = self._last_ready(stored.id)
+                if last is not None:
+                    return self._report(last, document, built)
+            self._restore(stored, payload)
         with self._uow as uow:
             # one request at a time per input: two callers share one build, never race two
             self._log.serialize_imported(f"{INPUT_KIND}:{digest}")
@@ -107,10 +119,11 @@ class ReportService:
             # in flight first: a build finishing between the two reads is still seen by one
             order = self._ops.latest_with_input(REPORT_ASSET, stored.id, _IN_FLIGHT)
             built = None
-            if not request.refresh:
+            if order is None and not request.refresh:
                 last = self._ops.latest_with_input(REPORT_ASSET, stored.id, _BUILT)
-                built = None if last is None else self._built(last)
-                order = last if built is not None else order
+                if last is not None and last.id != seen:  # finished since the unlocked read
+                    built = self._built(last)
+                    order = last if built is not None else None
             reuse = order is not None
             if order is None:
                 order = self._ops.queue_for_core(REPORT_ASSET, stored.id, principal.ref, _PRIORITY)
@@ -127,8 +140,24 @@ class ReportService:
                     "order_id": str(order.id),
                 },
             )
-        document = ReportInput.model_validate_json(payload)
         return self._report(order, document, built)
+
+    def _last_ready(self, input_id: UUID) -> tuple[RunOrder | None, Artifact | None, UUID | None]:
+        """The newest build of this input whose file is still stored, with that file, and the
+        newest build's id however it ended."""
+        builds = self._ops.list_with_input(REPORT_ASSET, input_id, _BUILT, _SERVABLE)
+        newest = builds[0].id if builds else None
+        for order in builds:
+            if (built := self._built(order)) is not None:
+                return order, built, newest
+        return None, None, newest
+
+    def _restore(self, stored: Artifact, payload: bytes) -> None:
+        """Put back an input whose bytes were pruned: the worker builds from them."""
+        key = ObjectKey.parse(stored.uri)
+        if not self._objects.exists(key):
+            log.warning("report input %s lost its bytes; restored from the request", stored.id)
+            self._objects.put(key, payload)
 
     def get(self, order_id: UUID) -> Report:
         """One build: its request, its status, and its file once ready."""
@@ -174,11 +203,17 @@ class ReportService:
         document = self._input(self._log.get_artifact(order.input_artifact_id))
         rendered = self._insight.render(document.report, document.scope, document.format)
         body = rendered.body.encode()
+        digest = sha256_hex(body)
         name = f"{rendered.stem}.{document.format.suffix}"
-        ref = self._objects.put(ObjectKey.parse(f"reports/{order.id}/{name}"), body)
+        # the same bytes are one row: write them where it points, which a prune may have emptied
+        known = self._log.imported(digest)
+        uri = f"reports/{order.id}/{name}" if known is None else known.uri
+        ref = self._objects.put(ObjectKey.parse(uri), body)
+        if known is not None:
+            return known
         with self._uow as uow:
             built = self._log.keep_imported(
-                Artifact(digest=sha256_hex(body), kind=FILE_KIND, uri=str(ref.key))
+                Artifact(digest=digest, kind=FILE_KIND, uri=str(ref.key))
             )
             uow.commit()
         return built  # the worker records it as the order's output, in its run manifest
