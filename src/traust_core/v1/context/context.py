@@ -936,12 +936,11 @@ class Context:
         """The db-contract upgrades this store has not run, planned not applied:
         names, hashes and declared destructive reasons. Touches no schema -
         not even the stamp table - so an operator looks before committing.
-        A store from before the channel has nothing pending yet: the first
-        ``apply`` verifies and brings it on (the scripts it carries stamped,
-        the rest applied)."""
+        A store from before the channel answers what its first ``apply`` runs:
+        the scripts it verifiably carries are stamped then, never pending."""
         engine = self._planable_store_engine()
         if not data_migrations.channel_stamped(engine):
-            return []  # off the channel: the first apply brings it on
+            return list(data_migrations.plan_channel(engine).remainder)
         try:
             return on_driver_connection(
                 engine, lambda dbapi: contracts.pending_db_upgrades(dbapi, Dialect.of(engine))
@@ -999,6 +998,16 @@ class Context:
                 f"the db contract's upgrade channel refused this store: {error}"
             ) from error
         return stamped + ran
+
+    def apply_data_migrations(self) -> list[data_migrations.DataMigration]:
+        """Apply the data channel's pending entries after the db contract's upgrades - the
+        operator's call, never an open's."""
+        if pending := self.pending_db_upgrades():
+            raise ConfigError(
+                f"the store is behind the db contract ({data_migrations.upgrade_plan(pending)}): "
+                "the data channel applies after its upgrades"
+            )
+        return data_migrations.run(self._planable_store_engine(), cvss=self._advisory_cvss())
 
     def store_status(self) -> StoreStatus:
         """The store's standing against the db contract, read without opening

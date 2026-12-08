@@ -199,7 +199,8 @@ def run_data_channel(engine: Engine, *, local: bool, cvss: AdvisoryCvssReader | 
         raise ConfigError(
             f"the database is behind the data channel ({len(waiting)} pending: {names}): "
             "a configured database's data migrations are its deployment's - apply them "
-            "through traust_core.v1.data_migrations.run with its owners"
+            "with `traust-server db upgrade --apply` (Context.apply_data_migrations()) "
+            "with its owners"
         )
 
 
@@ -381,7 +382,7 @@ def _stamp_verified(
                 f"VALUES ('{upgrade.name}', '{upgrade.sha256}')"
             )
         dbapi.execute("COMMIT")  # type: ignore[attr-defined]
-    except Exception:
+    except Exception as failure:
         with contextlib.suppress(Exception):  # rollback is best-effort
             dbapi.execute("ROLLBACK")  # type: ignore[attr-defined]
         try:
@@ -392,7 +393,7 @@ def _stamp_verified(
                 ).fetchall()
             }
         except Exception:
-            raise  # no table, nothing read as enrolled: the failure stands alone
+            raise failure from None  # no table to confirm a winner: the stamping's own failure
         if verified and all(stamped.get(upgrade.name) == upgrade.sha256 for upgrade in verified):
             return []  # a concurrent open stamped the store first
         # an empty table after a crash reads as nothing enrolled, so the next

@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 
 from traust_core.v1.context import Config, Context
+from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.identity import Credential
 from traust_core.v1.providers.model_catalog import RegistryModelCatalog
 from traust_core.v1.rest import server
@@ -364,3 +365,61 @@ def test_db_upgrade_pre_channel_destructive_remainder_needs_acknowledgement(
     assert "0009_artifact_role" in out
     probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
     assert "role" in {c["name"] for c in probe.get_columns("artifact")}
+
+
+def test_db_upgrade_applies_the_data_channel_a_configured_open_requires(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sqlalchemy as sa
+
+    engine = Context(Config(home=tmp_path / "seed")).database  # a store the channel stamped
+    with engine.begin() as connection:  # current on the db contract, behind on the data channel
+        connection.exec_driver_sql(
+            "DELETE FROM core_upgrade WHERE name = '0005_artifact_role_backfill'"
+        )
+    engine.dispose()
+    url = sa.make_url(str(engine.url)).render_as_string(hide_password=False)
+    config = tmp_path / "traust.yaml"
+    config.write_text(f"home: {tmp_path}\ndatabase: {{ url: '{url}' }}\n")
+    configured = Config.from_file(config)
+    with pytest.raises(ConfigError, match="data channel"):
+        _ = Context(configured).database
+
+    with pytest.raises(SystemExit) as exit_code:
+        server.main(["--config", str(config), "db", "upgrade"])
+    assert exit_code.value.code == 1  # pending work is never "up to date"
+    out = capsys.readouterr().out
+    assert "0005_artifact_role_backfill" in out and "up to date" not in out
+
+    with pytest.raises(SystemExit) as exit_code:
+        server.main(["--config", str(config), "db", "upgrade", "--apply"])
+    assert exit_code.value.code == 0
+    assert "applied 1 data migration(s): 0005_artifact_role_backfill" in capsys.readouterr().out
+    _ = Context(Config.from_file(config)).database  # the deployment's open now accepts it
+
+
+def test_db_upgrade_names_what_it_ran_when_another_open_stamped_first(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1 import data_migrations
+
+    config = local(tmp_path)
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with engine.begin() as connection:  # the store before 0009, not even the channel
+        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+    engine.dispose()
+    enroll = data_migrations.bring_store_on_channel
+
+    def another_open_stamped_first(engine: object) -> list[object]:
+        enroll(engine)  # type: ignore[arg-type]
+        return []  # this call's own stamping found the winner's stamps
+
+    monkeypatch.setattr(data_migrations, "bring_store_on_channel", another_open_stamped_first)
+    with pytest.raises(SystemExit) as exit_code:
+        server.main(["--config", str(config), "db", "upgrade", "--apply", "--allow-destructive"])
+
+    assert exit_code.value.code == 0
+    out = capsys.readouterr().out
+    assert "on the channel: 0 script(s) stamped as applied (verified): nothing" in out
+    assert "applied 1 upgrade(s): 0009_artifact_role" in out

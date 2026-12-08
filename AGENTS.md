@@ -68,7 +68,8 @@ Python 3.11+ library. The platform API lives in `traust_core.v1`. Overview: [REA
   to open (a local dev store applies at open — opening the new version is the consent). The
   operator path is `traust-server --config traust.yaml db upgrade` (plan; `--apply` to run,
   `--allow-destructive` to acknowledge declared destructive work); embedders use
-  `Context.pending_db_upgrades()` / `apply_db_upgrades()` / `store_status()`. A database from
+  `Context.pending_db_upgrades()` / `apply_db_upgrades()` / `store_status()`, then
+  `apply_data_migrations()` for core's data channel (the command applies both). A database from
   before the channel starts on it verified: the scripts whose objects it carries are
   stamped, the rest run through the channel — a local open or the first apply does it.
   Never

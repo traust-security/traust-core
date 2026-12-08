@@ -523,7 +523,8 @@ def test_an_interrupted_enrollment_leaves_no_stamp_table(tmp_path: Path) -> None
     import sqlite3
 
     try:
-        with pytest.raises(sqlite3.OperationalError):
+        # the stamping's own failure, never the lookup of a table its rollback removed
+        with pytest.raises(sqlite3.OperationalError, match="syntax error"):
             _ = Context(Config(home=tmp_path)).database
     finally:
         data_migrations.contracts.stamp_table_statements = real_statements  # type: ignore[method-assign]
@@ -603,6 +604,52 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
     assert [upgrade.name for upgrade in applied][-1] == "0009_artifact_role"
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
+
+
+def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
+    tmp_path: Path,
+) -> None:
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with engine.begin() as connection:  # the store before 0009, not even the channel
+        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+    engine.dispose()
+    context = Context(Config(home=tmp_path))
+
+    pending = context.pending_db_upgrades()
+
+    assert [upgrade.name for upgrade in pending] == ["0009_artifact_role"]
+    assert pending[0].destructive  # the reason is visible before the apply refuses
+    assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
+    probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
+    assert not probe.has_table("db_upgrade")  # planning wrote nothing
+
+
+def test_the_data_channel_applies_only_after_the_db_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_contracts.v1.migrations import Upgrade
+
+    engine = Context(Config(home=tmp_path)).database
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "DELETE FROM core_upgrade WHERE name = ?", ("0005_artifact_role_backfill",)
+        )
+    engine.dispose()
+    context = Context(Config(home=tmp_path))
+    pending = [Upgrade("0099_later", "e" * 64, ("SELECT 1;",))]
+    monkeypatch.setattr(contracts, "pending_db_upgrades", lambda dbapi, dialect: pending)
+    with pytest.raises(ConfigError, match="0099_later"):
+        context.apply_data_migrations()
+    assert [entry.name for entry in context.pending_data_migrations()] == [
+        "0005_artifact_role_backfill"
+    ]
+
+    monkeypatch.setattr(contracts, "pending_db_upgrades", lambda dbapi, dialect: [])
+    applied = context.apply_data_migrations()
+
+    assert [entry.name for entry in applied] == ["0005_artifact_role_backfill"]
+    assert context.pending_data_migrations() == []
 
 
 def test_concurrent_first_opens_bootstrap_a_local_store_once(
