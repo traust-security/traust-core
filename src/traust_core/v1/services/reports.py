@@ -88,8 +88,9 @@ class ReportService:
         self._log = log
 
     def request(self, request: ReportRequest, principal: Principal) -> Report:
-        """The last ready build of this request, a build of it already in flight, or a new
-        build queued; `refresh` skips the ready one (never an in-flight one)."""
+        """The last ready build of this request, even while a newer one builds; else a build
+        already in flight, or a new build queued. `refresh` skips the ready one (never an
+        in-flight one)."""
         self._insight.check(request.report, request.scope, request.format)  # 422 now, not later
         payload = canonical_input(request)
         digest = sha256_hex(payload)
@@ -103,11 +104,9 @@ class ReportService:
                     Artifact(digest=digest, kind=INPUT_KIND, uri=str(ref.key))
                 )
             assert stored.id is not None
-            latest = self._ops.latest_with_input(REPORT_ASSET, stored.id)
-            reuse = latest is not None and (
-                latest.state in _IN_FLIGHT or (latest.state in _BUILT and not request.refresh)
-            )
-            order = latest if reuse else None
+            built = None if request.refresh else self._last_built(stored.id)
+            order = built or self._ops.latest_with_input(REPORT_ASSET, stored.id, _IN_FLIGHT)
+            reuse = order is not None
             if order is None:
                 order = self._ops.queue_for_core(REPORT_ASSET, stored.id, principal.ref, _PRIORITY)
             uow.commit()
@@ -124,6 +123,12 @@ class ReportService:
                 },
             )
         return self.get(order.id)  # type: ignore[arg-type]
+
+    def _last_built(self, input_id: UUID) -> RunOrder | None:
+        """The newest build of this input that left a file; a finished order without one is
+        not a build to serve."""
+        order = self._ops.latest_with_input(REPORT_ASSET, input_id, _BUILT)
+        return order if order is not None and self._built(order) is not None else None
 
     def get(self, order_id: UUID) -> Report:
         """One build: its request, its status, and its file once ready."""
