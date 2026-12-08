@@ -56,7 +56,9 @@ OSV_SCANNER_OK_EXITS = (0, 1)
 OSV_SCANNER_KEEP_ENV = ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME")
 OSV_AIR_GAPPED_HELP = (
     "air-gapped OSV scanning needs osv-scanner and an offline OSV database, both "
-    "provided by you (the harness installs neither) — see docs/setup.md "
+    "provided by you (the harness installs neither); a traust.yaml process.keep_env is the "
+    f"whole subprocess environment, so it must list {' or '.join(OSV_SCANNER_KEEP_ENV)} "
+    "when that variable locates the database — see docs/setup.md "
     '"Air-gapped OSV scanning"'
 )
 GOVULNCHECK_ROLE = (

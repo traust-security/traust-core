@@ -662,6 +662,42 @@ def test_a_missing_osv_scanner_is_a_failed_body(tmp_path: Path) -> None:
     )
 
 
+def test_an_explicit_keep_env_that_lists_the_osv_cache_env_forwards_it(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "osv-db"
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", str(db))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    fake(
+        bindir,
+        "osv-scanner",
+        "import os\n"
+        "if args == ['--version']:\n"
+        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
+        f"if os.environ.get('OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY') != {str(db)!r}:\n"
+        "    print('Error: unable to load db', file=sys.stderr); sys.exit(127)\n"
+        "if 'XDG_CACHE_HOME' in os.environ:\n"
+        "    print('Error: forwarded an unlisted variable', file=sys.stderr); sys.exit(127)\n"
+        "print(json.dumps({'results': []}))\n",
+    )
+    listed = ("PATH", "HOME", "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY")
+    ctx = Context(
+        Config(home=tmp_path / "store", process=ProcessConfig(keep_env=listed)),
+        clock=FixedClock(NOW),
+    )
+    ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
+    body = reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60)
+    assert body["provenance"]["status"] == "complete"
+    sbom = reports.osv_sbom_report(ctx, syft(tmp_path), scanner="osv-scanner", timeout=60)
+    assert sbom["provenance"]["status"] == "complete"
+
+
+def test_the_air_gapped_help_names_the_keep_env_entries_a_restricted_policy_needs() -> None:
+    assert "process.keep_env" in reports.OSV_AIR_GAPPED_HELP
+    for name in reports.OSV_SCANNER_KEEP_ENV:
+        assert name in reports.OSV_AIR_GAPPED_HELP
+
+
 def syft(tmp_path: Path) -> Path:
     path = tmp_path / "img.syft.json"
     path.write_text(
