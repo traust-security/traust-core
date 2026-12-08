@@ -882,6 +882,42 @@ def test_an_sbom_whose_language_packages_all_lack_a_version_is_not_covered(
     assert prov["skipped_unversioned"] == 1
 
 
+def unversioned_sbom(tmp_path: Path) -> Path:
+    path = tmp_path / "unversioned.syft.json"
+    path.write_text(
+        json.dumps(
+            {
+                "source": {"name": "img"},
+                "artifacts": [
+                    {"id": "a1", "type": "python", "purl": "pkg:pypi/examplepkg@UNKNOWN"},
+                    {"id": "a2", "type": "go-module", "purl": "pkg:golang/example.test/m@(devel)"},
+                ],
+                "artifactRelationships": [],
+            }
+        )
+    )
+    return path
+
+
+@pytest.mark.parametrize("scanner", ["no-osv-scanner", "osv-scanner"])
+def test_an_all_unversioned_sbom_names_the_missing_versions_without_running_the_scanner(
+    tmp_path: Path, bindir: Path, scanner: str
+) -> None:
+    launched = tmp_path / "launched"
+    fake(bindir, "osv-scanner", f"open({str(launched)!r}, 'w').close()\nsys.exit(2)")
+    body = reports.osv_sbom_report(
+        context(tmp_path), unversioned_sbom(tmp_path), scanner=scanner, timeout=60, grype=GRYPE
+    )
+    prov = body["provenance"]
+    assert prov["status"] == "failed" and body["candidates"] == []
+    assert prov["failure"]["status"] == "coverage_unknown"
+    assert prov["failure"]["detail"].startswith("2 language package(s) in the SBOM carry no")
+    assert reports.OSV_AIR_GAPPED_HELP not in prov["failure"]["detail"]
+    assert prov["skipped_unversioned"] == 2 and prov["sbom_artifacts"] == 2
+    assert "invocation" not in prov and not launched.exists()
+    assert prov["grype_os_installed_matches"] == 0 and "grype_dedupe" not in prov
+
+
 def test_osv_sbom_exit_128_fails_when_packages_were_supplied_and_completes_when_empty(
     tmp_path: Path, bindir: Path
 ) -> None:

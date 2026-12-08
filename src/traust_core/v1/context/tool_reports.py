@@ -333,11 +333,10 @@ def osv_sbom_report(
                 else osv_sbom.parse_offline(_scanner_json(done), packages),
             }
 
-        body = _offline(scanner, run)
-        osv_sbom.with_stats(body["provenance"], stats, doc)
+        # decided first: a missing or failing scanner never hides the missing versions
         gap = osv_sbom.unversioned_gap(len(packages), stats["skipped_unversioned"])
-        if gap is not None and body["provenance"]["status"] != "failed":
-            body["provenance"].update(status="failed", failure=gap.model_dump(mode="json"))
+        body = _failed_body(gap) if gap is not None else _offline(scanner, run)
+        osv_sbom.with_stats(body["provenance"], stats, doc)
     if grype is not None:
         grype_doc = dict(grype)
         matches = osv_sbom.grype_os_installed_matches(grype_doc, doc)
