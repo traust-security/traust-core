@@ -4,11 +4,15 @@ review-surface records, version-gated conventions, and the strict-mode warnings.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
+from functools import cache
 from pathlib import PurePath
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -195,6 +199,12 @@ class _StatedFinding(Dto):
 _Named = Annotated[StrictStr, pydantic.StringConstraints(pattern=r"\S")]
 
 
+@cache
+def _gate_actions() -> frozenset[str]:
+    """The contract's `precision-gate-action` vocabulary, read once per process."""
+    return frozenset(contracts.enum_values("precision-gate-action"))
+
+
 class _FiredGate(Dto):
     candidate: _Named
     gate: _Named
@@ -203,7 +213,7 @@ class _FiredGate(Dto):
     @pydantic.field_validator("action")
     @classmethod
     def _contract_action(cls, value: str) -> str:
-        if value not in contracts.enum_values("precision-gate-action"):
+        if value not in _gate_actions():
             raise ValueError(f"{value!r} is not a precision-gate-action")
         return value
 
@@ -215,18 +225,28 @@ class _PrecisionGates(Dto):
     @pydantic.field_validator("crit_high_evaluated")
     @classmethod
     def _a_count(cls, value: float) -> float:
-        # JSON Schema's integer: a whole number, 0.0 included
-        if value < 0 or value != int(value):
+        # JSON Schema's integer: a whole number, 0.0 included; a decoded overflow (inf) or
+        # NaN is no count, and never converted
+        whole = isinstance(value, int) or (math.isfinite(value) and value.is_integer())
+        if not whole or value < 0:
             raise ValueError("crit_high_evaluated is a count")
         return value
 
 
+class GateRecord(StrEnum):
+    """What a document states of its Precision Gate pass."""
+
+    MISSING = "missing"
+    MALFORMED = "malformed"
+    RECORDED = "recorded"
+
+
 class StatedEvidence(Dto):
     """What the severity-evidence checks read of a report or scan, parsed once: the audit date,
-    the raw Precision Gate record (missing and malformed are told apart) and the findings."""
+    whether its Precision Gate record is there and well formed, and the findings."""
 
     audited: str
-    precision_gates: Any = None
+    gates: GateRecord
     findings: tuple[_StatedFinding, ...] = ()
 
     @classmethod
@@ -242,13 +262,23 @@ class StatedEvidence(Dto):
         )
 
     @classmethod
-    def _parsed(cls, audited: str, meta: Any, findings: Any) -> StatedEvidence | None:
-        additional = meta.get("additional") if isinstance(meta, dict) else None
-        gates = additional.get("precision_gates") if isinstance(additional, dict) else None
+    def _parsed(cls, audited: str, meta: object, findings: object) -> StatedEvidence | None:
+        additional = meta.get("additional") if isinstance(meta, Mapping) else None
+        raw = additional.get("precision_gates") if isinstance(additional, Mapping) else None
         try:
-            return cls(audited=audited, precision_gates=gates, findings=findings or ())
+            return cls(audited=audited, gates=_gate_record(raw), findings=findings or ())
         except pydantic.ValidationError:
             return None  # a shape the schema refuses is the schema's error, already reported
+
+
+def _gate_record(raw: object) -> GateRecord:
+    if raw is None:
+        return GateRecord.MISSING
+    try:
+        _PrecisionGates.model_validate(raw)
+    except pydantic.ValidationError:
+        return GateRecord.MALFORMED
+    return GateRecord.RECORDED
 
 
 def _check_dependency_evidence(
@@ -306,10 +336,8 @@ def check_severity_evidence(stated: StatedEvidence | None, result: ReportValidat
     it and never eliminates a filed finding, and the run records its Precision Gate pass."""
     if stated is None or not _audited_since({"date": stated.audited}, SEVERITY_EVIDENCE_SINCE):
         return
-    try:
-        _PrecisionGates.model_validate(stated.precision_gates)
-    except pydantic.ValidationError:
-        missing = stated.precision_gates is None
+    if stated.gates is not GateRecord.RECORDED:
+        missing = stated.gates is GateRecord.MISSING
         result.error(
             f"metadata.additional.precision_gates is {'required' if missing else 'malformed'} "
             f"from {SEVERITY_EVIDENCE_SINCE} — record crit_high_evaluated (a count) and fired "

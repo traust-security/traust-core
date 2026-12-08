@@ -13,7 +13,7 @@ import pytest
 
 from tests.v1.services import test_assessment_record as recording
 from tests.v1.services.test_assessment_record import REPORT, fixture, provenance, record
-from traust_core.v1.errors import ConfigError, ValidationError
+from traust_core.v1.errors import ConfigError, ConflictError, IntegrityError, ValidationError
 from traust_core.v1.models.artifacts import SecurityAuditArtifact, VulnFindingsArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentKind
 from traust_core.v1.models.findings import StatedAdvisory
@@ -644,10 +644,13 @@ def test_an_unreadable_row_is_refused_and_the_gap_is_one_vocabulary() -> None:
 
     from traust_core.v1 import contracts
     from traust_core.v1.models.dependencies import ImpactState, MatchDependency
-    from traust_core.v1.models.findings import FindingDependency
+    from traust_core.v1.models.findings import FindingDependency, StatedRow
 
     with pytest.raises(pydantic.ValidationError):
-        StatedAdvisory.of_row({"dependency": {"advisory": "x", "module": "y", "gap": "stale"}})
+        StatedRow.model_validate({"dependency": {"advisory": "x", "module": "y", "gap": "stale"}})
+    with pytest.raises(pydantic.ValidationError):  # the marker is the contract's boolean
+        StatedRow.model_validate({"advisory_backed": "yes"})
+    assert StatedRow.model_validate({"id": "X-1", "title": "t"}) == StatedRow()
     [literal, _] = typing.get_args(FindingDependency.model_fields["gap"].annotation)
     assert typing.get_args(literal) == (ImpactState.UNDETERMINED.value,)
     assert (
@@ -656,3 +659,179 @@ def test_an_unreadable_row_is_refused_and_the_gap_is_one_vocabulary() -> None:
     )
     schema = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
     assert schema["properties"]["gap"]["enum"] == [ImpactState.UNDETERMINED.value]
+
+
+def _gapped(row: dict[str, Any]) -> dict[str, Any]:
+    row["dependency"].update(
+        classification="not_imported",
+        impact_artifact="0b0e6c2c-3f7e-4d0a-9d3c-7e1f2a4b5c6d",
+        gap="undetermined",
+    )
+    return row
+
+
+def test_rows_sharing_a_label_are_each_identified_by_their_own_dependency(
+    context: Any, ref: UUID
+) -> None:
+    """A report may repeat a label: each row's exposure is its own dependency's, so a gap on
+    one advisory's row never reaches the other advisory's finding."""
+    first = _store_advisory(context, "GHSA-m425-mq94-257g")
+    second = _store_advisory(context, "GHSA-qppj-fm5r-hxr3")
+    gapped = _gapped(_dependency_finding("DEP-1", "GHSA-m425-mq94-257g"))
+    settled = _dependency_finding("DEP-1", "GHSA-qppj-fm5r-hxr3")
+    assessment = record(context, report(gapped, settled), ref, AssessmentKind.CONTAINER)
+    assert assessment.id is not None
+    items = context.services().findings.decisions.prepare(assessment.id).items
+    stated = {
+        i.finding.advisory_id: [(e.dependency.advisory, e.dependency.gap) for e in i.stated or ()]
+        for i in items
+    }
+    assert stated == {
+        first: [("GHSA-m425-mq94-257g", "undetermined")],
+        second: [("GHSA-qppj-fm5r-hxr3", None)],
+    }
+
+
+def test_an_alias_stored_later_never_binds_a_row_to_another_finding(
+    context: Any, ref: UUID
+) -> None:
+    """A row filed under an advisory unknown at recording keeps its report identity; once the
+    advisory is stored as an alias of another row's advisory, the row's exposure is that other
+    row's finding. Which one recording bound can't be told, so the row is unknown, never the
+    other finding's."""
+    canonical = _store_advisory(context, "GHSA-m425-mq94-257g")
+    known = _dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")
+    alias = _gapped(_dependency_finding("GRPC-2", "CVE-2023-44487"))
+    alias["locations"] = [{"path": "vendor/modules.txt"}]
+    assessment = record(context, report(known, alias), ref, AssessmentKind.CONTAINER)
+    from traust_core.v1.models.dependencies import Advisory
+
+    with SqlTraustUnitOfWork(context.database) as uow:
+        uow.advisories.get_or_add(Advisory(identifier="CVE-2023-44487", alias_of_id=canonical))
+        uow.commit()
+    assert assessment.id is not None
+    items = context.services().findings.decisions.prepare(assessment.id).items
+    stated = {i.finding.advisory_id: i.stated for i in items}
+    [canonical_row] = stated[canonical] or ()
+    assert canonical_row.dependency is not None
+    assert canonical_row.dependency.advisory == "GHSA-m425-mq94-257g"
+    assert stated[None] is None  # the alias row's own finding: unknown, never misplaced
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        IntegrityError("finding x has a broken claim history"),
+        ConflictError("a retained claim identity belongs to multiple findings"),
+    ],
+)
+def test_a_corrupt_claim_history_is_raised_not_read_as_unknown(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    from traust_core.v1.services.findings.intake import FindingIntake
+
+    assessment = record(
+        context, report(finding("CODE-1", "cmd/main.go")), ref, AssessmentKind.CONTAINER
+    )
+
+    def corrupt(*_: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr(FindingIntake, "_claimed_identities", corrupt)
+    with pytest.raises(type(error)):
+        _prepared(context, assessment)
+
+
+def test_a_row_the_identity_rules_refuse_leaves_its_document_unknown(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.services.findings.intake import FindingIntake
+
+    assessment = record(
+        context, report(finding("CODE-1", "cmd/main.go")), ref, AssessmentKind.CONTAINER
+    )
+
+    def refused(*_: Any, **__: Any) -> Any:
+        raise ValidationError("CODE-1: no severity reported")
+
+    monkeypatch.setattr(FindingIntake, "_fingerprint", refused)
+    assert list(_prepared(context, assessment).values()) == [None]
+
+
+def _one_unreadable(monkeypatch: pytest.MonkeyPatch, unreadable: str) -> None:
+    """The row on `unreadable`'s path states advisory evidence its model refuses."""
+    from traust_core.v1.models.findings import FindingDependency
+
+    real = StatedAdvisory.of_row
+
+    def of_row(row: Any) -> StatedAdvisory:
+        stated = real(row)
+        if stated.dependency is not None and stated.dependency.installed_version == unreadable:
+            FindingDependency.model_validate({"advisory": "x", "module": "y", "gap": "stale"})
+        return stated
+
+    monkeypatch.setattr(StatedAdvisory, "of_row", of_row)
+
+
+def _two_pins(context: Any, ref: UUID, *, gapped: bool) -> Assessment:
+    _store_advisory(context, "GHSA-m425-mq94-257g")
+    readable = _dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")
+    if gapped:
+        _gapped(readable)
+    other = _dependency_finding("GRPC-2", "GHSA-m425-mq94-257g")
+    other["locations"] = [{"path": "tools/go.mod"}]
+    other["dependency"]["installed_version"] = "v1.57.0"
+    return record(context, report(readable, other), ref, AssessmentKind.CONTAINER)
+
+
+def test_an_unreadable_row_never_hides_a_siblings_gap(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One exposure, two pins: one row's evidence can't be read, the other states a gap. The
+    gap stands whatever the unreadable row says, so triage still reads it."""
+    assessment = _two_pins(context, ref, gapped=True)
+    _one_unreadable(monkeypatch, "v1.57.0")
+    [evidence] = [v for t, v in _prepared(context, assessment).items() if "grpc" in t]
+    assert [e.dependency.gap if e.dependency else None for e in evidence or ()] == ["undetermined"]
+
+
+def test_an_unreadable_row_leaves_an_ungapped_finding_unknown(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no gap read, the unreadable row may hold one: unknown, never "no gap"."""
+    assessment = _two_pins(context, ref, gapped=False)
+    _one_unreadable(monkeypatch, "v1.57.0")
+    [evidence] = [v for t, v in _prepared(context, assessment).items() if "grpc" in t]
+    assert evidence is None
+
+
+def test_a_degraded_read_logs_no_document_text(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A host's own formatter renders whatever a record carries: the warning names the
+    assessment, artifact and error class, never the error's document-derived text."""
+    import logging
+
+    from traust_core.v1.errors import DocumentError, Issue
+    from traust_core.v1.services.findings import decisions
+
+    marker = "SECRET-DOCUMENT-VALUE"
+    assessment = _two_pins(context, ref, gapped=False)
+    _one_unreadable(monkeypatch, "v1.57.0")
+    with caplog.at_level(logging.WARNING, logger=decisions.__name__):
+        _prepared(context, assessment)
+
+    def unreadable(*_: Any) -> bytes:
+        raise DocumentError("report", [Issue("findings[0].dependency", marker)])
+
+    monkeypatch.setattr(decisions, "stored_bytes", unreadable)
+    with caplog.at_level(logging.WARNING, logger=decisions.__name__):
+        _prepared(context, assessment)
+    records = [r for r in caplog.records if r.name == decisions.__name__]
+    assert {getattr(r, "error_type", None) for r in records} == {
+        "ValidationError",
+        "DocumentError",
+    }
+    formatted = "\n".join(logging.Formatter().format(r) for r in records)
+    assert marker not in formatted and "stale" not in formatted
+    assert all(r.exc_info is None for r in records)

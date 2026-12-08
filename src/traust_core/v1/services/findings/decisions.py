@@ -57,6 +57,7 @@ from traust_core.v1.models.findings import (
     Restatement,
     ReviewItem,
     StatedAdvisory,
+    StatedRow,
     StatementKey,
     TriageInput,
     TriageItem,
@@ -100,6 +101,7 @@ from traust_core.v1.repositories.objects import ObjectKey, ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog, record_artifact, stored_bytes
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings import state_history
+from traust_core.v1.services.findings.intake import UnboundRowError
 from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.records import FindingRecords
@@ -569,8 +571,11 @@ class FindingDecisions:
     def _stated(self, assessment: Assessment) -> dict[UUID, tuple[StatedAdvisory, ...]]:
         """Each admitted finding's advisory evidence, every row of the assessment's report or
         scan bound to it in row order, each bound as recording identified it. A finding with
-        no readable bound row is left out: unknown, never "no gap". A missing or unbindable
-        document only leaves its findings unknown; a store failure still raises."""
+        no readable bound row is left out: unknown, never "no gap"; one with an unreadable row
+        keeps its readable rows only when one states a gap. A missing document, or one whose
+        content can't be read or bound, only leaves its findings unknown; a store failure or a
+        corrupt claim history still raises. The warnings name the failure's class, never its
+        text: that quotes the document."""
         if self._intake is None:
             return {}
         stated: dict[UUID, list[StatedAdvisory]] = defaultdict(list)
@@ -578,31 +583,42 @@ class FindingDecisions:
         for _, artifact in self._log.documents([assessment], list(_STATED_DOCUMENTS)):
             try:
                 doc = _STATED_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
-                rows = self._intake.row_findings(assessment, doc, advisories=self._advisories)
-            except (NotFoundError, DocumentError, ValidationError, ConflictError, IntegrityError):
-                log.warning(
-                    "assessment %s: artifact %s can't be read or bound to its findings",
-                    assessment.id,
-                    artifact.id,
-                    exc_info=True,
-                )
+            except (NotFoundError, ValidationError) as error:
+                self._degraded(assessment, artifact, error, "can't be read")
                 continue
-            for row, finding_id in zip(json.loads(doc.payload)["findings"], rows, strict=True):
+            try:
+                rows = self._intake.row_findings(assessment, doc, advisories=self._advisories)
+            except UnboundRowError as error:
+                self._degraded(assessment, artifact, error, "can't be bound to its findings")
+                continue
+            for raw, finding_id in zip(json.loads(doc.payload)["findings"], rows, strict=True):
                 if finding_id is None:
                     continue
                 try:
-                    stated[finding_id].append(StatedAdvisory.of_row(row))
-                except pydantic.ValidationError:
-                    log.warning(
-                        "assessment %s: finding %s's row in artifact %s states unreadable "
-                        "advisory evidence",
-                        assessment.id,
-                        finding_id,
-                        artifact.id,
-                        exc_info=True,
+                    stated[finding_id].append(StatedAdvisory.of_row(StatedRow.model_validate(raw)))
+                except pydantic.ValidationError as error:
+                    self._degraded(
+                        assessment,
+                        artifact,
+                        error,
+                        f"states finding {finding_id}'s evidence unreadably",
                     )
                     unreadable.add(finding_id)
-        return {f: tuple(rows) for f, rows in stated.items() if f not in unreadable}
+        return {
+            f: tuple(rows)
+            for f, rows in stated.items()
+            if f not in unreadable or any(r.dependency and r.dependency.gap for r in rows)
+        }
+
+    @staticmethod
+    def _degraded(assessment: Assessment, artifact: Artifact, error: Exception, what: str) -> None:
+        log.warning(
+            "assessment %s: artifact %s %s",
+            assessment.id,
+            artifact.id,
+            what,
+            extra={"error_type": type(error).__name__},
+        )
 
     def check(self, doc: TriageArtifact, checkout: Path) -> LintReport:
         """Lint the triage against the target checkout: after the votes, before `record`."""

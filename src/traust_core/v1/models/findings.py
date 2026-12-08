@@ -11,13 +11,13 @@ from typing import Any, Literal, NamedTuple, NewType, Self
 from uuid import UUID
 
 import pydantic
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import ConflictError, ForbiddenError, ValidationError
 from traust_core.v1.models import candidate_formats
 from traust_core.v1.models.artifacts import SchemaView
-from traust_core.v1.models.base import AppendOnly, Entity, Model
+from traust_core.v1.models.base import AppendOnly, Dto, Entity, Model
 from traust_core.v1.models.candidate_formats import SuppressionStatus
 from traust_core.v1.models.common import CodeHash, CodeSpan, RepoPath
 from traust_core.v1.models.cvss import CvssSource, CvssStatement, SelectedCvss
@@ -1732,6 +1732,14 @@ class FindingDependency(Model):
     gap: Literal["undetermined"] | None = None
 
 
+class StatedRow(Dto):
+    """A report or scan row's advisory evidence, parsed from the document at the edge: its
+    `advisory_backed` marker and `dependency` block, the row's other fields ignored."""
+
+    advisory_backed: StrictBool | None = None
+    dependency: FindingDependency | None = None
+
+
 class StatedAdvisory(Model):
     """What the assessment's own row states of the finding's advisory: its `advisory_backed`
     marker and `dependency` block (None: the row states it not)."""
@@ -1740,19 +1748,17 @@ class StatedAdvisory(Model):
     dependency: FindingDependency | None = None
 
     @classmethod
-    def of_row(cls, row: Mapping[str, Any]) -> StatedAdvisory:
-        dependency = row.get("dependency")
-        return cls(
-            advisory_backed=row.get("advisory_backed"),
-            dependency=None if dependency is None else FindingDependency.model_validate(dependency),
-        )
+    def of_row(cls, row: StatedRow) -> StatedAdvisory:
+        return cls(advisory_backed=row.advisory_backed, dependency=row.dependency)
 
 
 class TriageItem(Model):
     """One reported finding to judge: the finding, how this assessment reported it, and where.
     `stated` is the advisory evidence of every row of the assessment's report or scan bound
     to it, in row order (one exposure may span pins); None when no readable row is bound, so
-    an absent gap is unknown, never known absent."""
+    an absent gap is unknown, never known absent. When a bound row can't be read, the readable
+    rows stand only if one of them states a gap (the unreadable row can't take a gap away);
+    otherwise `stated` is None."""
 
     finding: Finding
     occurrence: Occurrence

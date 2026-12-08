@@ -64,6 +64,12 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+
+class UnboundRowError(ValidationError):
+    """A stored document's row the current identity rules can't fingerprint: the document's
+    content, never the store's, so a reader may leave its findings unknown."""
+
+
 CATEGORY = "category"
 # A finding's OWASP Top 10 for LLM Applications categories, one label each.
 OWASP_LLM = "owasp-llm"
@@ -311,20 +317,26 @@ class FindingIntake:
             )
             exposed = with_exposures(doc, stated, advisories)
             for plain, candidate in zip(stated, exposed, strict=True):
-                # the exposure identity, else the report's own: an advisory stored only after
-                # the assessment was recorded leaves its occurrence under the report identity
-                bound = None
+                # the exposure identity or the report's own: an advisory stored only after the
+                # assessment was recorded leaves its occurrence under the report identity. When
+                # both bind, to two findings (an alias stored later names another row's
+                # exposure), which one recording bound can't be told: the row binds neither.
+                bound: set[UUID] = set()
                 for tried in dict.fromkeys((candidate, plain)):
-                    fingerprint = self._fingerprint(
-                        repository, self._validate(tried), "intake binding"
-                    )
+                    try:
+                        fingerprint = self._fingerprint(
+                            repository, self._validate(tried), "intake binding"
+                        )
+                    except ValidationError as error:
+                        raise UnboundRowError(
+                            f"assessment {assessment.id}: row {len(rows)} has no identity"
+                        ) from error
                     found = self._match(
                         uow, repository_id, (fingerprint.algo, fingerprint.value), identities
                     )
                     if found is not None and found.id in admitted:
-                        bound = found.id
-                        break
-                rows.append(bound)
+                        bound.add(found.id)
+                rows.append(bound.pop() if len(bound) == 1 else None)
         if strict and {f for f in rows if f is not None} != admitted:
             raise IntegrityError(
                 f"assessment {assessment.id}: report labels do not cover its admitted findings"

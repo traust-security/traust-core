@@ -309,3 +309,46 @@ def test_a_whole_number_count_is_a_count(build: Build, check: Any, name: str) ->
         "fired": [],
     }
     assert _evidence_errors(check, document) == []
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+def test_an_overflowing_count_is_a_malformed_record_and_the_sweep_goes_on(
+    reporting: ReportingService, tmp_path: Path, build: Build, check: Any, name: str
+) -> None:
+    # JSON decodes an exponent beyond float range to infinity: no count, never a crash
+    document = build()
+    document["metadata"]["additional"]["precision_gates"] = {
+        "crit_high_evaluated": "@COUNT@",
+        "fired": [],
+    }
+    overflowing = write(tmp_path / "a", name, document)
+    overflowing.write_text(overflowing.read_text().replace('"@COUNT@"', "1e400"))
+    write(tmp_path / "b", name, build())
+    first, second = reporting.validate_reports(tmp_path)
+    assert any("crit_high_evaluated" in e or "is malformed" in e for e in first.errors)
+    assert second.passed, second.errors
+    document["metadata"]["additional"]["precision_gates"]["crit_high_evaluated"] = float("inf")
+    [error] = _evidence_errors(check, document)
+    assert "metadata.additional.precision_gates is malformed" in error
+
+
+@pytest.mark.parametrize(("build", "check", "name"), FAMILIES)
+def test_the_gate_action_vocabulary_is_read_once_not_per_fired_gate(
+    build: Build, check: Any, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.services.reporting import checks
+
+    document = build()
+    document["metadata"]["additional"]["precision_gates"] = {
+        "crit_high_evaluated": 3,
+        "fired": [
+            {"candidate": f"c{i}", "gate": "dependency", "action": "dependency_audit"}
+            for i in range(3)
+        ],
+    }
+    getattr(checks, "_gate_actions", lambda: None)()  # warm, where the vocabulary is shared
+    reads: list[Path] = []
+    real = contracts._read_json
+    monkeypatch.setattr(contracts, "_read_json", lambda p: reads.append(p) or real(p))
+    assert _evidence_errors(check, document) == []
+    assert [p for p in reads if "precision-gate-action" in p.name] == []

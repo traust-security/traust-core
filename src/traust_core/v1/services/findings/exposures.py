@@ -45,16 +45,19 @@ def with_exposures(
     ecosystem is taken from the stored advisory only when it names the module in exactly one;
     a dependency naming an advisory core doesn't keep stays fingerprinted as reported.
     Recording and the settling of held moves both call this, so a candidate has one identity
-    in either."""
+    in either. `candidates` are the document's findings, in row order: each is identified by
+    its own row's dependency, never by another row sharing its label."""
     if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
         # a report's and a vuln-scan's findings state `dependency` (traust-contracts#190)
         return list(candidates)
-    stated = {str(e.id): e.dependency for e in doc.findings if e.dependency is not None}
-    if not stated:
+    rows = doc.findings
+    if all(e.dependency is None for e in rows):
         return list(candidates)
     out = []
-    for candidate in candidates:
-        dependency = stated.get(str(candidate.label))
+    for entry, candidate in zip(rows, candidates, strict=True):
+        if str(entry.id) != str(candidate.label):
+            raise ValueError(f"candidate {candidate.label} is not row {entry.id}'s")
+        dependency = entry.dependency
         if dependency is None or candidate.exposure is not None or not dependency.module:
             out.append(candidate)
             continue
