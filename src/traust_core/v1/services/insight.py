@@ -1133,13 +1133,16 @@ class ContainerFindingsView:
             )
             for occurrence in self._findings.occurrences(assessment_id=run.id):
                 occurrences[occurrence.finding_id].append(occurrence)
-        views = self._findings.all(
-            FindingFilter(repository_id=ref.repository_id, as_of=filter.as_of)
-        )
+        # the views and the stored build's statements, read at one build: a view's vendor
+        # scopes show only what matched, so each image re-selects from the build itself
+        with self._findings.shared():
+            views = self._findings.all(
+                FindingFilter(repository_id=ref.repository_id, as_of=filter.as_of)
+            )
+            named = {a for v in views if (a := v.finding.advisory_id)}
+            authority = self._findings.authority(named)
         categories = set(filter.categories)
         packages = self._findings.packages([v.finding for v in views if v.finding.advisory_id])
-        # the stored build's statements: a view's vendor scopes show only what matched
-        authority = self._findings.authority({a for v in views if (a := v.finding.advisory_id)})
         rows = []
         for view in views:
             finding_id = view.finding.id

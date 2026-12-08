@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from pydantic import JsonValue, TypeAdapter, computed_field
@@ -1810,16 +1810,7 @@ class ExposureService:
         """The scores a kept document states: its bytes checked against the manifest's digest,
         every score from the record asked for (a source can answer with another one)."""
         raw = self._objects.read(_document_object(source, entry.digest), entry.digest)
-        kind = _DOCUMENT_PREFIX[source]
-        named = record_ids(kind, raw)
-        if not named:  # an NVD reply with no vulnerability: the record asked for isn't in it
-            raise ValidationError(f"{source}: {identifier}: the document names no record")
-        names = {i.casefold() for i in named}
-        if identifier.casefold() not in names or (kind not in _MANY_RECORDS and len(names) > 1):
-            # the count, never the document's own ids: the refusal is logged
-            raise ValidationError(
-                f"{source}: {identifier}: the document states another record ({len(names)} named)"
-            )
+        _checked_record(source, identifier, raw)
         publisher = self._feed_sources.get(source).publisher
         return _SCORES_OF[source](raw, identifier, entry.acquired_at, publisher)
 
@@ -3155,9 +3146,10 @@ class ExposureService:
         self, source: str, identifiers: Sequence[str], run_order_id: UUID | None = None
     ) -> DocumentRefresh:
         """Snapshot a manifest of exactly these identifiers' documents, a failed fetch keeping the
-        last one, except a vendor's withdrawn one (a `vex` 404, dropped while the source serves
-        another document in the same refresh); nothing fetched (or nothing asked) raises and
-        writes nothing, so a source answering 404 to every document withdraws none."""
+        last one, except a vendor's withdrawn one: a `vex` 404 for a document the last manifest
+        held, dropped only when the source serves another that states its own record in the
+        same refresh. Nothing fetched (or nothing asked) raises and writes nothing, so a source
+        answering 404 to every document withdraws none."""
         provider = self._feed_source(source)
         wanted = list(dict.fromkeys(map(_canonical, identifiers)))
         if not wanted:
@@ -3169,13 +3161,15 @@ class ExposureService:
         failed: list[DocumentFailure] = []
         carried: list[str] = []
         gone: list[DocumentFailure] = []
+        served = False  # a document the source served states the record it was asked for
         for identifier in wanted:
             last = held.get(identifier)
             try:
                 entry = self._fetch_document(source, provider, identifier)
             except (ServiceError, ValidationError) as e:
                 error = _redacted(str(e))
-                if source in _WITHDRAWN_WHEN_GONE and getattr(e, "status", None) == 404:
+                withdrawable = source in _WITHDRAWN_WHEN_GONE and last is not None
+                if withdrawable and getattr(e, "status", None) == 404:
                     gone.append(DocumentFailure(identifier=identifier, error=error))
                     continue
                 log.warning("%s: %s not fetched: %s", source, identifier, error)
@@ -3184,25 +3178,34 @@ class ExposureService:
                     documents[identifier] = last
                     carried.append(identifier)
                 continue
+            if source in _WITHDRAWN_WHEN_GONE and not served:
+                served = self._states_record(source, identifier, entry)
             # unchanged content keeps its first fetch time, so an unchanged refresh is the same
             # manifest bytes (one artifact, and a retry the snapshot check recognizes)
             unchanged = last is not None and last.digest == entry.digest
             documents[identifier] = last if unchanged and last is not None else entry
             fetched.append(identifier)
-        if not fetched:
-            unserved = [*failed, *gone]
+        if not served:
+            # nothing the source served corroborates its 404s: an outage keeps the last ones
             for missing in gone:
                 log.warning("%s: %s not fetched: %s", source, missing.identifier, missing.error)
+                failed.append(missing)
+                last = held[missing.identifier]
+                if self._still_held(source, last):
+                    documents[missing.identifier] = last
+                    carried.append(missing.identifier)
+            gone = []
+        if not fetched:
             raise ServiceError(
-                f"{source}: no document fetched ({len(unserved)} failed, each logged; "
-                f"first: {unserved[0].error})"
+                f"{source}: no document fetched ({len(failed)} failed, each logged; "
+                f"first: {failed[0].error})"
             )
-        withdrawn = [missing.identifier for missing in gone]
-        if withdrawn:
-            log.info("%s: %d document(s) withdrawn (404), dropped", source, len(withdrawn))
         raw = FeedDocumentManifest(source=source, documents=documents).to_bytes()
         key = ObjectKey.parse(f"feeds/{source}/manifests/{sha256_hex(raw)}.json")
-        self._snapshot(_documents_feed(source), key, raw, run_order_id)
+        snapshot = self._snapshot(_documents_feed(source), key, raw, run_order_id)
+        withdrawn = [] if snapshot == "superseded" else [missing.identifier for missing in gone]
+        if withdrawn and snapshot == "recorded":
+            log.info("%s: %d document(s) withdrawn (404), dropped", source, len(withdrawn))
         return DocumentRefresh(
             source=source,
             fetched=tuple(fetched),
@@ -3210,6 +3213,15 @@ class ExposureService:
             carried=tuple(carried),
             withdrawn=tuple(withdrawn),
         )
+
+    def _states_record(self, source: str, identifier: str, entry: FeedDocument) -> bool:
+        """Whether a fetched document states the record it was asked for."""
+        raw = self._objects.read(_document_object(source, entry.digest), entry.digest)
+        try:
+            _checked_record(source, identifier, raw)
+        except ValidationError:
+            return False
+        return True
 
     def document_manifest(self, source: str) -> FeedDocumentManifest | None:
         """The source's latest document manifest; None before its first refresh."""
@@ -3261,9 +3273,12 @@ class ExposureService:
         ref = self._objects.put(_document_object(source, sha256_hex(result.data)), result.data)
         return FeedDocument(digest=ref.sha256, acquired_at=result.acquisition.acquired_at)
 
-    def _snapshot(self, feed: str, key: ObjectKey, raw: bytes, run_order_id: UUID | None) -> None:
+    def _snapshot(
+        self, feed: str, key: ObjectKey, raw: bytes, run_order_id: UUID | None
+    ) -> Literal["recorded", "repeated", "superseded"]:
         """Record the bytes and the feed's snapshot; the retry checks run after the artifact
-        insert, which serializes writers of the kind, so concurrent refreshes see each other."""
+        insert, which serializes writers of the kind, so concurrent refreshes see each other.
+        Says whether it recorded them, a retry found them recorded, or a newer order holds."""
         ref = self._objects.put(key, raw)
         with self._uow as uow:
             artifact = record_artifact(
@@ -3273,11 +3288,11 @@ class ExposureService:
             latest = uow.feed_snapshots.latest(feed)
             if run_order_id is not None and latest is not None:
                 if latest.run_order_id == run_order_id and latest.artifact_id == artifact.id:
-                    return  # a retry that kept the same bytes
+                    return "repeated"  # a retry that kept the same bytes
                 if latest.run_order_id != run_order_id and uow.feed_snapshots.for_run_order(
                     feed, run_order_id
                 ):
-                    return  # a late retry of an order a newer one has superseded
+                    return "superseded"  # a late retry of an order a newer one has superseded
             now = self._clock.now()
             # strictly after the latest, so a clock that stepped back can't hide this manifest
             if latest is not None and now <= latest.retrieved_at:
@@ -3288,12 +3303,28 @@ class ExposureService:
                 )
             )
             uow.commit()
+        return "recorded"
 
     def _required_payload(self, feed: FeedName) -> bytes:
         payload = self.feed_payload(feed)
         if payload is None:
             raise NotFoundError(f"feed {feed}: never fetched; refresh it first")
         return payload
+
+
+def _checked_record(source: str, identifier: str, raw: bytes) -> None:
+    """Refuse a document that doesn't state the record asked for: a source can answer with
+    another one."""
+    kind = _DOCUMENT_PREFIX[source]
+    named = record_ids(kind, raw)
+    if not named:  # an NVD reply with no vulnerability: the record asked for isn't in it
+        raise ValidationError(f"{source}: {identifier}: the document names no record")
+    names = {i.casefold() for i in named}
+    if identifier.casefold() not in names or (kind not in _MANY_RECORDS and len(names) > 1):
+        # the count, never the document's own ids: the refusal is logged
+        raise ValidationError(
+            f"{source}: {identifier}: the document states another record ({len(names)} named)"
+        )
 
 
 _Items = list[tuple[str | None, list[AdvisoryIdentifier]]]

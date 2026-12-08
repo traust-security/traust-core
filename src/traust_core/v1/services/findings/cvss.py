@@ -3,7 +3,7 @@ package first (D2), then independent sources first, 3.x before 4.0."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from decimal import Decimal
 from functools import lru_cache
 
@@ -93,42 +93,27 @@ def matched(scope: CvssProductScope, package: FindingPackage | None) -> frozense
     platform, so it never matches a package; the platform end of a relationship never does."""
     if package is None:
         return frozenset()
-    named = _packages(scope.component_purls)
+    named = scope.packages
     if package.purl is not None:
         if (own := _purl(package.purl)) is None:
             return frozenset()
-        return frozenset(
-            scored
-            for product, scored in named.get((own.type, package_key(own.type, own.package_id)), ())
-            if product.namespace == own.namespace and _agree(own, product)
-        )
-    if package.ecosystem in _NAMESPACED:
+        found = named.get((own.type, package_key(own.type, own.package_id)), ())
+        products = [p for purl, p in found if purl.namespace == own.namespace and _agree(own, purl)]
+    elif package.ecosystem in _NAMESPACED:
         return frozenset()
-    return frozenset(
-        scored
-        for kind, ecosystem in PURL_ECOSYSTEMS.items()
-        if ecosystem is package.ecosystem
-        for _, scored in named.get((kind, package_key(kind, package.name)), ())
-    )
+    else:
+        products = [
+            product_id
+            for kind, ecosystem in PURL_ECOSYSTEMS.items()
+            if ecosystem is package.ecosystem
+            for _, product_id in named.get((kind, package_key(kind, package.name)), ())
+        ]
+    return scope.scored_of(products) if products else frozenset()
 
 
 def _agree(own: Purl, product: Purl) -> bool:
     stated = dict(own.qualifiers)
     return all(stated[key] == value for key, value in product.qualifiers if key in stated)
-
-
-# a vendor's scope can name tens of thousands of packages, read for every finding it scores:
-# indexed once per scope by type and name (the build is cached, so its scopes are too)
-@lru_cache(maxsize=1024)
-def _packages(
-    components: frozenset[tuple[str, str]],
-) -> Mapping[tuple[str, str], tuple[tuple[Purl, str], ...]]:
-    index: dict[tuple[str, str], list[tuple[Purl, str]]] = {}
-    for scored, text in components:
-        if (purl := _purl(text)) is not None:
-            key = (purl.type, package_key(purl.type, purl.package_id))
-            index.setdefault(key, []).append((purl, scored))
-    return {key: tuple(found) for key, found in index.items()}
 
 
 def conflicting(scores: Sequence[CvssScore]) -> bool:
@@ -154,7 +139,8 @@ def _authority(score: CvssScore) -> tuple[CvssSource, str | None]:
     return score.source, score.publisher.namespace if score.publisher is not None else None
 
 
-@lru_cache(maxsize=1 << 16)
+# a finding's own purl, read for each scoped statement it is matched against
+@lru_cache(maxsize=1 << 12)
 def _purl(text: str) -> Purl | None:
     return Purl.try_parse(text)
 

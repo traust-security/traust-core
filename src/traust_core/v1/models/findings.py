@@ -499,7 +499,8 @@ class StatedPackage(Model):
     ecosystem: pydantic.StrictStr | None = None
     module: pydantic.StrictStr
     purl: pydantic.StrictStr | None = None
-    fork: pydantic.StrictBool = False
+    # as stated: None when the block doesn't say, which the contract reads as an import
+    fork: pydantic.StrictBool | None = None
 
     @classmethod
     def of(cls, dependency: SchemaView | None) -> StatedPackage | None:
@@ -516,7 +517,7 @@ class StatedPackage(Model):
                 ecosystem=dependency.ecosystem or None,
                 module=dependency.module,
                 purl=dependency.purl,
-                fork=False if dependency.fork is None else dependency.fork,
+                fork=dependency.fork,
             )
         except pydantic.ValidationError as e:
             problems = e.error_count()
@@ -573,6 +574,12 @@ class FindingCandidate(Model):
     resources: tuple[str, ...] = ()
     finding_id: UUID | None = None  # the recorded finding this report confirms, not a new one
     suppression: Suppression | None = None
+
+    @property
+    def fork(self) -> bool:
+        """Whether the dependency is a fork: the one marker its identity, its row and the
+        rebaseline ladder read (unstated is an import)."""
+        return self.package is not None and self.package.fork is True
 
     @classmethod
     def parse_many(

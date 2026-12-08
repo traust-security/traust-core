@@ -395,9 +395,11 @@ either way):
    and `finding.purl`): with the finding's purl, the same type, namespace, canonical name and the
    identity qualifiers both state; without it, the same ecosystem and canonical name, except for
    distribution packages (rpm, deb, apk), whose namespace names the distribution. Names compare
-   casefolded only for case-insensitive purl types (`github`, `npm`, `pypi`, `oci`, `apk`); a
-   Maven artifact keeps its case (`Purl.names`, the one comparison intake uses too). Unversioned
-   purls match. A scope's packages are indexed once per stored build, not per finding. With several matches, the highest matching vendor score, 3.x before 4.0. A CPE
+   casefolded only for case-insensitive purl types (`github`, `githubactions`, `npm`, `pypi`,
+   `oci`, `apk`, `nuget`); a Maven artifact keeps its case (`Purl.names`, the one comparison
+   intake uses too). Unversioned purls match. A scope indexes its packages, and which products
+   are made of which, once (`CvssProductScope.packages`, `scored_of`): a lookup walks up from
+   the products naming the package, and the index lives and goes with the stored build. With several matches, the highest matching vendor score, 3.x before 4.0. A CPE
    names a platform and never matches a package; choosing among matches by the finding's
    platform waits for Core to record one (`NEED(cvss-platform)`).
 2. **Otherwise the normal order,** among the statements scoped to no product: the first source
@@ -429,18 +431,21 @@ view's statements.
 - **Conflict.** `conflicting` compares the eligible statements only, and tells vendors apart by
   their publisher's namespace: one vendor's two scores for two products are no conflict.
 - **CSAF documents.** `csaf_scores` reads CSAF 2.0 `scores` (3.x) and CSAF 2.1 `metrics`
-  (3.x and 4.0), 2.0 `purl` and 2.1 `purls`, 2.0 `relationships` and 2.1 `product_paths` (a
-  path is shown by its first step; its component is the beginning product). A 2.1 metric whose
-  `source` names another party than the document (one of its `self` references) is that party's
-  score, not the vendor's, and is left out. A score listing no product, a malformed publisher
-  (its namespace must be an absolute URI) or relationship, an undefined reference, a cycle, or
-  an in-scope purl or CPE outside the contract's patterns makes the document unreadable;
-  refusals name the CVE asked for, never the document's own strings. Every definition of an id
-  (CSAF forbids two, vendor documents have them) and every alternative purl is checked before
-  they are merged. They name one package only when one of them is covered by every other (the
-  least qualified, versions dropped); alternatives no one purl covers, such as two
-  architectures, name none, so the product never matches rather than matching wider. Each
-  product is resolved once.
+  (3.x and 4.0), 2.0 `purl` and 2.1 `purls`, 2.0 `relationships` and 2.1 `product_paths`. A
+  product's `purls` are alternatives, each matched (`CvssScopedProduct.alternatives`; a view
+  shows the first). A path is shown by its first step, its component the beginning product;
+  its later nodes are kept (`path`) and named in a view's scope, never matched. A 2.1 metric is
+  the vendor's when it names no `source`, or one of the document's `self` references, the
+  publisher's namespace, or a URL under it (same scheme and host, the namespace's path a
+  prefix); another party's is quoted and left out, logged by count. A score listing no
+  product, a malformed publisher (its namespace must be an absolute URI), metric source or
+  `self` reference, a malformed relationship, an undefined reference, a cycle, or an in-scope
+  purl or CPE outside the contract's patterns makes the document unreadable; refusals name the
+  CVE asked for, never the document's own strings. Every definition of an id (CSAF forbids
+  two, vendor documents have them) is checked before they are merged, and several name one
+  package only when one of their purls is covered by every other (the least qualified,
+  versions dropped); purls no one covers, such as two architectures, name none, so the product
+  never matches rather than matching wider. Each product is resolved once.
 - **A stored build from before `vendor`.** The `advisory-cvss` build reads a statement's old
   `red-hat` source as `vendor`, named by the publisher its document source declares; with none
   declared it is left out and the build reads stale (`unreadable`) until the next rebuild. Data
@@ -479,7 +484,10 @@ canonical and version-less; one that doesn't parse or names another package is r
 the advisory is stored, when the block names its ecosystem, the stored advisory settles it, or
 the purl's own type names it. Recording checks the purl; reading a recorded report back (its
 identity, its bindings) never does. A later filing of the finding fills in a package or purl the
-first didn't state, never replacing one. A finding filed before `0009` gains its package only
+first didn't state, never replacing one. A fork that names no package is refused (contracts
+`0009` records a fork only with its package). A producer's stamp on a fork row may be the
+recipe without the marker, as the pinned report schema states it (`FindingIntake.stamps`); the
+row is filed under its own identity. A finding filed before `0009` gains its package only
 when a report files it again: there is no backfill. An impact analysis files the import; a
 report's fork of the package stays its own finding. Both identities include the marker, only for
 a fork (the exposure key, and the path recipe when the advisory isn't stored), so a fork and an
@@ -510,7 +518,11 @@ in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per di
 - **A failed fetch keeps the last document.** Its entry carries over from the previous manifest
   (`DocumentRefresh.carried`) while the store still holds it; a failed identifier with nothing to
   carry has no entry. Every failure is logged and reported in `DocumentRefresh.failed`. A `vex`
-  document the source answers 404 for is withdrawn, never carried: it drops out.
+  document the last manifest held and the source now answers 404 for is withdrawn, never
+  carried: it drops out (`DocumentRefresh.withdrawn`, logged once its manifest is recorded).
+  That needs another document the source served in the same refresh to state its own record;
+  otherwise the 404s may be a fault, and are failures that keep the last documents. A 404 for
+  a document never held is a failure, never a withdrawal.
 - **An outage writes nothing.** When no document was fetched at all, the refresh raises
   `ServiceError` and the last snapshot stays the latest. An unreadable last manifest stops the
   refresh too: carrying forward needs it, so a person acts.

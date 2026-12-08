@@ -193,10 +193,11 @@ class FindingIntake:
                             )
                         )
             uow.commit()
-        self._restamp(finding_id for finding_id, _ in taken.values())
+        # every candidate's finding: two rows sharing a label may be two findings
+        self._restamp(finding_id for _, (finding_id, _) in took)
         return IntakeResult(
             findings={label: finding_id for label, (finding_id, _) in taken.items()},
-            created=tuple(dict.fromkeys(f for f, new in taken.values() if new)),
+            created=tuple(dict.fromkeys(f for _, (f, new) in took if new)),
         )
 
     def restamp_advisories(self, advisory_ids: Collection[UUID]) -> None:
@@ -357,6 +358,16 @@ class FindingIntake:
             "claim correction",
         )
 
+    def stamps(self, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
+        """The fingerprints a producer's stamp on the candidate may carry: its own, and for a
+        fork the recipe without the marker, as the pinned report schema states it. The row is
+        filed under its own either way."""
+        own = self.fingerprint(candidate)
+        if not candidate.fork or candidate.package is None:
+            return (own,)
+        unmarked = candidate.package.model_copy(update={"fork": None})
+        return own, self.fingerprint(candidate.model_copy(update={"package": unmarked}))
+
     def _validate(self, candidate: FindingCandidate) -> FindingCandidate:
         try:
             candidate = FindingCandidate.model_validate(dict(candidate))
@@ -482,7 +493,7 @@ class FindingIntake:
                 cwes=candidate.cwes,
                 check_id=candidate.rule if candidate.policy else None,
                 locations=spots,
-                fork=candidate.package is not None and candidate.package.fork,
+                fork=candidate.fork,
             ),
             strict=True,
         )
@@ -547,7 +558,7 @@ class FindingIntake:
                     advisory_match=AdvisoryMatch.CONFIRMED if exposure else None,
                     package_id=package.id if package else None,
                     purl=purl,
-                    fork=filed[2] if filed else False,
+                    fork=candidate.fork,
                 )
             )
         elif _fills(finding, package, purl):
@@ -707,23 +718,27 @@ def _fills(finding: Finding, package: Package | None, purl: str | None) -> bool:
     return finding.package_id is None or (finding.package_id == package.id and purl is not None)
 
 
-def _filed_package(candidate: FindingCandidate) -> tuple[str, str, bool] | None:
-    """The (ecosystem, stored name, fork) a finding is filed against: its exposure's, else the
+def _filed_package(candidate: FindingCandidate) -> tuple[str, str] | None:
+    """The (ecosystem, stored name) a finding is filed against: its exposure's, else the
     dependency block's when it names its ecosystem; None when neither says."""
     if (exposure := candidate.exposure) is not None:
-        return exposure.ecosystem, exposure.package, exposure.fork
+        return exposure.ecosystem, exposure.package
     stated = candidate.package
     if stated is None or stated.ecosystem is None:
         return None
-    return stated.ecosystem, exposures.stored_name(stated.ecosystem, stated.module), stated.fork
+    return stated.ecosystem, exposures.stored_name(stated.ecosystem, stated.module)
 
 
 def _with_package(candidate: FindingCandidate) -> FindingCandidate:
     """The candidate with its stated package checked, as recording takes it: a purl that
     doesn't parse, or names another package than the filing's, is refused, and is kept
     version-less (the finding spans versions). With no ecosystem stated or settled, the purl's
-    own names it. Reading a recorded report back (its identity, its bindings) never checks."""
+    own names it. A fork naming no package is refused. Reading a recorded report back (its
+    identity, its bindings) never checks."""
     stated = candidate.package
+    if candidate.fork and _filed_package(candidate) is None and (stated is None or not stated.purl):
+        # a fork names the upstream it was copied from (contracts 0009): it is never an import
+        raise ValidationError(f"{candidate.label}: a fork names the package it was copied from")
     if stated is None or stated.purl is None:
         return candidate
     purl = Purl.try_parse(stated.purl)
@@ -735,6 +750,8 @@ def _with_package(candidate: FindingCandidate) -> FindingCandidate:
         update={"package": stated.model_copy(update={"purl": purl.versionless})}
     )
     filed = _filed_package(checked)
+    if filed is None and candidate.fork:
+        raise ValidationError(f"{candidate.label}: a fork names the package it was copied from")
     if filed is not None and not (
         purl.ecosystem is not None and purl.ecosystem.value == filed[0] and purl.names(filed[1])
     ):

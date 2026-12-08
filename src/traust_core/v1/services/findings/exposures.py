@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from traust_core.v1.models.artifacts import AssessmentArtifact, ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.dependencies import Advisory, Ecosystem, package_name
 from traust_core.v1.models.findings import ExposureKey, FindingCandidate
+from traust_core.v1.models.purl import Purl
 
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import StoredAdvisories
@@ -39,6 +40,15 @@ def exposure_key(
     )
 
 
+def purl_ecosystem(candidate: FindingCandidate) -> str | None:
+    """The ecosystem the candidate's stated purl names, when its package is the stated module."""
+    stated = candidate.package
+    purl = Purl.try_parse(stated.purl) if stated is not None and stated.purl else None
+    if stated is None or purl is None or (ecosystem := purl.ecosystem) is None:
+        return None
+    return ecosystem.value if purl.names(stored_name(ecosystem.value, stated.module)) else None
+
+
 def with_exposures(
     doc: AssessmentArtifact,
     candidates: Sequence[FindingCandidate],
@@ -46,19 +56,23 @@ def with_exposures(
 ) -> list[FindingCandidate]:
     """A report or vuln-scan finding whose `dependency` names a stored advisory and its module
     is identified as the dependency finding an impact analysis files for it. An omitted
-    ecosystem is taken from the stored advisory only when it names the module in exactly one;
-    a dependency naming an advisory core doesn't keep stays fingerprinted as reported.
+    ecosystem is the stated purl's when it names the module, else the stored advisory's only
+    when it names the module in exactly one; a dependency naming an advisory core doesn't keep
+    stays fingerprinted as reported.
     Recording and the settling of held moves both call this, so a candidate has one identity
-    in either."""
+    in either. `candidates` are the document's findings, in row order: each is identified by
+    its own row's dependency, never by another row sharing its label."""
     if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
         # a report's and a vuln-scan's findings state `dependency` (traust-contracts#190)
         return list(candidates)
-    stated = {str(e.id): e.dependency for e in doc.findings if e.dependency is not None}
-    if not stated:
+    rows = doc.findings
+    if all(e.dependency is None for e in rows):
         return list(candidates)
     out = []
-    for candidate in candidates:
-        dependency = stated.get(str(candidate.label))
+    for entry, candidate in zip(rows, candidates, strict=True):
+        if str(entry.id) != str(candidate.label):
+            raise ValueError(f"candidate {candidate.label} is not row {entry.id}'s")
+        dependency = entry.dependency
         if dependency is None or candidate.exposure is not None or not dependency.module:
             out.append(candidate)
             continue
@@ -66,15 +80,16 @@ def with_exposures(
         ecosystem = (
             str(dependency.ecosystem)
             if dependency.ecosystem
-            else advisories.ecosystem_of(canonical.id, dependency.module)
-            if canonical is not None and canonical.id is not None
-            else None
+            else purl_ecosystem(candidate)
+            or (
+                advisories.ecosystem_of(canonical.id, dependency.module)
+                if canonical is not None and canonical.id is not None
+                else None
+            )
         )
         if canonical is None or ecosystem is None:
             out.append(candidate)
             continue
-        # the candidate's own row says whether it is a fork: another row may share its label
-        fork = candidate.package is not None and candidate.package.fork
-        key = exposure_key(canonical, ecosystem, dependency.module, fork=fork)
+        key = exposure_key(canonical, ecosystem, dependency.module, fork=candidate.fork)
         out.append(candidate.model_copy(update={"exposure": key}))
     return out

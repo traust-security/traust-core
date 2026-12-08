@@ -461,3 +461,120 @@ def test_a_finding_page_carries_only_what_matched_of_a_wide_vendor_scope(
         assert (scope.matched, scope.scored_count) == (("EXP-2:example-gadget",), 3001)
     page = json.dumps([v.model_dump(mode="json") for v in views])
     assert len(page) < 40_000  # the 3,001-product scope, once per finding, is over a megabyte
+
+
+THIRD = "CVE-2099-0103"
+THIRD_URL = "https://vex.test/2099/cve-2099-0103.json"
+
+
+def _held_vex(context: Any) -> tuple[Feeds, Any]:
+    feeds = Feeds(context, "nvd", "vex")
+    feeds.serve()
+    feeds.http.answers[OTHER_URL] = _other_vex()
+    exposure = context.services().exposure
+    exposure.refresh_documents("vex", [CVE, OTHER])
+    return feeds, exposure
+
+
+def test_a_404_for_a_document_never_held_is_a_failure_not_a_withdrawal(context: Any) -> None:
+    feeds, exposure = _held_vex(context)
+    _answer(feeds, VEX_URL, 404)
+    _answer(feeds, THIRD_URL, 404)
+    refreshed = exposure.refresh_documents("vex", [CVE, OTHER, THIRD])
+    assert refreshed.withdrawn == (CVE,)
+    assert [f.identifier for f in refreshed.failed] == [THIRD]
+
+
+def test_a_reply_for_another_record_never_corroborates_a_withdrawal(context: Any) -> None:
+    """The only document served answers for another CVE: no served document states its own
+    record, so the held one's 404 may be a fault, and it is kept."""
+    feeds, exposure = _held_vex(context)
+    _answer(feeds, VEX_URL, 404)
+    feeds.http.answers[OTHER_URL] = VEX.read_bytes()  # CVE-2099-0101's document, for 0102
+    refreshed = exposure.refresh_documents("vex", [CVE, OTHER])
+    assert refreshed.withdrawn == ()
+    assert CVE in refreshed.carried and CVE in {f.identifier for f in refreshed.failed}
+    assert CVE in exposure.document_manifest("vex").documents
+
+
+@pytest.mark.parametrize("snapshot", ["recorded", "repeated", "superseded", "raises"])
+def test_a_withdrawal_is_announced_only_once_its_manifest_is_recorded(
+    context: Any, snapshot: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from traust_core.v1.errors import ServiceError
+    from traust_core.v1.services.exposure import ExposureService
+
+    feeds, exposure = _held_vex(context)
+    _answer(feeds, VEX_URL, 404)
+    if snapshot != "recorded":
+
+        def stand_in(*_: object) -> str:
+            if snapshot == "raises":
+                raise ServiceError("the store failed")
+            return snapshot
+
+        monkeypatch.setattr(ExposureService, "_snapshot", stand_in)
+    caplog.set_level(logging.INFO, logger="traust_core.v1.services.exposure")
+    if snapshot == "raises":
+        with pytest.raises(ServiceError):
+            exposure.refresh_documents("vex", [CVE, OTHER])
+    else:
+        refreshed = exposure.refresh_documents("vex", [CVE, OTHER])
+        assert refreshed.withdrawn == (() if snapshot == "superseded" else (CVE,))
+    announced = [r for r in caplog.records if "withdrawn" in r.getMessage()]
+    assert len(announced) == (1 if snapshot == "recorded" else 0)
+
+
+def test_a_container_row_reselects_from_the_build_its_views_were_read_at(
+    context: Any, ref: UUID, feeds: Feeds, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rebuild between the container view's findings read and its per-image re-selection
+    never mixes builds: the row's score is the one its view was read with."""
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from traust_core.v1.models.artifacts import SecurityAuditArtifact
+    from traust_core.v1.models.common import Provenance
+    from traust_core.v1.models.insight import ContainerFindings, ViewFilter, ViewName
+    from traust_core.v1.models.vocabulary import SourceType
+    from traust_core.v1.services.findings.service import FindingService
+
+    image = "registry.example:5000/apps/widget@sha256:aaa"
+    body = json.loads(report(_dependency("O-1", "package.json", "example-other")).payload)
+    body["metadata"] = body["metadata"] | {"repository": image, "scope": image}
+    services = context.services()
+    container = services.assessment.record(
+        SecurityAuditArtifact.from_document(body),
+        ref,
+        AssessmentKind.CONTAINER,
+        "skill:secure-container-audit",
+        "test",
+        Provenance(
+            run_id=uuid4(),
+            source=SourceType.INTERACTIVE,
+            occurred_at=datetime(2099, 1, 2, tzinfo=UTC),
+        ),
+    )
+    services.exposure.refresh_advisory_documents()
+    read = FindingService.all
+
+    def then_rebuilt(self: FindingService, filter: Any) -> Any:
+        views = read(self, filter)
+        feeds.http.answers["https://nvd.test/cves?cveId=CVE-2099-0101"] = _nvd(
+            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8
+        )
+        services.exposure.refresh_advisory_documents()
+        return views
+
+    monkeypatch.setattr(FindingService, "all", then_rebuilt)
+    scope = ViewFilter(assessment_id=container.id, report_stem="widget-container-audit")
+    model = services.insight.build(ViewName.CONTAINER_FINDINGS, scope)
+    assert isinstance(model, ContainerFindings)
+    (row,) = model.findings
+    assert (row.view.cvss.selected.source, row.view.cvss.selected.score) == (
+        CvssSource.NIST,
+        Decimal("5.4"),
+    )
+    assert row.view.effective_severity == "medium"

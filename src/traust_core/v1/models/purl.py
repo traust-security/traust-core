@@ -38,9 +38,10 @@ _INFORMATIONAL_QUALIFIERS = frozenset(
 )
 # Distro PURLs carry the vendor as namespace (`pkg:deb/debian/openssl`); the package is `name`.
 _VENDOR_NAMESPACE = frozenset({Ecosystem.RPM, Ecosystem.DEB, Ecosystem.APK})
-# The types whose names compare case-insensitively: packageurl spells these in lower case, and
-# GitHub's owner and repository names ignore case. Every other type (maven) keeps its case.
-_CASE_INSENSITIVE = frozenset({"github", "githubactions", "npm", "pypi", "oci", "apk"})
+# The types whose names compare case-insensitively: packageurl spells these in lower case,
+# GitHub's owner and repository names ignore case, and NuGet resolves ids without regard to
+# case. Every other type (maven) keeps its case.
+_CASE_INSENSITIVE = frozenset({"github", "githubactions", "npm", "pypi", "oci", "apk", "nuget"})
 
 
 def package_key(purl_type: str, name: str) -> str:

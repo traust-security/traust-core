@@ -25,6 +25,7 @@ from traust_core.v1.services.findings.cvss import (
     conflicting,
     covers,
     effective,
+    matched,
     selection,
 )
 
@@ -402,16 +403,98 @@ def test_a_csaf_21_documents_scores_select_for_their_own_packages(
     )
 
 
-def test_a_scope_is_walked_once_however_many_findings_it_is_selected_for() -> None:
+def test_a_scope_is_indexed_once_however_many_findings_it_is_selected_for() -> None:
     from unittest import mock
 
+    from traust_core.v1.models.purl import Purl
+
     scores = _vex()
-    walks = mock.patch.object(
-        CvssProductScope, "components", autospec=True, side_effect=CvssProductScope.components
+    stated = sum(
+        1
+        for s in scores
+        if s.product_scope is not None
+        for p in s.product_scope.products.values()
+        if p.purl is not None
     )
-    with walks as walked:
+    with mock.patch.object(Purl, "try_parse", side_effect=Purl.try_parse) as parsed:
         for _ in range(50):
             effective(scores, WIDGET)
-            effective(scores, UNSCORED)
-    scored = sum(len(s.product_scope.scored) for s in scores if s.product_scope is not None)
-    assert walked.call_count <= scored
+            effective(scores, GADGET)
+    assert parsed.call_count <= stated + 1  # each scope's purls once, and the gadget's own
+
+
+def test_a_long_shared_chain_is_indexed_in_proportion_to_its_products() -> None:
+    """Many scored products made of one long chain: a lookup walks up from the products naming
+    the package, never down every scored product's chain."""
+    length, scored = 300, 300
+    products: dict[str, object] = {"c0": {"purl": "pkg:npm/example-leaf"}}
+    for n in range(1, length):
+        link = {
+            "category": "default_component_of",
+            "product_reference": f"c{n - 1}",
+            "relates_to_product_reference": "PLATFORM",
+        }
+        products[f"c{n}"] = {"purl": f"pkg:npm/example-part-{n}", "relationship": link}
+    products["PLATFORM"] = {"cpe": "cpe:/o:example:platform:1"}
+    for n in range(scored):
+        link = {
+            "category": "default_component_of",
+            "product_reference": f"c{length - 1}",
+            "relates_to_product_reference": "PLATFORM",
+        }
+        products[f"s{n}"] = {"relationship": link}
+    scope = CvssProductScope.model_validate(
+        {"scored": [f"s{n}" for n in range(scored)], "products": products}
+    )
+    leaf = FindingPackage(ecosystem="npm", name="example-leaf")
+    assert len(matched(scope, leaf)) == scored
+    assert matched(scope, FindingPackage(ecosystem="npm", name="example-none")) == frozenset()
+    assert sum(len(found) for found in scope.packages.values()) == length
+
+
+def test_a_scopes_index_is_released_with_its_build() -> None:
+    import gc
+    from uuid import uuid4
+
+    from traust_core.v1.models.purl import Purl
+
+    tag = f"example-gone-{uuid4().hex[:8]}"
+    scope = _scope(*((f"p{n}", f"pkg:npm/{tag}-{n}", None) for n in range(20)))
+    assert matched(scope, FindingPackage(ecosystem="npm", name=f"{tag}-3")) == {"PLATFORM:p3"}
+    del scope
+    gc.collect()
+    alive = [o for o in gc.get_objects() if isinstance(o, Purl) and o.name.startswith(tag)]
+    assert alive == []
+
+
+@pytest.mark.parametrize(
+    ("package", "matches"),
+    [
+        (FindingPackage(ecosystem="nuget", name="Example.Widget"), True),
+        (FindingPackage(ecosystem="nuget", name="example.widget"), True),
+        (FindingPackage(ecosystem="nuget", name="x", purl="pkg:nuget/EXAMPLE.Widget"), True),
+        (FindingPackage(ecosystem="nuget", name="Example.Gadget"), False),
+    ],
+)
+def test_a_nuget_id_matches_whatever_its_case(package: FindingPackage, matches: bool) -> None:
+    """NuGet resolves package ids without regard to case."""
+    assert covers(_scope(("n", "pkg:nuget/Example.Widget", None)), package) is matches
+
+
+def test_each_of_a_products_alternative_purls_matches() -> None:
+    lib = "pkg:rpm/example/example-lib?arch=x86_64"
+    scope = CvssProductScope.model_validate(
+        {
+            "scored": ["lib"],
+            "products": {
+                "lib": {"purl": f"{lib}&rpmmod=s:1", "alternatives": [f"{lib}&rpmmod=s:2"]}
+            },
+        }
+    )
+
+    def finding(purl: str) -> FindingPackage:
+        return FindingPackage(ecosystem="rpm", name="example-lib", purl=purl)
+
+    assert covers(scope, finding(f"{lib}&rpmmod=s:2"))
+    assert covers(scope, finding(f"{lib}&rpmmod=s:1"))
+    assert not covers(scope, finding(f"{lib}&rpmmod=s:3"))

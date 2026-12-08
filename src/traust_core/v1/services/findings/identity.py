@@ -231,7 +231,7 @@ class IdentityPolicy:
 
 def _kin(view: FindingView, candidate: FindingCandidate) -> bool:
     """A fork's finding and an import's are never one moved identity."""
-    return view.finding.fork == (candidate.package is not None and candidate.package.fork)
+    return view.finding.fork == candidate.fork
 
 
 def _view_paths(view: FindingView) -> frozenset[str]:

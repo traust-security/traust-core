@@ -671,10 +671,10 @@ class AssessmentService:
             for entry, candidate in zip(doc.findings, candidates, strict=True):
                 if entry.fingerprint is None and entry.fingerprint_algo is None:
                     continue
-                native = self._intake.fingerprint(candidate)
-                if entry.fingerprint != native.value or entry.fingerprint_algo not in (
-                    None,
-                    native.algo,
+                if not any(
+                    entry.fingerprint == stamp.value
+                    and entry.fingerprint_algo in (None, stamp.algo)
+                    for stamp in self._intake.stamps(candidate)
                 ):
                     raise ValidationError(
                         f"report label {candidate.label}: fingerprint stamp mismatch"

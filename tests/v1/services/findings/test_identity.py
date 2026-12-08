@@ -306,7 +306,9 @@ def test_an_exposure_fingerprint_is_the_repository_advisory_and_package() -> Non
 
 
 @pytest.mark.parametrize("stated", [None, {"advisory": "CVE-2099-0101", "module": "x"}, False])
-def test_an_import_keeps_its_path_identity_whatever_its_dependency_says(stated: Any) -> None:
+def test_an_import_keeps_its_path_identity_whatever_its_dependency_says(
+    stated: dict[str, str] | bool | None,
+) -> None:
     finding = code(["vendor/x.js"])
     if stated is not None:
         finding["dependency"] = stated if stated else {"module": "x", "fork": False}

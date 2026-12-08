@@ -13,6 +13,7 @@ from tests.v1.services import test_assessment_record as recording
 from tests.v1.services.test_assessment_record import record
 from tests.v1.services.test_assessment_record_findings import (
     _finding_of,
+    _link_packages,
     _store_advisory,
     finding,
     report,
@@ -391,3 +392,138 @@ def test_a_dependency_of_another_shape_is_refused_never_read_as_no_package() -> 
         ecosystem="npm", module="example-widget", fork=True
     )
     assert StatedPackage.of(None) is None
+
+
+def _stamped(context: Any, finding_ids: list[UUID]) -> dict[UUID, str | None]:
+    import sqlalchemy as sa
+
+    with SqlTraustUnitOfWork(context.database) as uow:
+        row = sa.table(
+            "finding", sa.column("id"), sa.column("current_state"), schema=uow.findings.table.schema
+        )
+        found = uow.connection.execute(sa.select(row.c.id, row.c.current_state)).all()
+    return {UUID(str(i)): state for i, state in found if UUID(str(i)) in finding_ids}
+
+
+@pytest.mark.parametrize("fork_first", [False, True])
+def test_rows_sharing_a_label_are_each_their_own_dependency(
+    context: Any, ref: UUID, fork_first: bool
+) -> None:
+    """A label two rows share names neither's dependency for the other: each is filed against
+    its own package, both are stamped, and both are reported created."""
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"), ("npm", "example-gadget"))
+    rows = [
+        _widget("W-1", "package.json", purl="pkg:npm/example-widget"),
+        _widget("W-1", "vendor/gadget.js", fork=True) | {},
+    ]
+    rows[1]["dependency"] |= {"module": "example-gadget"}
+    assessment = record(
+        context, report(*(reversed(rows) if fork_first else rows)), ref, AssessmentKind.CONTAINER
+    )
+    assert assessment.id is not None
+    with SqlTraustUnitOfWork(context.database) as uow:
+        occurrences = uow.occurrences.list_for_assessment(assessment.id)
+        found = [uow.findings.get(o.finding_id) for o in occurrences]
+    filed = {(f.fork, _package(context, f.package_id)[1], f.purl) for f in found}
+    assert filed == {
+        (False, "example-widget", "pkg:npm/example-widget"),
+        (True, "example-gadget", None),
+    }
+    stamped = _stamped(context, [f.id for f in found])
+    assert set(stamped) == {f.id for f in found} and None not in stamped.values()
+
+
+def test_a_purl_names_the_ecosystem_an_advisory_leaves_ambiguous(context: Any, ref: UUID) -> None:
+    """The advisory names the module in two ecosystems, so it can't settle the one a block
+    leaves out; the purl's own names it, and the finding is the advisory's exposure."""
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"), ("pypi", "example-widget"))
+    entry = _widget("W-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
+    entry["dependency"].pop("ecosystem")
+    (found,) = _filed(context, ref, entry)
+    assert (found.fingerprint_algo, found.advisory_id) == ("exposure-v1", advisory_id)
+    assert _package(context, found.package_id) == ("npm", "example-widget")
+
+
+@pytest.mark.parametrize("purl", ["pkg:nuget/newtonsoft.json", "pkg:nuget/NEWTONSOFT.JSON@13.0.1"])
+def test_a_nuget_purl_in_another_case_is_the_same_package(
+    context: Any, ref: UUID, purl: str
+) -> None:
+    entry = _widget("N-1", "packages.config", purl=purl)
+    entry["dependency"] |= {"module": "Newtonsoft.Json", "ecosystem": "nuget"}
+    (found,) = _filed(context, ref, entry)
+    assert _package(context, found.package_id) == ("nuget", "Newtonsoft.Json")
+
+
+def test_an_unstated_fork_marker_is_an_import_but_stays_unstated(context: Any, ref: UUID) -> None:
+    from traust_core.v1.models.findings import StatedPackage
+
+    unstated, imported = (
+        report(_widget("W-1", "package.json")).findings[0],
+        report(_widget("W-1", "package.json", fork=False)).findings[0],
+    )
+    assert (
+        StatedPackage.of(unstated.dependency).fork,
+        StatedPackage.of(imported.dependency).fork,
+    ) == (
+        None,
+        False,
+    )
+    (one,) = _filed(context, ref, _widget("W-1", "package.json"))
+    (other,) = _filed(context, ref, _widget("W-1", "package.json", fork=False))
+    assert one.id == other.id and not one.fork  # the contract reads both as the import
+
+
+@pytest.mark.parametrize("purl", [None, "pkg:generic/example-widget"])
+def test_a_fork_naming_no_package_is_refused_never_stored_as_an_import(
+    context: Any, ref: UUID, purl: str | None
+) -> None:
+    """A fork's identity carries its marker, and the store records a fork only with its
+    package (contracts 0009): one whose block names no package (a candidate no schema checked)
+    is refused, so its row, its fingerprint and the ladder never disagree."""
+    from traust_core.v1.models.common import CodeSpan, RepoPath
+    from traust_core.v1.models.findings import FindingCandidate, Label, StatedPackage
+    from traust_core.v1.models.vocabulary import ScannerSeverity
+
+    assessment = record(
+        context, report(finding("ROOT-1", "Dockerfile")), ref, AssessmentKind.CONTAINER
+    )
+    assert assessment.id is not None
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository_id = uow.repository_refs.get(ref).repository_id
+    forked = FindingCandidate(
+        label=Label("F-1"),
+        repository_id=repository_id,
+        title=f"{ADVISORY} in example-widget",
+        cwes=("CWE-1395",),
+        locations=(CodeSpan(path=RepoPath("vendor/widget.js")),),
+        reported_severity=ScannerSeverity("medium"),
+        package=StatedPackage(module="example-widget", fork=True, purl=purl),
+    )
+    intake = context.services().findings.intake
+    with pytest.raises(ValidationError, match="a fork names the package it was copied from"):
+        intake.check(repository_id, [forked])
+    with pytest.raises(ValidationError, match="a fork names the package it was copied from"):
+        intake.accept(assessment.id, [forked])
+
+
+def test_a_fork_rows_stamp_may_be_the_recipe_without_its_marker(context: Any, ref: UUID) -> None:
+    """The pinned report schema states the recipe without the fork marker: the stamps a fork
+    row may carry are its own and that one (the row is filed under its own); an import's is
+    its own alone."""
+    from traust_core.v1.models.findings import FindingCandidate
+
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
+    path = "vendor/widget.js"
+    parts = [canon_repo(repository.url), path, "CWE-1395"]
+    plain = hashlib.sha256("|".join(parts).encode()).hexdigest()
+    marked = hashlib.sha256("|".join([*parts, "fork"]).encode()).hexdigest()
+    assert repository.id is not None
+    rows = report(_widget("W-1", path, fork=True), _widget("W-2", path)).findings
+    forked, imported = FindingCandidate.of_report(rows, repository.id)
+    intake = context.services().findings.intake
+    assert [(s.algo, s.value) for s in intake.stamps(forked)] == [("v3", marked), ("v3", plain)]
+    assert [(s.algo, s.value) for s in intake.stamps(imported)] == [("v3", plain)]
+    assert intake.fingerprint(forked).value == marked

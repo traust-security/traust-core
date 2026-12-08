@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import JsonValue
 
+from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.cvss import (
     AdvisoryCvss,
@@ -771,7 +774,10 @@ def test_a_30_vector_rounds_as_30_does() -> None:
 V21_VEX = "csaf-2.1-example-vendor-CVE-2099-0101.json"
 
 
-def _v21(edit: Any = None) -> tuple[CvssScore, ...]:
+Edit = Callable[[dict[str, JsonValue]], None]
+
+
+def _v21(edit: Edit | None = None) -> tuple[CvssScore, ...]:
     doc = _doc(V21_VEX)
     if edit is not None:
         edit(doc)
@@ -825,7 +831,7 @@ def test_a_metric_another_party_determined_is_never_the_vendors() -> None:
     assert Decimal("4.4") not in {s.score for s in _v21()}
     own = "https://vendor.example/csaf/2099/cve-2099-0101.json"
 
-    def sourced(value: str | None) -> Any:
+    def sourced(value: str | None) -> Edit:
         def edit(doc: dict[str, Any]) -> None:
             metric = doc["vulnerabilities"][0]["metrics"][2]
             metric.pop("source")
@@ -940,3 +946,106 @@ def test_the_same_scope_in_another_order_is_one_statement() -> None:
     )
     assert list(reordered.products) != list(scope.products)
     assert len(distinct([vex, vex.model_copy(update={"product_scope": reordered})])) == 1
+
+
+def _sourced_metric(source: str | None, *, namespace: str | None = None) -> Edit:
+    def edit(doc: dict[str, Any]) -> None:
+        doc["document"]["references"] = []  # no `self` reference: the namespace alone attributes
+        if namespace is not None:
+            doc["document"]["publisher"]["namespace"] = namespace
+        metric = doc["vulnerabilities"][0]["metrics"][2]
+        metric.pop("source")
+        if source is not None:
+            metric["source"] = source
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("source", "namespace", "kept"),
+    [
+        ("https://vendor.example", None, True),  # the namespace itself
+        ("https://vendor.example/advisories/CVE-2099-0101.html", None, True),
+        ("HTTPS://Vendor.Example/cve/CVE-2099-0101", None, True),
+        ("https://vendor.example.attacker.test/CVE-2099-0101", None, False),
+        ("http://vendor.example/CVE-2099-0101", None, False),  # another scheme
+        ("https://cna.example/CVE-2099-0101", None, False),
+        ("https://vendor.example/psirt/CVE-2099-0101", "https://vendor.example/psirt", True),
+        ("https://vendor.example/psirtx/CVE-2099-0101", "https://vendor.example/psirt", False),
+        ("https://vendor.example/other/CVE-2099-0101", "https://vendor.example/psirt", False),
+    ],
+)
+def test_a_metric_sourced_under_the_publishers_namespace_is_the_vendors(
+    source: str, namespace: str | None, kept: bool
+) -> None:
+    scores = _v21(_sourced_metric(source, namespace=namespace))
+    assert (Decimal("4.4") in {s.score for s in scores}) is kept
+
+
+@pytest.mark.parametrize("bad", ["", "not a uri", "/relative/CVE-2099-0101"])
+def test_a_malformed_metric_source_or_self_reference_is_refused(bad: str) -> None:
+    with pytest.raises(ValidationError, match="source or self reference is malformed"):
+        _v21(_sourced_metric(bad))
+
+    def bad_self(doc: dict[str, Any]) -> None:
+        doc["document"]["references"][0]["url"] = bad or " "
+
+    with pytest.raises(ValidationError, match="source or self reference is malformed"):
+        _v21(bad_self)
+
+
+def test_a_products_alternative_purls_are_each_its_own() -> None:
+    """One definition's `purls` (CSAF 2.1) are alternative spellings of its product: each is
+    matched, and the view shows the first."""
+
+    def streams(doc: dict[str, Any]) -> None:
+        lib = doc["product_tree"]["branches"][0]["branches"][3]["product"]
+        lib["product_identification_helper"]["purls"] = [
+            "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:1",
+            "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:2",
+        ]
+
+    lib = _scoped(_v21(streams), "7.5").products["example-lib"]
+    assert lib.purl == "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:1"
+    assert lib.alternatives == ("pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:2",)
+    assert lib.shown().model_dump() == {"purl": lib.purl, "cpe": None, "relationship": None}
+
+
+def test_a_paths_later_nodes_are_named_by_its_product() -> None:
+    image = _scoped(_v21(), "6.1")
+    path = image.products["EXP-2:example-image:example-widget"]
+    assert path.path == ("EXP-2",)
+    shown = image.narrowed({"EXP-2:example-image:example-widget"})
+    assert set(shown.products) == {
+        "EXP-2:example-image:example-widget",
+        "example-widget",
+        "example-image",
+        "EXP-2",
+    }
+    assert contracts.is_view_value(
+        "finding-records", "cvss_product_scope", shown.model_dump(mode="json")
+    )
+    widget = _scoped(_v21(), "9.8").narrowed({"EXP-1:example-widget"})
+    assert "EXP-2" not in widget.products  # the platform of a path the widget isn't on
+
+
+class _Asked(frozenset[str]):
+    """A matched set that counts how often it is asked whether it holds a product."""
+
+    asked = 0
+
+    def __contains__(self, product_id: object) -> bool:
+        type(self).asked += 1
+        return super().__contains__(product_id)
+
+
+@pytest.mark.parametrize("matched", [(), ("p7",)])
+def test_narrowing_never_scans_the_scored_products(matched: tuple[str, ...]) -> None:
+    """A page of findings narrows each shared statement: the work is in what matched, never
+    in the thousands of products the score lists."""
+    products = {f"p{n}": {"purl": f"pkg:npm/example-part-{n}"} for n in range(500)}
+    scope = CvssProductScope.model_validate({"scored": list(products), "products": products})
+    _Asked.asked = 0
+    shown = scope.narrowed(_Asked(matched))
+    assert (shown.matched, shown.scored_count) == (matched, 500)
+    assert _Asked.asked <= len(matched)
