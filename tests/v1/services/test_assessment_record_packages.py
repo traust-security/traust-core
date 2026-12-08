@@ -187,3 +187,92 @@ def test_a_prepared_triage_item_carries_the_fork_marker(context: Any, ref: UUID)
     served = prepared.model_dump(mode="json")["items"]
     assert sorted(item["fork"] for item in served) == [False, True]  # the wire carries it
     assert all("fork" not in item["finding"] for item in served)  # the finding row's view
+
+
+def test_an_unstored_advisorys_dependency_still_records_its_stated_package(
+    context: Any, ref: UUID
+) -> None:
+    """No stored advisory: the finding keeps its report identity, but the block's package and
+    fork marker are recorded all the same, and its purl is checked the same way."""
+    (forked,) = _filed(
+        context, ref, _widget("W-1", "vendor/widget.js", fork=True, purl="pkg:npm/example-widget")
+    )
+    assert forked.fingerprint_algo != "exposure-v1" and forked.advisory_id is None
+    assert _package(context, forked.package_id) == ("npm", "example-widget")
+    assert (forked.purl, forked.fork) == ("pkg:npm/example-widget", True)
+    with pytest.raises(ValidationError, match="names another package"):
+        _filed(context, ref, _widget("W-2", "package.json", purl="pkg:npm/example-gadget"))
+
+
+def test_a_purl_without_any_ecosystem_is_refused(context: Any, ref: UUID) -> None:
+    entry = _widget("W-1", "package.json", purl="pkg:npm/example-widget")
+    entry["dependency"].pop("ecosystem")
+    with pytest.raises(ValidationError, match="needs its ecosystem"):
+        _filed(context, ref, entry)
+
+
+def _distro(label: str, path: str, **more: Any) -> dict[str, Any]:
+    entry = _widget(label, path, **more)
+    entry["dependency"] |= {"module": "example-lib", "ecosystem": "rpm"}
+    return entry
+
+
+def test_a_later_filing_fills_in_the_purl_the_first_didnt_state(context: Any, ref: UUID) -> None:
+    _store_advisory(context, ADVISORY)
+    (first,) = _filed(context, ref, _distro("R-1", "Containerfile"))
+    assert first.purl is None
+    (again,) = _filed(
+        context, ref, _distro("R-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-1")
+    )
+    assert again.id == first.id  # one identity: the purl is no part of it
+    assert (again.package_id, again.purl) == (first.package_id, "pkg:rpm/example/example-lib")
+    assert again.updated_at is not None and first.updated_at is not None
+    assert again.updated_at >= first.updated_at
+    (third,) = _filed(
+        context, ref, _distro("R-1", "Containerfile", purl="pkg:rpm/other-distro/example-lib")
+    )
+    assert third.purl == "pkg:rpm/example/example-lib"  # a stated purl is never replaced
+
+
+def test_a_finding_filed_before_packages_were_recorded_gains_its_package_when_filed_again(
+    context: Any, ref: UUID
+) -> None:
+    _store_advisory(context, ADVISORY)
+    (found,) = _filed(context, ref, _widget("W-1", "package.json"))
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0009 leaves an existing row
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update().where(table.c.id == found.id).values(package_id=None, purl=None)
+        )
+        uow.commit()
+    (again,) = _filed(context, ref, _widget("W-1", "package.json", purl="pkg:npm/example-widget"))
+    assert again.id == found.id
+    assert _package(context, again.package_id) == ("npm", "example-widget")
+    assert again.purl == "pkg:npm/example-widget"
+
+
+def test_an_impact_analysis_files_the_import_never_the_fork() -> None:
+    """An impact analysis reads a manifest's imported packages, so its key is the import's: a
+    report's fork of the package stays its own finding (traust-contracts#215)."""
+    from uuid import uuid4
+
+    from traust_core.v1.models.dependencies import Advisory
+    from traust_core.v1.services.findings.exposures import exposure_key
+
+    advisory = Advisory(id=uuid4(), identifier=ADVISORY)
+    analysis = exposure_key(advisory, "npm", "example-widget")  # `_exposure_candidate`'s call
+    imported = exposure_key(advisory, "npm", "Example-Widget")
+    forked = exposure_key(advisory, "npm", "example-widget", fork=True)
+    policy, url = IdentityPolicy(), "https://github.com/example-org/widget-app"
+    assert policy.exposure_key(url, analysis) == policy.exposure_key(url, imported)
+    assert policy.exposure_key(url, analysis) != policy.exposure_key(url, forked)
+
+
+def test_a_mixed_case_action_and_its_lower_case_purl_are_one_package(
+    context: Any, ref: UUID
+) -> None:
+    entry = _widget("A-1", ".github/workflows/ci.yml", purl="pkg:github/Example-Org/setup-widget")
+    entry["dependency"] |= {"module": "Example-Org/setup-widget", "ecosystem": "actions"}
+    (found,) = _filed(context, ref, entry)
+    assert found.purl == "pkg:github/example-org/setup-widget"
+    assert _package(context, found.package_id) == ("actions", "Example-Org/setup-widget")

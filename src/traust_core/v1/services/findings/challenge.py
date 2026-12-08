@@ -26,7 +26,13 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from traust_core.v1.errors import IntegrityError, ValidationError
-from traust_core.v1.models.cvss import challenge_severity_of, cvss_challenge_score
+from traust_core.v1.models.cvss import (
+    CvssScore,
+    CvssSource,
+    challenge_severity_of,
+    cvss_challenge_score,
+    severity_of,
+)
 from traust_core.v1.models.findings import (
     REAPPLIER,
     Decision,
@@ -334,6 +340,16 @@ def diverged(
             )
         found.append(DroppedMetric(metric=row.metric, prior_value=value, reason=row.reason))
     return tuple(found)
+
+
+def published_base(chosen: CvssScore | None, reported: str | None) -> str | None:
+    """The published Base vector a challenge is over: the selected authority's, else the
+    report's own copy when the calculator reads it; None when no eligible Base remains."""
+    if chosen is not None and chosen.source is not CvssSource.SCANNER:
+        return chosen.vector
+    if reported is None or severity_of(reported) is None or Vector.parse(reported) is None:
+        return None
+    return reported
 
 
 def same_base(vector: str, base: str) -> bool:

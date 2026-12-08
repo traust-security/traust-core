@@ -6,7 +6,7 @@ validate extra constraints (such as mandatory `@version` on component audit targ
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from packageurl import PackageURL
 
@@ -77,10 +77,16 @@ class Purl:
     @property
     def versionless(self) -> str:
         """`canonical` without the version: the package across every version of it."""
+        return replace(self, version=None).spelled
+
+    @property
+    def spelled(self) -> str:
+        """The package URL these parts spell, identity qualifiers included."""
         return PackageURL(
             type=self.type,
             namespace=self.namespace,
             name=self.name,
+            version=self.version,
             qualifiers=dict(self.qualifiers) or None,
             subpath=self.subpath,
         ).to_string()

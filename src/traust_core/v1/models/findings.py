@@ -483,15 +483,35 @@ class RiskRating(Model):
 
 class ExposureKey(Model):
     """A finding a known advisory reaches is identified by (repository, advisory, package), and
-    whether the package is forked or vendored code (`fork`): its fix differs from an import's.
-    `purl`: the package URL the filing states, never part of the identity."""
+    whether the package is forked or vendored code (`fork`): its fix differs from an import's."""
 
     advisory_id: UUID
     advisory: str
     ecosystem: str
     package: str
     fork: bool = False
+
+
+class StatedPackage(Model):
+    """The package a filing's `finding.dependency` block names (contracts 0009): what intake
+    records the finding against, whether or not its advisory is stored."""
+
+    ecosystem: str | None = None
+    module: str
     purl: str | None = None
+    fork: bool = False
+
+    @classmethod
+    def of(cls, dependency: Any) -> StatedPackage | None:
+        if dependency is None or not getattr(dependency, "module", None):
+            return None
+        ecosystem = getattr(dependency, "ecosystem", None)
+        return cls(
+            ecosystem=str(ecosystem) if ecosystem else None,
+            module=dependency.module,
+            purl=getattr(dependency, "purl", None),
+            fork=getattr(dependency, "fork", None) is True,
+        )
 
 
 def _owasp_llm(entry: SchemaView) -> tuple[OwaspLlmCategory, ...]:
@@ -535,6 +555,7 @@ class FindingCandidate(Model):
     cvss_score: Decimal | None = None
     confidence: Confidence | None = None
     exposure: ExposureKey | None = None
+    package: StatedPackage | None = None
     # A policy check: identity is `rule` on `resources` (every resource the check names, located
     # or not), on the locations' paths only when it names none.
     policy: bool = False
@@ -650,6 +671,7 @@ class FindingCandidate(Model):
                 if entry.cvss and entry.cvss.score is not None
                 else None
             ),
+            package=StatedPackage.of(getattr(entry, "dependency", None)),
         )
 
     @classmethod
@@ -672,6 +694,7 @@ class FindingCandidate(Model):
                 cvss_score=(
                     Decimal(str(e.cvss.score)) if e.cvss and e.cvss.score is not None else None
                 ),
+                package=StatedPackage.of(getattr(e, "dependency", None)),
             )
             for e in entries
         ]

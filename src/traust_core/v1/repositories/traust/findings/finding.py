@@ -12,6 +12,7 @@ from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
 from traust_core.v1.models.common import RecordBudget
 from traust_core.v1.models.findings import CensusFinding, Finding, FindingSort, SortDirection
 from traust_core.v1.models.vocabulary import Severity, Validity
+from traust_core.v1.repositories.sql import db_now
 from traust_core.v1.repositories.tables import (
     TRAUST,
     MutableRecordRepository,
@@ -103,10 +104,28 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         """Write the fold's state, effective severity, decided, validity and score onto the row."""
         ...
 
+    def record_package(self, finding_id: UUID, package_id: UUID, purl: str | None) -> None:
+        """Fill in the package a later filing states (contracts 0009): only a row with no purl,
+        filed against no package or this one; `updated_at` stamped, as no trigger does."""
+        ...
+
 
 class SqlFindingRepository(SqlMutableRepository[Finding]):
     spec = FINDING
     record = Finding
+
+    def record_package(self, finding_id: UUID, package_id: UUID, purl: str | None) -> None:
+        c = self.table.c
+        stmt = (
+            sa.update(self.table)
+            .where(
+                c.id == finding_id,
+                c.purl.is_(None),
+                c.package_id.is_(None) | (c.package_id == package_id),
+            )
+            .values(package_id=package_id, purl=purl, updated_at=db_now())
+        )
+        self._execute(f"record package of finding {finding_id}", stmt)
 
     def _values(self, record: Finding) -> dict[str, Any]:
         return super()._values(record) | {name: getattr(record, name) for name in _PACKAGE_FACTS}

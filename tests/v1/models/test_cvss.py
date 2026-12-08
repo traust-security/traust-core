@@ -224,7 +224,7 @@ def test_a_vex_documents_two_scores_of_one_vector_for_two_products_are_both_kept
             lambda d: d["product_tree"]["relationships"][0].update(
                 product_reference="EXP-1:example-widget"
             ),
-            "defined by itself",
+            "reaches itself",
         ),
         (
             lambda d: d["product_tree"]["branches"][0]["branches"][1]["product"][
@@ -247,20 +247,75 @@ def test_a_vex_document_csaf_would_refuse_scores_nothing(edit: Any, match: str) 
         parse_csaf(doc, "CVE-2099-0101")
 
 
-def test_a_product_defined_twice_keeps_its_first_definition() -> None:
-    """CSAF forbids it, but vendor documents define one id twice (a module build per stream)."""
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_product_defined_twice_keeps_what_its_definitions_agree_on(reverse: bool) -> None:
+    """CSAF forbids it, but vendor documents define one id twice (a module build per stream):
+    the common identity stands, whatever the definitions' order."""
     doc = _doc(EXAMPLE_VEX)
-    doc["product_tree"]["full_product_names"] = [
+    twins = [
         {
             "product_id": "example-widget",
-            "name": "example-widget again",
-            "product_identification_helper": {"purl": "pkg:npm/example-widget?stream=2"},
+            "name": "example-widget, one stream",
+            "product_identification_helper": {
+                "purl": f"pkg:npm/example-widget@1.0.0?arch=src&stream={stream}"
+            },
         }
+        for stream in ("1", "2")
     ]
-    scores = parse_csaf(doc, "CVE-2099-0101")
-    scope = next(s.product_scope for s in scores if s.score == Decimal("9.8"))
+    doc["product_tree"]["full_product_names"] = list(reversed(twins)) if reverse else twins
+    widget = doc["product_tree"]["branches"][0]["branches"][1]["product"]
+    widget["product_identification_helper"]["purl"] = "pkg:npm/example-widget@1.0.0?arch=src"
+    scope = next(
+        s.product_scope for s in parse_csaf(doc, "CVE-2099-0101") if s.score == Decimal("9.8")
+    )
     assert scope is not None
-    assert scope.products["example-widget"].purl == "pkg:npm/example-widget"
+    assert scope.products["example-widget"].purl == "pkg:npm/example-widget@1.0.0?arch=src"
+
+
+def test_definitions_naming_two_packages_under_one_id_name_neither() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"]["full_product_names"] = [
+        {"product_id": "example-widget", "product_identification_helper": {"purl": "pkg:npm/x"}}
+    ]
+    scope = next(
+        s.product_scope for s in parse_csaf(doc, "CVE-2099-0101") if s.score == Decimal("9.8")
+    )
+    assert scope is not None and scope.products["example-widget"].purl is None
+
+
+def test_a_publisher_namespace_is_an_absolute_uri_as_the_contract_has_it() -> None:
+    assert CvssPublisher(name="x", namespace="urn:example:vendor").namespace
+    for bad in ("https://vendor.example/%zz", "vendor.example", "https://bad host"):
+        with pytest.raises(ValueError, match="absolute URI"):
+            CvssPublisher(name="x", namespace=bad)
+    doc = _doc(EXAMPLE_VEX)
+    doc["document"]["publisher"]["namespace"] = "https://vendor.example/%zz"
+    with pytest.raises(ValidationError, match="publisher is malformed"):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+def test_two_vendors_or_two_product_sets_are_two_statements() -> None:
+    (vex,) = [
+        s for s in csaf_scores(_raw(EXAMPLE_VEX), "CVE-2099-0101") if s.score == Decimal("4.4")
+    ]
+    other = CvssPublisher(name=vex.publisher.name, namespace="urn:example:another")  # type: ignore[union-attr]
+    assert len(distinct([vex, vex.model_copy(update={"publisher": other})])) == 2
+    scope = vex.product_scope
+    assert scope is not None
+    moved = {
+        k: v.model_copy(update={"purl": "pkg:npm/elsewhere"}) for k, v in scope.products.items()
+    }
+    elsewhere = scope.model_copy(update={"products": moved})
+    assert len(distinct([vex, vex.model_copy(update={"product_scope": elsewhere})])) == 2
+    assert len(distinct([vex, vex])) == 1
+
+
+def test_naming_a_csaf_documents_cves_never_reads_its_product_tree() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"] = {"relationships": [{"category": "not-a-category"}]}
+    assert record_ids("csaf", json.dumps(doc).encode()) == ("CVE-2099-0101",)
+    with pytest.raises(ValidationError):
+        parse_csaf(doc, "CVE-2099-0101")
 
 
 def test_an_identifier_outside_the_scored_products_is_never_checked() -> None:
@@ -271,12 +326,94 @@ def test_an_identifier_outside_the_scored_products_is_never_checked() -> None:
     assert len(parse_csaf(doc, "CVE-2099-0101")) == 3
 
 
-def test_a_vex_score_listing_no_products_is_cve_wide() -> None:
+@pytest.mark.parametrize("products", [None, []])
+def test_a_vex_score_listing_no_products_is_refused_never_cve_wide(products: Any) -> None:
+    """CSAF requires a score's products: one without them would reach every package."""
     doc = _doc(EXAMPLE_VEX)
-    doc["vulnerabilities"][0]["scores"] = [doc["vulnerabilities"][0]["scores"][0]]
-    doc["vulnerabilities"][0]["scores"][0].pop("products")
-    (score,) = parse_csaf(doc, "CVE-2099-0101")
-    assert score.product_scope is None and score.publisher is not None
+    score = doc["vulnerabilities"][0]["scores"][0]
+    if products is None:
+        score.pop("products")
+    else:
+        score["products"] = products
+    with pytest.raises(ValidationError, match="lists no product"):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+@pytest.mark.parametrize("end", ["product_reference", "relates_to_product_reference"])
+def test_an_empty_relationship_end_is_a_malformed_document(end: str) -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"]["relationships"][0][end] = ""
+    with pytest.raises(ValidationError, match=r"^not a CSAF VEX document"):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+def test_a_shared_product_is_resolved_and_checked_once() -> None:
+    """A converging tree (each layer's two products both made of the next) has 2^depth paths
+    but depth*2 products: the walk is linear in the products."""
+    depth = 24
+    tree: dict[str, Any] = {"relationships": []}
+    leaves = [{"product_id": "leaf", "product_identification_helper": {"purl": "pkg:npm/x"}}]
+    tree["full_product_names"] = leaves
+    below = "leaf"
+    for level in range(depth):
+        for side in ("a", "b"):
+            tree["relationships"].append(
+                {
+                    "category": "default_component_of",
+                    "product_reference": below,
+                    "relates_to_product_reference": below,
+                    "full_product_name": {"product_id": f"{side}{level}", "name": "layer"},
+                }
+            )
+        below = f"a{level}"
+    tree["relationships"] += [
+        {
+            "category": "default_component_of",
+            "product_reference": f"a{level}",
+            "relates_to_product_reference": f"b{level}",
+            "full_product_name": {"product_id": f"top{level}", "name": "top"},
+        }
+        for level in range(depth)
+    ]
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"] = tree
+    doc["vulnerabilities"][0]["scores"] = [
+        {**doc["vulnerabilities"][0]["scores"][0], "products": [f"top{depth - 1}"]}
+    ]
+    from unittest import mock
+
+    from traust_core.v1 import contracts
+
+    with mock.patch.object(contracts, "is_view_value", wraps=contracts.is_view_value) as checked:
+        (score,) = parse_csaf(doc, "CVE-2099-0101")
+    assert score.product_scope is not None
+    assert "leaf" in score.product_scope.products
+    identifiers = [c for c in checked.call_args_list if c.args[1] in ("cvss_purl", "cvss_cpe")]
+    assert len(identifiers) == 1  # the one purl, once, however many paths reach it
+
+
+def test_a_csaf_21_documents_metrics_are_read_3x_and_40() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    vulnerability = doc["vulnerabilities"][0]
+    v31, products = vulnerability["scores"][0]["cvss_v3"], vulnerability["scores"][0]["products"]
+    v40 = {"version": "4.0", "vectorString": V40}
+    vulnerability.pop("scores")
+    vulnerability["metrics"] = [{"content": {"cvss_v3": v31, "cvss_v4": v40}, "products": products}]
+    scores = parse_csaf(doc, "CVE-2099-0101")
+    assert {(s.version, s.score) for s in scores} == {
+        ("3.1", Decimal("9.8")),
+        ("4.0", score_of(CvssSource.CNA, V40, document="x").score),  # type: ignore[union-attr]
+    }
+    assert {s.product_scope.scored for s in scores if s.product_scope} == {tuple(products)}
+
+
+def test_a_refusal_names_the_cve_asked_never_the_documents_own_strings() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["document"]["tracking"]["id"] = "TRACKING-" + "x" * 500
+    doc["vulnerabilities"][0]["scores"][0]["products"] = ["UNDEFINED-" + "y" * 500]
+    with pytest.raises(ValidationError) as refused:
+        parse_csaf(doc, "CVE-2099-0101")
+    assert str(refused.value) == "csaf:CVE-2099-0101: a scored product isn't in its product tree"
 
 
 def test_a_csaf_document_names_every_cve_it_states() -> None:
@@ -349,6 +486,14 @@ def test_an_old_vendor_statement_no_feed_names_is_left_out_and_reads_stale() -> 
     (scores,) = build.scores.values()
     assert [s.source for s in scores] == [CvssSource.NIST]
     assert build.unreadable == ("rh-cve-documents",)  # the build status reads it stale
+
+
+@pytest.mark.parametrize("unreadable", [1, "rh-cve-documents", [1], {"a": 1}])
+def test_a_malformed_stored_build_is_refused_never_a_crash(unreadable: object) -> None:
+    body = json.loads(_legacy_build())
+    body["unreadable"] = unreadable
+    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+        AdvisoryCvss.from_bytes(json.dumps(body).encode(), {"rh-cve": VENDOR})
 
 
 def test_a_build_with_the_retired_value_elsewhere_is_still_refused() -> None:

@@ -50,7 +50,7 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
-from traust_core.v1.services.findings import state_history
+from traust_core.v1.services.findings import exposures, state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
 from traust_core.v1.services.findings.identity import IdentityPolicy
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
@@ -378,9 +378,13 @@ class FindingIntake:
             raise ValidationError("invalid finding candidate") from error
         if candidate.kind is not None:
             contracts.validate_enum("finding_kind", candidate.kind)
-        if exposure is not None and exposure.purl is not None:
-            exposure = exposure.model_copy(update={"purl": _package_purl(exposure, candidate)})
         update: dict[str, object] = {"locations": locations, "exposure": exposure}
+        stated = candidate.package
+        if stated is not None and stated.purl is not None:
+            # the purl names the package the finding is filed against, or the filing is refused
+            update["package"] = stated.model_copy(
+                update={"purl": _package_purl(candidate.model_copy(update=update))}
+            )
         if candidate.cvss_vector is not None and candidate.cvss_score is None:
             # the data model's cvss_score: computed from cvss_vector at intake (plan D14); a
             # producer reports the vector, and a vector with no version prefix leaves it null
@@ -531,14 +535,12 @@ class FindingIntake:
         exposure = candidate.exposure
         finding = self._match(uow, candidate.repository_id, (fp.algo, fp.value), identities)
         new = finding is None
+        filed = _filed_package(candidate)
+        package = (
+            uow.packages.get_or_add(Package(ecosystem=filed[0], name=filed[1])) if filed else None
+        )
+        purl = candidate.package.purl if candidate.package and package else None
         if finding is None:
-            package = (
-                uow.packages.get_or_add(
-                    Package(ecosystem=exposure.ecosystem, name=exposure.package)
-                )
-                if exposure
-                else None
-            )
             finding = uow.findings.add(
                 Finding(
                     repository_id=candidate.repository_id,
@@ -549,10 +551,14 @@ class FindingIntake:
                     advisory_id=exposure.advisory_id if exposure else None,
                     advisory_match=AdvisoryMatch.CONFIRMED if exposure else None,
                     package_id=package.id if package else None,
-                    purl=exposure.purl if exposure else None,
-                    fork=exposure.fork if exposure else False,
+                    purl=purl,
+                    fork=filed[2] if filed else False,
                 )
             )
+        elif _fills(finding, package, purl):
+            # a later filing states what the first didn't: its package, or its purl
+            assert finding.id is not None and package is not None and package.id is not None
+            uow.findings.record_package(finding.id, package.id, purl)
         assert finding.id is not None
         occurrence = uow.occurrences.find(finding.id, assessment_id)
         if occurrence is None:
@@ -698,20 +704,40 @@ class FindingIntake:
         return [moved]
 
 
-def _package_purl(exposure: ExposureKey, candidate: FindingCandidate) -> str:
+def _fills(finding: Finding, package: Package | None, purl: str | None) -> bool:
+    """Whether a filing adds package facts to the finding it matched: never replacing a purl,
+    nor another package."""
+    if package is None or package.id is None or finding.purl is not None:
+        return False
+    return finding.package_id is None or (finding.package_id == package.id and purl is not None)
+
+
+def _filed_package(candidate: FindingCandidate) -> tuple[str, str, bool] | None:
+    """The (ecosystem, stored name, fork) a finding is filed against: its exposure's, else the
+    dependency block's when it names its ecosystem; None when neither says."""
+    if (exposure := candidate.exposure) is not None:
+        return exposure.ecosystem, exposure.package, exposure.fork
+    stated = candidate.package
+    if stated is None or stated.ecosystem is None:
+        return None
+    return stated.ecosystem, exposures.stored_name(stated.ecosystem, stated.module), stated.fork
+
+
+def _package_purl(candidate: FindingCandidate) -> str:
     """The filing's package URL as stored, version-less (the finding spans versions); one that
-    doesn't parse or names another package than the filing's is refused."""
-    assert exposure.purl is not None
-    stated = Purl.try_parse(exposure.purl)
+    doesn't parse, or names another package than the filing's, is refused."""
+    assert candidate.package is not None and candidate.package.purl is not None
+    stated = Purl.try_parse(candidate.package.purl)
     if stated is None:
         raise ValidationError(f"{candidate.label}: dependency purl is not a package URL")
-    if stated.ecosystem is None or (stated.ecosystem.value, stated.package_id) != (
-        exposure.ecosystem,
-        exposure.package,
-    ):
+    filed = _filed_package(candidate)
+    if filed is None:
+        raise ValidationError(f"{candidate.label}: a dependency purl needs its ecosystem")
+    # casefolded: a purl type that is case-insensitive (`github`) is spelled lower case
+    named = (stated.ecosystem.value, stated.package_id.casefold()) if stated.ecosystem else None
+    if named != (filed[0], filed[1].casefold()):
         raise ValidationError(
-            f"{candidate.label}: dependency purl names another package than "
-            f"{exposure.ecosystem}/{exposure.package}"
+            f"{candidate.label}: dependency purl names another package than {filed[0]}/{filed[1]}"
         )
     return stated.versionless
 

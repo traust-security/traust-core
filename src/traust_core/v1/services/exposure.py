@@ -238,6 +238,8 @@ _DOCUMENT_PREFIX = {
 }
 # a document that may state several records, read for the one asked for (a CSAF document)
 _MANY_RECORDS = frozenset({"csaf"})
+# a source whose 404 means the document was withdrawn, so the last one is never carried
+_WITHDRAWN_WHEN_GONE = frozenset({"vex"})
 _REFRESH_DOCUMENTS = "refresh the advisory documents (refresh_advisory_documents)"
 # the daily ranked build of every authority's scores the views read (`refresh_advisory_cvss`)
 ADVISORY_CVSS_FEED = "advisory-cvss"
@@ -1814,7 +1816,10 @@ class ExposureService:
             raise ValidationError(f"{source}: {identifier}: the document names no record")
         names = {i.casefold() for i in named}
         if identifier.casefold() not in names or (kind not in _MANY_RECORDS and len(names) > 1):
-            raise ValidationError(f"{source}: {identifier}: the document is {', '.join(named)}'s")
+            # the count, never the document's own ids: the refusal is logged
+            raise ValidationError(
+                f"{source}: {identifier}: the document states another record ({len(names)} named)"
+            )
         publisher = self._feed_sources.get(source).publisher
         return _SCORES_OF[source](raw, identifier, entry.acquired_at, publisher)
 
@@ -3150,7 +3155,8 @@ class ExposureService:
         self, source: str, identifiers: Sequence[str], run_order_id: UUID | None = None
     ) -> DocumentRefresh:
         """Snapshot a manifest of exactly these identifiers' documents, a failed fetch keeping the
-        last one; nothing fetched (or nothing asked) raises and writes nothing."""
+        last one, except a vendor's withdrawn one (a `vex` 404, dropped); nothing fetched or
+        withdrawn (or nothing asked) raises and writes nothing."""
         provider = self._feed_source(source)
         wanted = list(dict.fromkeys(map(_canonical, identifiers)))
         if not wanted:
@@ -3161,6 +3167,7 @@ class ExposureService:
         fetched: list[str] = []
         failed: list[DocumentFailure] = []
         carried: list[str] = []
+        withdrawn: list[str] = []
         for identifier in wanted:
             last = held.get(identifier)
             try:
@@ -3169,6 +3176,9 @@ class ExposureService:
                 error = _redacted(str(e))
                 log.warning("%s: %s not fetched: %s", source, identifier, error)
                 failed.append(DocumentFailure(identifier=identifier, error=error))
+                if source in _WITHDRAWN_WHEN_GONE and getattr(e, "status", None) == 404:
+                    withdrawn.append(identifier)  # an answer, never an outage: nothing carried
+                    continue
                 if last is not None and self._still_held(source, last):
                     documents[identifier] = last
                     carried.append(identifier)
@@ -3178,7 +3188,7 @@ class ExposureService:
             unchanged = last is not None and last.digest == entry.digest
             documents[identifier] = last if unchanged and last is not None else entry
             fetched.append(identifier)
-        if not fetched:
+        if not fetched and not withdrawn:
             raise ServiceError(
                 f"{source}: no document fetched ({len(failed)} failed, each logged; "
                 f"first: {failed[0].error})"
@@ -3739,14 +3749,21 @@ class AdvisoryCvssCache:
 
     def __init__(self, publishers: Callable[[], Mapping[str, CvssPublisher]] = dict) -> None:
         self._lock = threading.Lock()
-        self._by_publication: tuple[UUID, AdvisoryCvss | None] | None = None
+        self._by_publication: tuple[tuple[object, ...], AdvisoryCvss | None] | None = None
         self._publishers = publishers
 
     def parse(self, publication_id: UUID, read: Callable[[], bytes]) -> AdvisoryCvss | None:
         """A store failure (`RepositoryError`) reads as no build and is never kept: the next
-        read retries. The read runs outside the lock, so a slow store blocks no other reader."""
+        read retries. The read runs outside the lock, so a slow store blocks no other reader.
+        Parsed once per publication and declared publishers: a feed registered later reads
+        an older build's vendor statements again."""
+        publishers = dict(self._publishers())
+        key = (
+            publication_id,
+            tuple(sorted((k, v.namespace, v.name) for k, v in publishers.items())),
+        )
         with self._lock:
-            if self._by_publication is not None and self._by_publication[0] == publication_id:
+            if self._by_publication is not None and self._by_publication[0] == key:
                 return self._by_publication[1]
         try:
             raw = read()
@@ -3760,12 +3777,12 @@ class AdvisoryCvssCache:
         except (NotFoundError, IntegrityError) as e:
             raw, lost = None, e
         with self._lock:
-            if self._by_publication is not None and self._by_publication[0] == publication_id:
+            if self._by_publication is not None and self._by_publication[0] == key:
                 return self._by_publication[1]  # another reader parsed it meanwhile
             try:
                 if raw is None:
                     raise lost
-                parsed: AdvisoryCvss | None = AdvisoryCvss.from_bytes(raw, self._publishers())
+                parsed: AdvisoryCvss | None = AdvisoryCvss.from_bytes(raw, publishers)
             except (ValidationError, NotFoundError, IntegrityError) as e:
                 log.error(
                     "advisory CVSS build %s is unreadable (%s); no authority scores until the next",
@@ -3773,7 +3790,7 @@ class AdvisoryCvssCache:
                     type(e).__name__,
                 )
                 parsed = None
-            self._by_publication = (publication_id, parsed)
+            self._by_publication = (key, parsed)
             return parsed
 
 

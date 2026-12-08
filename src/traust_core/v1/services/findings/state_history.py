@@ -17,7 +17,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from traust_core.v1.models.cvss import CvssScore, CvssSource, FindingPackage
+from traust_core.v1.models.cvss import CvssScore, FindingPackage
 from traust_core.v1.models.findings import (
     Decision,
     DecisionDivergence,
@@ -264,11 +264,10 @@ def reapply(
     challenge = Disposition.fold(finding_id, vectors).challenge
     proposal = challenged.admitting(vectors)
     occurrence, chosen = published(uow, finding_id, finding.advisory_id, cvss)
-    authority = chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
     # the published Base: the authority's, else the report's own copy (as reads resolve it)
-    base = authority.vector if authority is not None else None
-    if base is None and occurrence is not None:
-        base = occurrence.cvss_vector
+    base = challenged.published_base(
+        chosen, occurrence.cvss_vector if occurrence is not None else None
+    )
     if challenge is None or proposal is None or base is None:
         return None
     original = proposal.challenged_cvss_vector

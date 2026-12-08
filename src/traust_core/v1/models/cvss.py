@@ -8,7 +8,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from typing import Literal, Self, TypeVar
+from typing import Annotated, Literal, Self, TypeVar
 from uuid import UUID
 
 import pydantic
@@ -64,7 +64,13 @@ class CvssPublisher(Model):
     namespace URL identifies it."""
 
     name: str = Field(min_length=1)
-    namespace: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9+.-]*:\S+$")
+    namespace: str
+
+    @pydantic.model_validator(mode="after")
+    def _absolute(self) -> Self:
+        if not contracts.is_view_value("finding-records", "cvss_publisher", self.model_dump()):
+            raise ValueError("a publisher's namespace is an absolute URI, as CSAF names one")
+        return self
 
 
 CsafRelationshipCategory = Literal[
@@ -209,7 +215,13 @@ class AdvisoryCvss(Model):
             body = json.loads(raw)
         except ValueError as e:
             raise ValidationError("not an advisory CVSS build (not JSON)") from e
-        if isinstance(body, dict) and isinstance(body.get("scores"), dict):
+        unreadable = body.get("unreadable", []) if isinstance(body, dict) else None
+        if (
+            isinstance(body, dict)
+            and isinstance(body.get("scores"), dict)
+            and isinstance(unreadable, list)
+            and all(isinstance(u, str) for u in unreadable)
+        ):
             body = _renamed_vendor(body, publishers or {})
         try:
             return cls.model_validate(body)
@@ -458,14 +470,38 @@ class _CsafCvssV3(Dto):
     stated: _Stated = Field(None, alias="baseScore")
 
 
+_CsafId = Annotated[StrictStr, Field(min_length=1)]
+
+
 class _CsafScore(Dto):
+    """A CSAF 2.0 `scores[]` entry, or a CSAF 2.1 `metrics[]` entry's `content`."""
+
     cvss_v3: _CsafCvssV3 | None = None
-    products: tuple[StrictStr, ...] = ()
+    cvss_v4: _CsafCvssV3 | None = None
+    products: tuple[_CsafId, ...] = ()
+
+
+class _CsafMetric(Dto):
+    content: _CsafScore
+    products: tuple[_CsafId, ...] = ()
 
 
 class _CsafVulnerability(Dto):
     cve_id: StrictStr | None = Field(None, alias="cve")
     scores: tuple[_CsafScore, ...] = ()
+    metrics: tuple[_CsafMetric, ...] = ()
+
+    def stated(self) -> list[tuple[_CsafCvssV3, tuple[str, ...]]]:
+        """Each CVSS statement and the products it lists: 2.0's 3.x `scores`, 2.1's 3.x and
+        4.0 `metrics`."""
+        found = [(e.cvss_v3, e.products) for e in self.scores if e.cvss_v3 is not None]
+        for metric in self.metrics:
+            found += [
+                (cvss, metric.products)
+                for cvss in (metric.content.cvss_v3, metric.content.cvss_v4)
+                if cvss is not None
+            ]
+        return found
 
 
 class _CsafTracking(Dto):
@@ -488,7 +524,7 @@ class _CsafHelper(Dto):
 
 
 class _CsafProductName(Dto):
-    product_id: StrictStr
+    product_id: _CsafId
     helper: _CsafHelper | None = Field(None, alias="product_identification_helper")
 
 
@@ -499,8 +535,8 @@ class _CsafBranch(Dto):
 
 class _CsafRelationship(Dto):
     category: CsafRelationshipCategory
-    product_reference: StrictStr
-    relates_to_product_reference: StrictStr
+    product_reference: _CsafId
+    relates_to_product_reference: _CsafId
     full_product_name: _CsafProductName
 
 
@@ -679,53 +715,56 @@ def rh_cve_scores(
 def csaf_scores(
     raw: bytes, cve_id: str, *, acquired_at: datetime | None = None
 ) -> tuple[CvssScore, ...]:
-    """A CSAF VEX document's distinct CVSS 3 scores for `cve_id`, each named by the document's
-    own publisher and scoped to the products it lists, as its product tree states them."""
+    """A CSAF VEX document's distinct CVSS scores for `cve_id` (2.0's 3.x `scores`, 2.1's 3.x
+    and 4.0 `metrics`), each named by the document's own publisher and scoped to the products
+    it lists. A score listing no product, which CSAF forbids, is refused, never CVE-wide."""
     document = _parsed(_CsafDocument, raw, "a CSAF VEX document")
-    name = document.meta.tracking.tracking_id or cve_id
     stated = [
         entry
         for vulnerability in document.vulnerabilities
         if (vulnerability.cve_id or "").upper() == cve_id.upper()
-        for entry in vulnerability.scores
-        if entry.cvss_v3 is not None
+        for entry in vulnerability.stated()
     ]
     if not stated:
         return ()
-    publisher = _csaf_publisher(document, name)
+    # errors name the CVE asked for, never the document's own strings (logged on refusal)
+    where = f"csaf:{cve_id}"
+    if any(not products for _, products in stated):
+        raise ValidationError(f"{where}: a score lists no product")
+    publisher = _csaf_publisher(document, where)
     tree = _csaf_products(document.product_tree)
+    name = document.meta.tracking.tracking_id or cve_id
     found = [
         score_of(
             CvssSource.VENDOR,
-            entry.cvss_v3.vector,
+            cvss.vector,
             document=f"csaf:{name}",
-            version=entry.cvss_v3.version,
-            stated=entry.cvss_v3.stated,
+            version=cvss.version,
+            stated=cvss.stated,
             scored_by=publisher.name,
             acquired_at=acquired_at,
             publisher=publisher,
-            product_scope=_csaf_scope(tree, entry.products, name) if entry.products else None,
+            product_scope=_csaf_scope(tree, products, where),
         )
-        for entry in stated
-        if entry.cvss_v3 is not None
+        for cvss, products in stated
     ]
     return distinct(found)
 
 
-def _csaf_publisher(document: _CsafDocument, name: str) -> CvssPublisher:
+def _csaf_publisher(document: _CsafDocument, where: str) -> CvssPublisher:
     stated = document.meta.publisher
     if stated is None:
-        raise ValidationError(f"csaf:{name}: the document names no publisher")
+        raise ValidationError(f"{where}: the document names no publisher")
     try:
         return CvssPublisher(name=stated.name, namespace=stated.namespace)
     except pydantic.ValidationError as e:
-        raise ValidationError(f"csaf:{name}: the document's publisher is malformed") from e
+        raise ValidationError(f"{where}: the document's publisher is malformed") from e
 
 
 def _csaf_products(tree: _CsafProductTree) -> dict[str, CvssProduct]:
     """Every product the tree defines, by id: branch leaves, full product names and
-    relationships, in document order. An id defined twice keeps its first definition: CSAF
-    forbids it, but vendor documents do it (one module build's purl per stream)."""
+    relationships. An id defined twice (CSAF forbids it, but vendor documents do it: one module
+    build's purl per stream) keeps what every definition agrees on, whatever their order."""
     named: list[tuple[str, CvssProduct]] = []
     pending = list(reversed(tree.branches))
     while pending:
@@ -747,8 +786,44 @@ def _csaf_products(tree: _CsafProductTree) -> dict[str, CvssProduct]:
     ]
     products: dict[str, CvssProduct] = {}
     for product_id, product in named:
-        products.setdefault(product_id, product)
+        known = products.get(product_id)
+        products[product_id] = product if known is None else _agreed(known, product)
     return products
+
+
+def _agreed(one: CvssProduct, other: CvssProduct) -> CvssProduct:
+    """What two definitions of one product id both state: the package URL's common identity
+    (its version and qualifiers only where they agree), each other field only when equal."""
+    from traust_core.v1.models.purl import Purl  # models.purl imports this module's importers
+
+    purl = one.purl if one.purl == other.purl else None
+    if purl is None and one.purl is not None and other.purl is not None:
+        a, b = Purl.try_parse(one.purl), Purl.try_parse(other.purl)
+        if (
+            a is not None
+            and b is not None
+            and (a.type, a.namespace, a.name)
+            == (
+                b.type,
+                b.namespace,
+                b.name,
+            )
+        ):
+            purl = Purl(
+                raw="",
+                type=a.type,
+                namespace=a.namespace,
+                name=a.name,
+                version=a.version if a.version == b.version else None,
+                subpath=a.subpath if a.subpath == b.subpath else None,
+                canonical="",
+                qualifiers=tuple(sorted(set(a.qualifiers) & set(b.qualifiers))),
+            ).spelled
+    return CvssProduct(
+        purl=purl,
+        cpe=one.cpe if one.cpe == other.cpe else None,
+        relationship=one.relationship if one.relationship == other.relationship else None,
+    )
 
 
 def _csaf_product(
@@ -760,26 +835,34 @@ def _csaf_product(
 
 
 def _csaf_scope(
-    tree: Mapping[str, CvssProduct], scored: Sequence[str], name: str
+    tree: Mapping[str, CvssProduct], scored: Sequence[str], where: str
 ) -> CvssProductScope:
-    """The scored products and every product their relationships reach, each once; a
-    reference the tree doesn't define, a relationship that reaches itself, or an identifier
-    CSAF would refuse is an error."""
+    """The scored products and every product their relationships reach, each resolved and
+    checked once (a depth-first walk); a reference the tree doesn't define, a relationship that
+    reaches itself, or an identifier CSAF would refuse is an error."""
     products: dict[str, CvssProduct] = {}
-    pending = [(product_id, ()) for product_id in dict.fromkeys(scored)]
+    walking: set[str] = set()
+    pending = [(product_id, False) for product_id in reversed(dict.fromkeys(scored))]
     while pending:
-        product_id, path = pending.pop()
-        if product_id in path:
-            raise ValidationError(f"csaf:{name}: product {product_id} is defined by itself")
+        product_id, done = pending.pop()
+        if done:
+            walking.discard(product_id)
+            continue
+        if product_id in walking:
+            raise ValidationError(f"{where}: a product relationship reaches itself")
+        if product_id in products:
+            continue
         if (product := tree.get(product_id)) is None:
-            raise ValidationError(f"csaf:{name}: product {product_id} isn't in its product tree")
+            raise ValidationError(f"{where}: a scored product isn't in its product tree")
         for kind, value in (("cvss_purl", product.purl), ("cvss_cpe", product.cpe)):
             if value is not None and not contracts.is_view_value("finding-records", kind, value):
-                raise ValidationError(f"csaf:{name}: product {product_id}'s {kind} is malformed")
+                raise ValidationError(f"{where}: a product's {kind} is malformed")
         products[product_id] = product
+        walking.add(product_id)
+        pending.append((product_id, True))
         if (link := product.relationship) is not None:
-            ends = (link.product_reference, link.relates_to_product_reference)
-            pending += [(end, (*path, product_id)) for end in ends]
+            ends = (link.relates_to_product_reference, link.product_reference)
+            pending += [(end, False) for end in ends]
     return CvssProductScope(scored=tuple(dict.fromkeys(scored)), products=products)
 
 
@@ -824,9 +907,26 @@ def distinct(scores: Iterable[CvssScore | None]) -> tuple[CvssScore, ...]:
     for score in scores:
         if score is not None:
             key = (score.source, score.version, score.vector, score.document, score.scored_by)
-            scope = score.product_scope.scored if score.product_scope is not None else None
-            seen.setdefault((*key, score.score, scope), score)
+            named = score.publisher.namespace if score.publisher is not None else None
+            seen.setdefault((*key, score.score, named, _scope_key(score.product_scope)), score)
     return tuple(seen.values())
+
+
+def _scope_key(scope: CvssProductScope | None) -> tuple[object, ...] | None:
+    if scope is None:
+        return None
+    products = tuple((i, p.purl, p.cpe, p.relationship) for i, p in scope.products.items())
+    return scope.scored, products
+
+
+class _CsafCve(Dto):
+    cve_id: StrictStr | None = Field(None, alias="cve")
+
+
+class _CsafRecords(Dto):
+    """A CSAF document's CVEs alone: naming them never validates its product tree."""
+
+    vulnerabilities: tuple[_CsafCve, ...] = ()
 
 
 def record_ids(kind: str, raw: bytes) -> tuple[str, ...]:
@@ -842,6 +942,6 @@ def record_ids(kind: str, raw: bytes) -> tuple[str, ...]:
     if kind == "rh-cve":
         return (_parsed(_RhCveRecord, raw, "a Red Hat Security Data CVE record").cve_id,)
     if kind == "csaf":
-        document = _parsed(_CsafDocument, raw, "a CSAF VEX document")
-        return tuple(dict.fromkeys(v.cve_id for v in document.vulnerabilities if v.cve_id))
+        records = _parsed(_CsafRecords, raw, "a CSAF VEX document")
+        return tuple(dict.fromkeys(v.cve_id for v in records.vulnerabilities if v.cve_id))
     raise ValidationError(f"{kind}: not a document kind with record ids")

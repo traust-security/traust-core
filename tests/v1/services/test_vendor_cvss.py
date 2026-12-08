@@ -246,3 +246,112 @@ def test_a_vex_document_for_another_cve_scores_nothing_and_says_so(context: Any,
     assert {s.source for s in view.cvss.authority_scores} == {CvssSource.NIST}
     built = context.services().exposure.refresh_advisory_cvss()
     assert built.unreadable == (f"vex:{CVE}",)
+
+
+def test_a_distro_package_takes_its_vendor_score_once_a_filing_states_its_purl(
+    context: Any, ref: UUID
+) -> None:
+    feeds = Feeds(context, "nvd", "vex")
+    doc = json.loads(VEX.read_text())
+    gadget = doc["product_tree"]["branches"][0]["branches"][2]["product"]
+    gadget["product_identification_helper"]["purl"] = "pkg:rpm/example/example-lib?arch=src"
+    feeds.serve(vex=json.dumps(doc).encode())
+    _store_advisory(context, CVE)
+    distro = {"ecosystem": "rpm"}
+    (bare,) = _views(context, ref, _dependency("R-1", "Containerfile", "example-lib", **distro))
+    assert bare.cvss.selected.source is CvssSource.NIST  # a name alone can't tell distros apart
+    (stated,) = _views(
+        context,
+        ref,
+        _dependency(
+            "R-1", "Containerfile", "example-lib", purl="pkg:rpm/example/example-lib@1-1", **distro
+        ),
+    )
+    assert stated.finding.id == bare.finding.id
+    assert (stated.cvss.selected.source, stated.cvss.selected.score) == (
+        CvssSource.VENDOR,
+        Decimal("4.4"),
+    )
+
+
+def test_a_malformed_vex_relationship_leaves_the_build_and_its_other_sources(
+    context: Any, ref: UUID
+) -> None:
+    feeds = Feeds(context, "nvd", "vex")
+    doc = json.loads(VEX.read_text())
+    doc["product_tree"]["relationships"][0]["relates_to_product_reference"] = ""
+    feeds.serve(vex=json.dumps(doc).encode())
+    _store_advisory(context, CVE)
+    (view,) = _views(context, ref, _dependency("W-1", "package.json", "example-widget"))
+    assert view.cvss.selected.source is CvssSource.NIST
+    assert context.services().exposure.refresh_advisory_cvss().unreadable == (f"vex:{CVE}",)
+
+
+def test_a_refused_vex_document_logs_none_of_its_own_strings(
+    context: Any, ref: UUID, caplog: pytest.LogCaptureFixture
+) -> None:
+    feeds = Feeds(context, "nvd", "vex")
+    doc = json.loads(VEX.read_text())
+    doc["vulnerabilities"][0]["cve"] = "CVE-2099-0999"
+    doc["document"]["tracking"]["id"] = "TRACKING-PLANTED-TEXT"
+    feeds.serve(vex=json.dumps(doc).encode())
+    _store_advisory(context, CVE)
+    _views(context, ref, _dependency("W-1", "package.json", "example-widget"))
+    with caplog.at_level("WARNING"):
+        context.services().exposure.refresh_advisory_cvss()
+    assert f"vex:{CVE} unreadable" in caplog.text
+    assert "CVE-2099-0999" not in caplog.text and "PLANTED" not in caplog.text
+
+
+def test_a_withdrawn_vex_document_is_never_carried_forward(context: Any, ref: UUID) -> None:
+    from traust_core.v1.errors import ServiceError
+
+    feeds = Feeds(context, "nvd", "vex")
+    feeds.serve()
+    _store_advisory(context, CVE)
+    (view,) = _views(context, ref, _dependency("W-1", "package.json", "example-widget"))
+    assert view.cvss.selected.source is CvssSource.VENDOR
+    feeds.http.answers["https://vex.test/2099/cve-2099-0101.json"] = ServiceError(  # type: ignore[assignment]
+        "HTTP 404", status=404
+    )
+    context.services().exposure.refresh_advisory_documents()
+    (gone,) = context.services().findings.list_by_ids([view.finding.id])
+    assert gone.cvss.selected.source is CvssSource.NIST  # the vendor's withdrawn score is gone
+    feeds.http.answers["https://vex.test/2099/cve-2099-0101.json"] = ServiceError(  # type: ignore[assignment]
+        "HTTP 503", status=503
+    )
+    feeds.serve()
+    context.services().exposure.refresh_advisory_documents()
+    feeds.http.answers["https://vex.test/2099/cve-2099-0101.json"] = ServiceError(  # type: ignore[assignment]
+        "HTTP 503", status=503
+    )
+    context.services().exposure.refresh_advisory_documents()
+    (kept,) = context.services().findings.list_by_ids([view.finding.id])
+    assert kept.cvss.selected.source is CvssSource.VENDOR  # an outage keeps the last document
+
+
+def test_an_older_build_reads_its_vendor_statements_once_the_feed_is_registered() -> None:
+    from uuid import uuid4
+
+    from traust_core.v1.services.exposure import AdvisoryCvssCache
+
+    advisory = str(uuid4())
+    statement = {
+        "source": "red-hat",
+        "version": "3.1",
+        "vector": NIST_31,
+        "score": "5.4",
+        "document": "rh-cve:CVE-2099-0101",
+        "scored_by": "example",
+        "acquired_at": None,
+    }
+    raw = json.dumps({"scores": {advisory: [statement]}, "unreadable": []}).encode()
+    declared: dict[str, CvssPublisher] = {}
+    cache, publication = AdvisoryCvssCache(lambda: declared), uuid4()
+    before = cache.parse(publication, lambda: raw)
+    assert before is not None and before.unreadable == ("rh-cve-documents",)
+    declared["rh-cve"] = VENDOR  # the feeds register after the store first opened
+    after = cache.parse(publication, lambda: raw)
+    assert after is not None and after.unreadable == ()
+    (stated,) = after.scores[UUID(advisory)]
+    assert (stated.source, stated.publisher) == (CvssSource.VENDOR, VENDOR)

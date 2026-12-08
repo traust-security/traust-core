@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import pydantic
 import yaml
 
+from traust_core.v1 import contracts
 from traust_core.v1.context.redaction import yaml_cause, yaml_where
 from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.cvss import CvssPublisher
@@ -86,8 +87,18 @@ class _License(_Strict):
 class _Publisher(_Strict):
     """The vendor a source's CVE-wide CVSS records are published by, as CSAF names one."""
 
-    name: str
+    name: str = pydantic.Field(min_length=1)
     namespace: str
+
+    @pydantic.field_validator("namespace")
+    @classmethod
+    def _absolute(cls, value: str) -> str:
+        # checked here, so a refusal goes through the loader's redaction like any other field
+        if not contracts.is_view_value(
+            "finding-records", "cvss_publisher", {"name": "x", "namespace": value}
+        ):
+            raise ValueError("publisher.namespace is not an absolute URI")
+        return value
 
 
 class _Source(_Strict):
@@ -353,15 +364,8 @@ def load_feed_sources(
         )
         if post and probe is not None and (probe.identifier is None or probe.ecosystem is None):
             raise ConfigError(f"feeds registry {path}: {name} probes a package and an ecosystem")
-        try:
-            publisher = (
-                None if source.publisher is None else CvssPublisher(**source.publisher.model_dump())
-            )
-        except pydantic.ValidationError as e:
-            raise ConfigError(
-                f"feeds registry {path}: {name}'s publisher needs a name and an absolute "
-                "namespace URL"
-            ) from e
+        declared = source.publisher
+        publisher = None if declared is None else CvssPublisher(**declared.model_dump())
         found.append(
             FeedSource(
                 name,

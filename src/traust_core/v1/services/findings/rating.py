@@ -285,9 +285,9 @@ class RatingPolicy:
         authority = (
             chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
         )
-        base = authority.vector if authority is not None else None
-        if base is None and occurrence is not None:
-            base = occurrence.cvss_vector
+        base = challenged.published_base(
+            chosen, occurrence.cvss_vector if occurrence is not None else None
+        )
         # an Environmental challenge is over an advisory's published Base vector: the
         # authority's, else (no authority statement kept) the report's copy of it. `advisory`:
         # whether the finding names one; unknown to a caller, an authority statement says so

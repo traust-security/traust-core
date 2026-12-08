@@ -419,6 +419,12 @@ either way):
 - **Ties.** Two scores from the same source and version: the higher one.
 - **Conflict.** `conflicting` compares the eligible statements only, and tells vendors apart by
   their publisher's namespace: one vendor's two scores for two products are no conflict.
+- **CSAF documents.** `csaf_scores` reads CSAF 2.0 `scores` (3.x) and CSAF 2.1 `metrics`
+  (3.x and 4.0). A score listing no product, a malformed publisher (its namespace must be an
+  absolute URI) or relationship, an undefined reference, a cycle, or an in-scope purl or CPE
+  outside the contract's patterns makes the document unreadable; refusals name the CVE asked
+  for, never the document's own strings. An id defined twice keeps what its definitions agree
+  on (the purl's common identity), whatever their order. Each product is resolved once.
 - **A stored build from before `vendor`.** The `advisory-cvss` build reads a statement's old
   `red-hat` source as `vendor`, named by the publisher its document source declares; with none
   declared it is left out and the build reads stale (`unreadable`) until the next rebuild. Data
@@ -453,7 +459,10 @@ either way):
 scan's `finding.dependency` block (contracts `0009`): `finding.package_id` (the one `package` row
 for its ecosystem and canonical name, added when none exists), `finding.purl` (the stated purl,
 canonical and version-less; one that doesn't parse or names another package is refused) and
-`finding.fork` (`dependency.fork`). The exposure identity includes the marker, so a fork and an
+`finding.fork` (`dependency.fork`; absent means an import). The package is recorded whether or not
+the advisory is stored, when the block names its ecosystem (or the stored advisory settles it). A
+later filing of the finding fills in a package or purl the first didn't state, never replacing
+one. An impact analysis files the import; a report's fork of the package stays its own finding. The exposure identity includes the marker, so a fork and an
 import of one package hit by one advisory are two findings; an import keeps the identity it had
 before. The finding views and the REST `Finding` leave the three columns out (the contracts views
 don't carry them); a prepared triage item carries the marker as `TriageItem.fork`.
@@ -480,7 +489,8 @@ in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per di
   refresh is the same manifest, so it is one artifact however many days it is confirmed.
 - **A failed fetch keeps the last document.** Its entry carries over from the previous manifest
   (`DocumentRefresh.carried`) while the store still holds it; a failed identifier with nothing to
-  carry has no entry. Every failure is logged and reported in `DocumentRefresh.failed`.
+  carry has no entry. Every failure is logged and reported in `DocumentRefresh.failed`. A `vex`
+  document the source answers 404 for is withdrawn, never carried: it drops out.
 - **An outage writes nothing.** When no document was fetched at all, the refresh raises
   `ServiceError` and the last snapshot stays the latest. An unreadable last manifest stops the
   refresh too: carrying forward needs it, so a person acts.

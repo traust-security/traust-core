@@ -334,3 +334,17 @@ def test_a_conflict_counts_only_the_statements_eligible_for_the_finding() -> Non
     assert not conflicting(medium_elsewhere.eligible)  # the vendor's medium scores other products
     gadget = effective([nist, *_vex()], GADGET)
     assert conflicting(gadget.eligible)  # its own product's medium against NIST's critical
+
+
+def test_a_case_insensitive_purl_type_matches_its_packages_spelling() -> None:
+    """packageurl spells `github` purls lower case; the actions ecosystem keeps the case."""
+    action = FindingPackage(ecosystem="actions", name="Example-Org/setup-widget")
+    assert covers(_scope(("a", "pkg:github/example-org/setup-widget", None)), action)
+
+
+def test_a_package_outside_the_ecosystem_vocabulary_never_matches() -> None:
+    """A stored package's ecosystem is free text (an SBOM's); one no purl type names can't
+    match, so the normal order applies rather than a guessed vendor score."""
+    stray = FindingPackage(ecosystem="NPM", name="example-widget")
+    assert not covers(_scope(("w", "pkg:npm/example-widget", None)), stray)
+    assert effective(_vex(), stray).chosen is None

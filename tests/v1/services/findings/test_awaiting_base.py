@@ -155,3 +155,43 @@ def test_a_stored_challenge_waits_while_the_base_is_gone_and_applies_when_it_ret
     returned = _shown(engine, finding_id, back)
     assert returned.cvss.challenge.status == "awaiting_signoff"  # type: ignore[attr-defined]
     assert returned.effective_severity == Severity.CRITICAL  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "unreadable",
+    ["AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "CVSS:3.1/AV:N/XX:Y", "CVSS:9.9/AV:N"],
+)
+def test_a_report_vector_the_calculator_cant_read_is_no_base(unreadable: str) -> None:
+    state = RATING.challenge_state(occurrence(unreadable), folded(LOCAL), None, advisory=True)
+    assert state is not None and state.status == challenged.AWAITING_BASE
+    assert challenged.published_base(None, unreadable) is None
+    assert challenged.published_base(None, NVD) == NVD
+    assert challenged.published_base(authority(), unreadable) == authority().vector
+
+
+def test_restamping_with_an_unreadable_report_vector_and_no_authority_records_nothing(
+    engine: Engine,
+) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        advisory = seed.advisory()
+        reported = seed.assessment()
+        finding = seed.finding(
+            advisory_id=advisory.id,
+            advisory_match="confirmed",
+            fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest(),
+        )
+        seed.occurrence(finding, reported, cvss_vector="AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+        seed.decision(
+            finding,
+            assessment_id=reported.id,
+            challenged_cvss_vector=LOCAL,
+            evidence_grade="E1",
+            actor=None,
+        )
+        uow.commit()
+    gone = _reader({})
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert state_history.reapply(uow, RATING, finding.id, gone) is None  # type: ignore[arg-type]
+    waiting = _shown(engine, finding.id, gone)
+    assert waiting.cvss.challenge.status == "awaiting_base"  # type: ignore[attr-defined]

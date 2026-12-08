@@ -128,15 +128,16 @@ def _same_package(purl: str, package: FindingPackage) -> bool:
             return False
         agreed = dict(own.qualifiers)
         stated = dict(product.qualifiers)
-        return product.package_id == own.package_id and all(
+        return product.package_id.casefold() == own.package_id.casefold() and all(
             agreed[key] == value for key, value in stated.items() if key in agreed
         )
     ecosystem = product.ecosystem
+    # casefolded: a purl type that is case-insensitive (`github`) is spelled lower case
     return (
         ecosystem is not None
         and ecosystem not in _NAMESPACED
         and ecosystem.value == package.ecosystem
-        and product.package_id == package.name
+        and product.package_id.casefold() == package.name.casefold()
     )
 
 

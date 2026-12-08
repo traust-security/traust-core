@@ -715,3 +715,40 @@ def test_finding_census_counts_group_per_repository(seed: Seed) -> None:
     found = u.findings.census_counts_for_repositories([repo.id, other.id, repo.id])
     assert sorted(found) == sorted([(other.id, 1), (repo.id, 3)])
     assert u.findings.census_counts_for_repositories([]) == []
+
+
+def test_a_finding_saves_and_reads_its_package_facts(seed: Seed) -> None:
+    """Contracts 0009's columns: off the finding's serialized form, but saved and read back."""
+    u = seed.uow
+    package = seed.package(ecosystem="npm", name="example-widget")
+    fork = seed.finding(package_id=package.id, purl="pkg:npm/example-widget", fork=True)
+    plain = seed.finding()
+    got = u.findings.get(fork.id)
+    assert (got.package_id, got.purl, got.fork) == (package.id, "pkg:npm/example-widget", True)
+    assert (u.findings.get(plain.id).package_id, u.findings.get(plain.id).fork) == (None, False)
+    assert "fork" not in got.model_dump() and "package_id" not in got.model_dump(mode="json")
+    rows = {row[0]: row[6:] for row in u.findings.census_for_repositories([fork.repository_id])}
+    assert rows[fork.id] == (package.id, "pkg:npm/example-widget")
+
+
+def test_record_package_fills_only_what_a_finding_lacks(seed: Seed) -> None:
+    u = seed.uow
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    other = seed.package(ecosystem="rpm", name="example-other")
+    bare = seed.finding()
+    named = seed.finding(package_id=package.id)
+    stated = seed.finding(package_id=package.id, purl="pkg:rpm/example/example-lib")
+    apart()
+    u.findings.record_package(bare.id, package.id, None)
+    u.findings.record_package(named.id, package.id, "pkg:rpm/example/example-lib")
+    u.findings.record_package(named.id, other.id, "pkg:rpm/example/example-other")  # not its own
+    u.findings.record_package(stated.id, package.id, "pkg:rpm/other-distro/example-lib")
+    got = {f.id: f for f in u.findings.list_by_ids([bare.id, named.id, stated.id])}
+    assert (got[bare.id].package_id, got[bare.id].purl) == (package.id, None)
+    assert (got[named.id].package_id, got[named.id].purl) == (
+        package.id,
+        "pkg:rpm/example/example-lib",
+    )
+    assert got[stated.id].purl == "pkg:rpm/example/example-lib"  # never replaced
+    assert got[stated.id].updated_at == stated.updated_at  # an unchanged row isn't touched
+    assert got[named.id].updated_at > named.updated_at  # a filled one is stamped

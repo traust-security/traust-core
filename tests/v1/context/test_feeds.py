@@ -850,3 +850,16 @@ def test_the_shipped_vendor_cve_source_names_its_publisher() -> None:
     named = {s.name: s.publisher for s in sources if s.publisher is not None}
     assert set(named) == {"rh-cve"}
     assert named["rh-cve"].namespace.startswith("https://")
+
+
+def test_a_malformed_publisher_value_is_never_echoed(tmp_path: Path) -> None:
+    planted = "https://vendor.example/%zz-PLANTED-SECRET"
+    text = SOURCES.replace(
+        "    probe: {ident: none}\n",
+        f"    probe: {{ident: none}}\n    publisher: {{name: x, namespace: '{planted}'}}\n",
+        1,
+    )
+    with pytest.raises(ConfigError) as refused:
+        _sources(tmp_path, text, {})
+    shown = "".join(traceback.format_exception(refused.value))
+    assert "PLANTED" not in shown and "namespace" in str(refused.value)

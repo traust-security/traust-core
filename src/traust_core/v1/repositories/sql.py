@@ -136,6 +136,11 @@ class _DbNow(sa.FunctionElement[datetime]):
     inherit_cache = True
 
 
+def db_now() -> _DbNow:
+    """The database's own clock as a column value: an `updated_at` no touch trigger stamps."""
+    return _DbNow()
+
+
 @compiles(_DbNow, "postgresql")
 def _postgres_now(element: Any, compiler: Any, **kw: Any) -> str:
     return "statement_timestamp()"
