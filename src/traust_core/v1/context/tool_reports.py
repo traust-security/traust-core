@@ -421,15 +421,20 @@ def osv_cache_dirs(env: Mapping[str, str], platform: str = sys.platform) -> Cach
     """osv-scanner's offline database directories under `env`: its own variable alone; else Go's
     os.UserCacheDir (a relative XDG_CACHE_HOME or no HOME errors there), then os.TempDir."""
     if root := env.get("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"):
-        return CacheDirs(root, None)
+        return CacheDirs(_spelled(root), None)
     home, xdg = env.get("HOME"), env.get("XDG_CACHE_HOME")
     if platform == "darwin":
-        user = f"{home}/Library/Caches" if home else None
+        user = f"{home.rstrip('/')}/Library/Caches" if home else None
     elif xdg:
-        user = xdg if Path(xdg).is_absolute() else None
+        user = _spelled(xdg) if Path(xdg).is_absolute() else None
     else:
-        user = f"{home}/.cache" if home else None
-    return CacheDirs(user, env.get("TMPDIR") or "/tmp")
+        user = f"{home.rstrip('/')}/.cache" if home else None
+    return CacheDirs(user, _spelled(env.get("TMPDIR") or "/tmp"))
+
+
+def _spelled(directory: str) -> str:
+    # one spelling per location: a trailing separator moves nothing (no `..` folding: symlinks)
+    return directory.rstrip("/") or "/"
 
 
 def osv_cache_variables_needed(

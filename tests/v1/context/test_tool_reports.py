@@ -925,6 +925,9 @@ def test_a_dropped_tmpdir_is_refused_while_the_cache_is_implicit_whatever_it_hol
         ({"XDG_CACHE_HOME": "/x", "HOME": "/h"}, "darwin", ("/h/Library/Caches", "/tmp")),
         ({"TMPDIR": "/t"}, "darwin", (None, "/t")),
         ({}, "linux", (None, "/tmp")),
+        ({"HOME": "/h/", "TMPDIR": "/tmp/"}, "linux", ("/h/.cache", "/tmp")),
+        ({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "/db/"}, "linux", ("/db", None)),
+        ({"XDG_CACHE_HOME": "/x//", "TMPDIR": "/"}, "linux", ("/x", "/")),
     ],
 )
 def test_the_cache_dirs_follow_osv_scanners_own_resolution(
@@ -954,6 +957,9 @@ def test_the_cache_dirs_follow_osv_scanners_own_resolution(
             ("TMPDIR",),
         ),
         ({"HOME": "/h", "TMPDIR": "/t"}, ("PATH", "HOME"), "darwin", ("TMPDIR",)),
+        # TMPDIR=/tmp/ is the default /tmp: dropping it moves nothing
+        ({"HOME": "/h", "TMPDIR": "/tmp/"}, ("PATH", "HOME"), "linux", ()),
+        ({"HOME": "/h", "TMPDIR": "/tmp/"}, ("PATH", "HOME"), "darwin", ()),
     ],
 )
 def test_the_refusal_names_the_fewest_variables_that_restore_the_database(
@@ -1203,3 +1209,19 @@ def test_air_gapped_config_validates_opengrep_rules_offline(tmp_path: Path, bind
         30,
     )
     assert swept.error is None
+
+
+def test_dropping_a_tmpdir_spelled_as_the_default_launches_both_offline_scans(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_env(monkeypatch, tmp_path, {"HOME": "home"})
+    monkeypatch.setenv("TMPDIR", "/tmp/")
+    launched = tmp_path / "launched"
+    launch_marking_fake(bindir, launched)
+    ctx = keep_env_context(tmp_path, ("PATH", "HOME"))
+    for body in (
+        reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60),
+        reports.osv_sbom_report(ctx, syft(tmp_path), scanner="osv-scanner", timeout=60),
+    ):
+        assert body["provenance"]["status"] == "complete"
+    assert launched.exists()
