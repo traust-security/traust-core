@@ -19,6 +19,7 @@ from traust_core.v1.models.artifacts import AdapterResultArtifact
 from traust_core.v1.models.dependencies import (
     AdvisoryIdentifier,
     AdvisoryRecord,
+    FailureReason,
     MatchLead,
     MatchScanner,
     Package,
@@ -806,7 +807,11 @@ def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLe
     as scanner matches: a locked or SBOM-read version is a match; a declared floor, a deps.dev
     resolution or an unreadable candidate is a `dependency_audit` lead, never dropped (D7). A
     run that scanned nothing (`status: failed`) is refused: its empty list is a coverage gap."""
-    _refuse_unscanned(doc)
+    if (failure := scan_failure(doc)) is not None:
+        raise ValidationError(
+            f"OSV pre-scan output: the run did not scan (failed: {failure}), so its empty "
+            "candidates are not a clean scan; record a coverage gap instead"
+        )
     return split_candidates(
         [
             scanner_candidate(
@@ -823,21 +828,19 @@ def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLe
     )
 
 
-# the failure reasons the OSV runs write; any other value is never echoed into an error
-_FAILURE_REASONS = frozenset({"error", "quota-deferred", "unreachable", "coverage_unknown"})
+_FAILURE_REASONS = frozenset(FailureReason)
 
 
-def _refuse_unscanned(doc: ScanOutput) -> None:
-    """Core's body states its run in `provenance`; `traust adapters osv` writes it as `metadata`."""
+def scan_failure(doc: ScanOutput) -> FailureReason | None:
+    """Why the run didn't scan, when its `provenance` (Core's body) or `metadata` (`traust
+    adapters osv`'s) says `failed`; a reason it doesn't name is `unknown`, never echoed."""
     if not isinstance(doc, Mapping):
-        return
+        return None
     for key in ("provenance", "metadata"):
         run = doc.get(key)
         if isinstance(run, Mapping) and run.get("status") == "failed":
             failure = run.get("failure")
             why = failure.get("status") if isinstance(failure, Mapping) else None
-            reason = why if isinstance(why, str) and why in _FAILURE_REASONS else "unknown"
-            raise ValidationError(
-                f"OSV pre-scan output: the run did not scan (failed: {reason}), so its "
-                "empty candidates are not a clean scan; record a coverage gap instead"
-            )
+            known = isinstance(why, str) and why in _FAILURE_REASONS
+            return FailureReason(why) if known else FailureReason.UNKNOWN
+    return None

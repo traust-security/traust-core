@@ -1179,6 +1179,15 @@ def scanner_candidate(
     )
 
 
+class ScannerGap(Model):
+    """A scanner input whose run didn't scan (its document says `failed`): what it would have
+    matched is unknown, never none (D7). `gap` is D11's name; `failure` the run's own reason."""
+
+    scanner: MatchScanner
+    gap: ImpactState
+    failure: FailureReason
+
+
 def split_candidates(
     found: Sequence[ScannerMatch | MatchLead],
 ) -> tuple[list[ScannerMatch], list[MatchLead]]:
@@ -1240,8 +1249,9 @@ class MatchAdjudication(Model):
 
 class MatchAdjudications(Model):
     """A commit's scanner matches adjudicated against its impact rows, plus the leads that are
-    not matches yet."""
+    not matches yet and the scanner inputs that didn't scan (`coverage_gaps`)."""
 
     repository_ref_id: UUID
     results: tuple[MatchAdjudication, ...]
     leads: tuple[MatchLead, ...] = ()
+    coverage_gaps: tuple[ScannerGap, ...] = ()
