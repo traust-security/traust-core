@@ -42,7 +42,9 @@ from traust_core.v1.models.below_range import advisory_ids
 from traust_core.v1.models.common import Page, PageRequest, Provenance, TimeBucket
 from traust_core.v1.models.cvss import (
     AdvisoryCvss,
+    CvssPublisher,
     CvssScore,
+    csaf_scores,
     cve_list_scores,
     nvd_scores,
     osv_scores,
@@ -209,15 +211,33 @@ if TYPE_CHECKING:
 
 FEED_ARTIFACT_KIND = "feed"
 # the per-identifier sources an advisory's names are kept from, and which names each takes
-_ADVISORY_DOCUMENT_SOURCES = {"cve-list": "cve", "nvd": "cve", "rh-cve": "cve", "ghsa": "ghsa"}
-_SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
-    "cve-list": cve_list_scores,
-    "nvd": nvd_scores,
-    "rh-cve": rh_cve_scores,
-    "ghsa": osv_scores,
+_ADVISORY_DOCUMENT_SOURCES = {
+    "cve-list": "cve",
+    "nvd": "cve",
+    "rh-cve": "cve",
+    "vex": "cve",
+    "ghsa": "ghsa",
+}
+# each source's scores from a kept document: (bytes, the identifier asked for, when it was
+# fetched, the publisher its feed declares)
+_Parse = Callable[[bytes, str, datetime | None, CvssPublisher | None], tuple[CvssScore, ...]]
+_SCORES_OF: dict[str, _Parse] = {
+    "cve-list": lambda raw, _, at, __: cve_list_scores(raw, acquired_at=at),
+    "nvd": lambda raw, _, at, __: nvd_scores(raw, acquired_at=at),
+    "rh-cve": lambda raw, _, at, by: rh_cve_scores(raw, acquired_at=at, publisher=by),
+    "vex": lambda raw, cve, at, _: csaf_scores(raw, cve, acquired_at=at),
+    "ghsa": lambda raw, _, at, __: osv_scores(raw, acquired_at=at),
 }
 # the record name each source's parser gives its scores' `document` (`osv:` for GHSA records)
-_DOCUMENT_PREFIX = {"cve-list": "cve-list", "nvd": "nvd", "rh-cve": "rh-cve", "ghsa": "osv"}
+_DOCUMENT_PREFIX = {
+    "cve-list": "cve-list",
+    "nvd": "nvd",
+    "rh-cve": "rh-cve",
+    "vex": "csaf",
+    "ghsa": "osv",
+}
+# a document that may state several records, read for the one asked for (a CSAF document)
+_MANY_RECORDS = frozenset({"csaf"})
 _REFRESH_DOCUMENTS = "refresh the advisory documents (refresh_advisory_documents)"
 # the daily ranked build of every authority's scores the views read (`refresh_advisory_cvss`)
 ADVISORY_CVSS_FEED = "advisory-cvss"
@@ -432,7 +452,8 @@ class ExposureService:
         self._checkout = checkout
         self._ops = ops
         self._finding_service = findings
-        self._advisory_cvss = AdvisoryCvssReader(objects, advisory_cvss or AdvisoryCvssCache())
+        cache = advisory_cvss or AdvisoryCvssCache(lambda: vendor_publishers(self._feed_sources))
+        self._advisory_cvss = AdvisoryCvssReader(objects, cache)
 
     def refresh_feeds(
         self, feeds: Sequence[FeedName] | None = None, run_order_id: UUID | None = None
@@ -1633,8 +1654,9 @@ class ExposureService:
         self, run_order_id: UUID | None = None
     ) -> list[AdvisoryDocumentsRefresh]:
         """Keep the documents for every advisory a finding names, from each registered source:
-        CVE ids to the CVE List, NVD and Red Hat, GHSA ids to `ghsa`. A failed source keeps its
-        last manifest and says why (`ok` false); when every source asked fails, it raises."""
+        CVE ids to the CVE List, NVD and the vendor sources, GHSA ids to `ghsa`. A failed source
+        keeps its last manifest and says why (`ok` false); when every source asked fails, it
+        raises."""
         linked = self._names_of(self._findings.linked_advisory_ids())
         names = list(linked.values())
         cves = sorted({c for n in names for c in n.cves})
@@ -1786,12 +1808,15 @@ class ExposureService:
         """The scores a kept document states: its bytes checked against the manifest's digest,
         every score from the record asked for (a source can answer with another one)."""
         raw = self._objects.read(_document_object(source, entry.digest), entry.digest)
-        named = record_ids(_DOCUMENT_PREFIX[source], raw)
+        kind = _DOCUMENT_PREFIX[source]
+        named = record_ids(kind, raw)
         if not named:  # an NVD reply with no vulnerability: the record asked for isn't in it
             raise ValidationError(f"{source}: {identifier}: the document names no record")
-        if any(i.casefold() != identifier.casefold() for i in named):
+        names = {i.casefold() for i in named}
+        if identifier.casefold() not in names or (kind not in _MANY_RECORDS and len(names) > 1):
             raise ValidationError(f"{source}: {identifier}: the document is {', '.join(named)}'s")
-        return _SCORES_OF[source](raw, acquired_at=entry.acquired_at)
+        publisher = self._feed_sources.get(source).publisher
+        return _SCORES_OF[source](raw, identifier, entry.acquired_at, publisher)
 
     def advisories_for(self, finding_id: UUID) -> list[Advisory]:
         """The advisory a finding is about, canonical first, then every alias (CVE, GHSA, OSV
@@ -3697,13 +3722,25 @@ class AdvisoryCvssRead(Model):
     unreadable: bool = False
 
 
+def vendor_publishers(sources: ProviderRegistry[FeedSource]) -> dict[str, CvssPublisher]:
+    """The publisher each registered vendor source declares, by its scores' document kind: what
+    names a vendor statement a build stored before the `vendor` source was."""
+    return {
+        _DOCUMENT_PREFIX[name]: publisher
+        for name in sources.names()
+        if name in _DOCUMENT_PREFIX and (publisher := sources.get(name).publisher) is not None
+    }
+
+
 class AdvisoryCvssCache:
     """The latest advisory CVSS build, parsed once per publication (its snapshot): the Context
-    owns it, so it outlives per-request services. An unreadable one is kept until the next."""
+    owns it, so it outlives per-request services. An unreadable one is kept until the next.
+    `publishers`: the declared vendor publishers an older build's vendor statements take."""
 
-    def __init__(self) -> None:
+    def __init__(self, publishers: Callable[[], Mapping[str, CvssPublisher]] = dict) -> None:
         self._lock = threading.Lock()
         self._by_publication: tuple[UUID, AdvisoryCvss | None] | None = None
+        self._publishers = publishers
 
     def parse(self, publication_id: UUID, read: Callable[[], bytes]) -> AdvisoryCvss | None:
         """A store failure (`RepositoryError`) reads as no build and is never kept: the next
@@ -3728,7 +3765,7 @@ class AdvisoryCvssCache:
             try:
                 if raw is None:
                     raise lost
-                parsed: AdvisoryCvss | None = AdvisoryCvss.from_bytes(raw)
+                parsed: AdvisoryCvss | None = AdvisoryCvss.from_bytes(raw, self._publishers())
             except (ValidationError, NotFoundError, IntegrityError) as e:
                 log.error(
                     "advisory CVSS build %s is unreadable (%s); no authority scores until the next",

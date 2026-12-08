@@ -482,12 +482,16 @@ class RiskRating(Model):
 
 
 class ExposureKey(Model):
-    """A finding a known advisory reaches is identified by (repository, advisory, package)."""
+    """A finding a known advisory reaches is identified by (repository, advisory, package), and
+    whether the package is forked or vendored code (`fork`): its fix differs from an import's.
+    `purl`: the package URL the filing states, never part of the identity."""
 
     advisory_id: UUID
     advisory: str
     ecosystem: str
     package: str
+    fork: bool = False
+    purl: str | None = None
 
 
 def _owasp_llm(entry: SchemaView) -> tuple[OwaspLlmCategory, ...]:
@@ -718,6 +722,10 @@ class Finding(Entity):
     fingerprint: str
     kind: FindingKind | str | None = Field(default=None, union_mode="left_to_right")
     title: str
+    # the package it is filed against (contracts 0009); no finding view carries them
+    package_id: UUID | None = Field(default=None, exclude=True)
+    purl: str | None = Field(default=None, exclude=True)
+    fork: bool = Field(default=False, exclude=True)
 
 
 # A report's claims can't change after the fact: occurrence and location rows are append-only and
@@ -816,6 +824,11 @@ class Decision(AppendOnly):
     folded_proven: bool | None = Field(default=None, exclude=True)
     folded_unverified: bool | None = Field(default=None, exclude=True)
     folded_policy_version: str | None = Field(default=None, exclude=True)
+
+
+# (id, repository_id, kind, title, created_at, advisory_id, package_id, purl): a finding's
+# census columns, read without a model per row
+CensusFinding = tuple[UUID, UUID, str | None, str, datetime, UUID | None, UUID | None, str | None]
 
 
 class CensusDecision(NamedTuple):
@@ -1484,14 +1497,14 @@ class SeverityBasis(StrEnum):
 
 class CvssChallenge(Model):
     """An admitted challenged vector as consumers render it (contracts `cvss_challenge`): the
-    calculator's score and band, whether it applies or awaits a countersign (D17), and what a
-    re-application dropped (D18)."""
+    calculator's score and band, whether it applies, awaits a countersign (D17) or awaits a
+    published Base (D2), and what a re-application dropped (D18)."""
 
     vector: str
     score: Decimal | None
     severity: Severity
     basis: SeverityBasis
-    status: Literal["applied", "awaiting_signoff"]
+    status: Literal["applied", "awaiting_signoff", "awaiting_base"]
     decision_id: UUID | None
     dropped: tuple[DroppedMetric, ...] = ()
 
@@ -1717,6 +1730,8 @@ class TriageItem(Model):
     """One reported finding to judge: the finding, how this assessment reported it, and where."""
 
     finding: Finding
+    # the finding's dependency is forked or vendored code, not an imported package
+    fork: bool = False
     occurrence: Occurrence
     locations: tuple[Location, ...] = ()
     precedents: tuple[Precedent, ...] = ()

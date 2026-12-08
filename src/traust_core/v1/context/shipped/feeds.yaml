@@ -118,6 +118,11 @@ sources:
     # The per-CVE record, with the CVSS 3 vector the list's projection drops.
     doc_url_template: https://access.redhat.com/hydra/rest/securitydata/cve/{ident_upper}.json
     ident: cve
+    # The vendor its CVE-wide CVSS records are published by, named as its CSAF documents
+    # name themselves (`document.publisher`), so both are one vendor.
+    publisher:
+      name: Red Hat Product Security
+      namespace: https://www.redhat.com
     probe:
       ident: none
     consumers:
@@ -158,6 +163,7 @@ sources:
       ident: CVE-2021-44228
     consumers:
       - traust impact document (traust-core ExposureService.source_document)
+      - traust-core ExposureService.refresh_documents (vendor CVSS per product, per CVE)
       - harnessing/4-triage/triage
     license:
       id: CC-BY-4.0

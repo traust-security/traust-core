@@ -540,6 +540,7 @@ class FindingDecisions:
             items=tuple(
                 TriageItem(
                     finding=findings[o.finding_id],
+                    fork=findings[o.finding_id].fork,
                     occurrence=o,
                     locations=tuple(where[o.id]),
                     precedents=tuple(precedents.get(o.finding_id, ())),

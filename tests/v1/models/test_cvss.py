@@ -1,4 +1,4 @@
-"""CVSS from every advisory source, ranked: NIST > GHSA > CNA > ADP > Red Hat > scanner."""
+"""CVSS from every advisory source, ranked: NIST > GHSA > CNA > ADP > vendor > scanner."""
 
 from __future__ import annotations
 
@@ -12,6 +12,9 @@ import pytest
 
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.cvss import (
+    AdvisoryCvss,
+    CvssProductScope,
+    CvssPublisher,
     CvssScore,
     CvssSource,
     csaf_scores,
@@ -20,6 +23,7 @@ from traust_core.v1.models.cvss import (
     distinct,
     nvd_scores,
     osv_scores,
+    record_ids,
     rh_cve_scores,
     score_of,
 )
@@ -48,8 +52,13 @@ def parse_osv(doc: Any) -> tuple[CvssScore, ...]:
     return osv_scores(json.dumps(doc).encode())
 
 
+# a fictional vendor, as its feed declares it (`feeds.yaml` `publisher`)
+VENDOR = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
+EXAMPLE_VEX = "csaf-example-vendor-CVE-2099-0101.json"
+
+
 def parse_rh_cve(doc: Any) -> tuple[CvssScore, ...]:
-    return rh_cve_scores(json.dumps(doc).encode())
+    return rh_cve_scores(json.dumps(doc).encode(), publisher=VENDOR)
 
 
 def parse_cve_list(doc: Any) -> tuple[CvssScore, ...]:
@@ -157,14 +166,140 @@ def test_a_cve_list_block_and_its_version_must_agree() -> None:
     assert parse_cve_list(_cve_list(**stated_wrong)) == ()
 
 
-def test_red_hats_two_documents() -> None:
-    assert _by(parse_rh_cve(_doc("rhcve-CVE-2021-44228.json"))) == {
-        ("red-hat", "3.1", Decimal("9.8"))
+def test_a_vendor_cve_record_is_the_vendor_source_named_by_its_feeds_publisher() -> None:
+    (score,) = parse_rh_cve(_doc("rhcve-CVE-2021-44228.json"))
+    assert (score.source, score.version, score.score) == (CvssSource.VENDOR, "3.1", Decimal("9.8"))
+    assert (score.publisher, score.scored_by, score.product_scope) == (VENDOR, VENDOR.name, None)
+
+
+def test_a_vendor_cve_record_whose_feed_declares_no_publisher_is_refused() -> None:
+    raw = _raw("rhcve-CVE-2021-44228.json")
+    with pytest.raises(ValidationError, match="declares no publisher"):
+        rh_cve_scores(raw)
+    assert rh_cve_scores(json.dumps({"name": "CVE-2099-1"}).encode()) == ()  # nothing to name
+
+
+def test_a_vex_documents_scores_keep_their_publisher_and_products() -> None:
+    scores = csaf_scores(_raw(EXAMPLE_VEX), "CVE-2099-0101")
+    by_score = {s.score: s for s in scores}
+    assert set(by_score) == {Decimal("9.8"), Decimal("4.7"), Decimal("4.4")}
+    publisher = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
+    assert {(s.source, s.publisher, s.document) for s in scores} == {
+        (CvssSource.VENDOR, publisher, "csaf:CVE-2099-0101")
     }
-    assert _by(parse_csaf(_doc("csaf-cve-2021-44228.json"), "CVE-2021-44228")) == {
-        ("red-hat", "3.1", Decimal("9.8"))
-    }
-    assert parse_csaf(_doc("csaf-cve-2021-44228.json"), "CVE-2099-0001") == ()
+    scope = by_score[Decimal("9.8")].product_scope
+    assert scope is not None and scope.scored == ("EXP-1:example-widget",)
+    # the scored relationship, and both of its ends with their identifiers
+    assert scope.products["example-widget"].purl == "pkg:npm/example-widget"
+    assert scope.products["EXP-1"].cpe == "cpe:/o:example:platform:1"
+    link = scope.products["EXP-1:example-widget"].relationship
+    assert link is not None
+    assert (link.category, link.product_reference, link.relates_to_product_reference) == (
+        "default_component_of",
+        "example-widget",
+        "EXP-1",
+    )
+    assert set(scope.products) == {"EXP-1:example-widget", "example-widget", "EXP-1"}
+    assert csaf_scores(_raw(EXAMPLE_VEX), "CVE-2099-0001") == ()
+
+
+def test_a_vex_documents_two_scores_of_one_vector_for_two_products_are_both_kept() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    first, second = doc["vulnerabilities"][0]["scores"][:2]
+    second["cvss_v3"] = first["cvss_v3"]
+    scores = parse_csaf(doc, "CVE-2099-0101")
+    assert len([s for s in scores if s.score == Decimal("9.8")]) == 2  # one per product scope
+
+
+@pytest.mark.parametrize(
+    ("edit", "match"),
+    [
+        (lambda d: d["document"].pop("publisher"), "names no publisher"),
+        (lambda d: d["document"]["publisher"].update(namespace="vendor"), "publisher is malformed"),
+        (
+            lambda d: d["vulnerabilities"][0]["scores"][0].update(products=["EXP-9:missing"]),
+            "isn't in its product tree",
+        ),
+        (
+            lambda d: d["product_tree"]["relationships"][0].update(
+                product_reference="EXP-1:example-widget"
+            ),
+            "defined by itself",
+        ),
+        (
+            lambda d: d["product_tree"]["branches"][0]["branches"][1]["product"][
+                "product_identification_helper"
+            ].update(purl="pkg:npm/example widget"),
+            "cvss_purl is malformed",
+        ),
+        (
+            lambda d: d["product_tree"]["branches"][0]["branches"][0]["branches"][0]["product"][
+                "product_identification_helper"
+            ].update(cpe="cpe:not a cpe"),
+            "cvss_cpe is malformed",
+        ),
+    ],
+)
+def test_a_vex_document_csaf_would_refuse_scores_nothing(edit: Any, match: str) -> None:
+    doc = _doc(EXAMPLE_VEX)
+    edit(doc)
+    with pytest.raises(ValidationError, match=match):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+def test_a_product_defined_twice_keeps_its_first_definition() -> None:
+    """CSAF forbids it, but vendor documents define one id twice (a module build per stream)."""
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"]["full_product_names"] = [
+        {
+            "product_id": "example-widget",
+            "name": "example-widget again",
+            "product_identification_helper": {"purl": "pkg:npm/example-widget?stream=2"},
+        }
+    ]
+    scores = parse_csaf(doc, "CVE-2099-0101")
+    scope = next(s.product_scope for s in scores if s.score == Decimal("9.8"))
+    assert scope is not None
+    assert scope.products["example-widget"].purl == "pkg:npm/example-widget"
+
+
+def test_an_identifier_outside_the_scored_products_is_never_checked() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"]["full_product_names"] = [
+        {"product_id": "EXP-9", "product_identification_helper": {"cpe": "cpe:not a cpe"}}
+    ]
+    assert len(parse_csaf(doc, "CVE-2099-0101")) == 3
+
+
+def test_a_vex_score_listing_no_products_is_cve_wide() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["vulnerabilities"][0]["scores"] = [doc["vulnerabilities"][0]["scores"][0]]
+    doc["vulnerabilities"][0]["scores"][0].pop("products")
+    (score,) = parse_csaf(doc, "CVE-2099-0101")
+    assert score.product_scope is None and score.publisher is not None
+
+
+def test_a_csaf_document_names_every_cve_it_states() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["vulnerabilities"].append({"cve": "CVE-2099-0102"})
+    assert record_ids("csaf", json.dumps(doc).encode()) == ("CVE-2099-0101", "CVE-2099-0102")
+
+
+def test_only_a_vendor_names_a_publisher_and_only_a_vendor_is_scoped() -> None:
+    with pytest.raises(ValueError, match="names its publisher"):
+        score_of(CvssSource.VENDOR, V31, document="test")
+    with pytest.raises(ValueError, match="names its publisher"):
+        score_of(CvssSource.NIST, V31, document="test", publisher=VENDOR)
+    vex = csaf_scores(_raw(EXAMPLE_VEX), "CVE-2099-0101")[0]
+    with pytest.raises(ValueError, match="scoped to products"):
+        CvssScore.model_validate({**vex.model_dump(), "source": "adp", "publisher": None})
+
+
+def test_a_product_scope_names_every_product_it_references() -> None:
+    with pytest.raises(ValueError, match="doesn't define"):
+        CvssProductScope.model_validate({"scored": ["EXP-1:example-widget"], "products": {}})
+    with pytest.raises(ValueError, match="each scored product once"):
+        CvssProductScope.model_validate({"scored": ["a", "a"], "products": {"a": {}}})
 
 
 def test_every_document_together_ranks_nist_first_and_keeps_every_source() -> None:
@@ -172,18 +307,55 @@ def test_every_document_together_ranks_nist_first_and_keeps_every_source() -> No
         *parse_nvd(_doc("nvd-CVE-2021-44228.json")),
         *parse_osv(_doc("osv-GHSA-jfh8-c2jp-5v3q.json")),
         *parse_rh_cve(_doc("rhcve-CVE-2021-44228.json")),
-        *parse_csaf(_doc("csaf-cve-2021-44228.json"), "CVE-2021-44228"),
     ]
     result = effective(every)
     assert result.source is CvssSource.NIST
-    # every document's statement kept, in ranking order: Red Hat's two documents both survive
+    # every document's statement kept, in ranking order
     assert [(s.source, s.document) for s in result.scores] == [
         (CvssSource.NIST, "nvd:CVE-2021-44228"),
         (CvssSource.GHSA, "osv:GHSA-jfh8-c2jp-5v3q"),
         (CvssSource.ADP, "nvd:CVE-2021-44228"),
-        (CvssSource.RED_HAT, "rh-cve:CVE-2021-44228"),
-        (CvssSource.RED_HAT, "csaf:CVE-2021-44228"),
+        (CvssSource.VENDOR, "rh-cve:CVE-2021-44228"),
     ]
+
+
+def _legacy_build(source: str = "red-hat") -> bytes:
+    stated = {
+        "source": source,
+        "version": "3.1",
+        "vector": V31_CRIT,
+        "score": "9.8",
+        "document": "rh-cve:CVE-2099-0101",
+        "scored_by": "example",
+        "acquired_at": None,
+    }
+    nist = {**stated, "source": "nist", "document": "nvd:CVE-2099-0101", "scored_by": "nist"}
+    advisory = "00000000-0000-4000-8000-000000000001"
+    return json.dumps({"scores": {advisory: [nist, stated]}, "unreadable": []}).encode()
+
+
+def test_a_build_stored_before_the_vendor_source_reads_its_old_value_as_the_vendor() -> None:
+    build = AdvisoryCvss.from_bytes(_legacy_build(), {"rh-cve": VENDOR})
+    (scores,) = build.scores.values()
+    assert [(s.source, s.publisher) for s in scores] == [
+        (CvssSource.NIST, None),
+        (CvssSource.VENDOR, VENDOR),
+    ]
+    assert build.unreadable == ()
+
+
+def test_an_old_vendor_statement_no_feed_names_is_left_out_and_reads_stale() -> None:
+    build = AdvisoryCvss.from_bytes(_legacy_build())
+    (scores,) = build.scores.values()
+    assert [s.source for s in scores] == [CvssSource.NIST]
+    assert build.unreadable == ("rh-cve-documents",)  # the build status reads it stale
+
+
+def test_a_build_with_the_retired_value_elsewhere_is_still_refused() -> None:
+    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+        AdvisoryCvss.from_bytes(b"not json")
+    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+        AdvisoryCvss.from_bytes(_legacy_build("unknown-source"), {"rh-cve": VENDOR})
 
 
 # ---- precedence and ties --------------------------------------------------------------------

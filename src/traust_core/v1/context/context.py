@@ -192,6 +192,7 @@ from traust_core.v1.services.exposure import (
     AdvisoryCvssReader,
     ExposureService,
     StoredAdvisories,
+    vendor_publishers,
 )
 from traust_core.v1.services.findings import (
     FindingDecisions,
@@ -660,7 +661,7 @@ class Context:
     def advisory_cvss_cache(self) -> AdvisoryCvssCache:
         """The advisory CVSS build's parse, shared by every wired ExposureService: services are
         built per request, the parse is once per publication."""
-        return AdvisoryCvssCache()
+        return AdvisoryCvssCache(lambda: vendor_publishers(self.feed_sources))
 
     @cached_property
     def window_memo(self) -> WindowMemo:

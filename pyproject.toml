@@ -27,7 +27,7 @@ dependencies = [
     "tree-sitter-java==0.23.5",
     "tree-sitter-rust==0.24.2",
     "tree-sitter-ruby==0.23.1",
-    "traust-contracts @ git+https://github.com/traust-security/traust-contracts.git@bffa9c0ddd021eceb5a1cb23870626332df2be4c",
+    "traust-contracts @ git+https://github.com/traust-security/traust-contracts.git@6cfabefb90872cc6c95936aed5322307d05a946f",
     "traust-ledger @ git+https://github.com/traust-security/traust-ledger.git@95fd75ed9b7f548322f528f1fd99263ed6733960",
     "packageurl-python>=0.16",
 ]

@@ -1137,6 +1137,7 @@ class ContainerFindingsView:
             FindingFilter(repository_id=ref.repository_id, as_of=filter.as_of)
         )
         categories = set(filter.categories)
+        packages = self._findings.packages([v.finding for v in views if v.finding.advisory_id])
         rows = []
         for view in views:
             finding_id = view.finding.id
@@ -1156,6 +1157,7 @@ class ContainerFindingsView:
                 latest.cvss_score,
                 reported=True,
                 document=f"occurrence:{latest.id}",
+                package=packages.get(finding_id),
             )
             advisory = view.finding.advisory_id is not None
             label = self._rating.severity_label(

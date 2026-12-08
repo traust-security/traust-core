@@ -234,6 +234,7 @@ class FindingViewQuery:
             scored.cvss_score if scored is not None else None,
             reported=scored is not None,
             document=f"occurrence:{scored.id}" if scored is not None else "",
+            package=facts.packages.get(finding.id),
         )
         advisory = finding.advisory_id is not None
         label = self._rating.severity_label(scored, disposition, picked.chosen, advisory=advisory)

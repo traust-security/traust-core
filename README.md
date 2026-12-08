@@ -10,7 +10,7 @@ All modules live under `traust_core.v1` (see [Versioning](#versioning)).
 | **Errors** | `errors` | the exception hierarchy every layer raises (`ValidationError`, `NotFoundError`, …) | ad hoc exceptions |
 | **Models** | `models` | one model per contract table, grouped by section — `inventory`, `dependencies`, `assessment`, `findings`, `operations`, `ledger` (fields = columns) — next to that section's service types; `base` (`Model` strict, `Dto` tolerant, `Entity` with a database-generated UUIDv4 id, `AppendOnly` for tables that are never updated), `values` (`HttpsRepoUrl`, `GitSha`, `CveId`, `to_rfc3339` / `TimestampError`: the contracts' one RFC 3339 rule), `integrity` | dicts passed between scripts |
 | **Validation rules** | `models.validation` | `ValidationScope.permits(action, target, as_of=…)`, `ValidationPlan.requires_approval()`, `ValidationAttempt.soundness()` — pure scope, approval and refutation rules | duplicated harness scope and soundness rules |
-| **CVSS sources** | `models.cvss`, `services.findings.cvss`, `models.feed_documents`, `services.exposure` | the per-source documents kept daily (`exposure.refresh_documents`: one manifest snapshot per source, a failed fetch keeping the last document; `exposure.stored_document` reads one back, digest-checked); `exposure.advisory_names` is the batched door every advisory join goes through (canonical name plus aliases, CVEs split out), and `exposure.refresh_advisory_documents` keeps every linked advisory's documents, then ranks their scores into the daily `advisory-cvss` build that every finding view reads (`exposure.AdvisoryCvssReader`); each advisory source's CVSS from its stored document (`cve_list_scores`, `nvd_scores`, `osv_scores`, `rh_cve_scores`, `csaf_scores`, `scanner_score`; `score_of` refuses a malformed vector, a version that disagrees with it, a score outside 0–10 or one its vector doesn't compute; FIRST's 3.x and 4.0 formulas through the `cvss` library), and the one a finding shows: `effective(scores)` ranks NIST > GitHub-reviewed GHSA > CNA > ADP > Red Hat > scanner, takes a source's 3.1 before its 3.0, and a 4.0 score only when no source has a 3.x one (the highest-ranked 4.0 shown alongside) | `AdvisoryRecord.cvss_score`, which reads only one feed's 3.x vectors |
+| **CVSS sources** | `models.cvss`, `services.findings.cvss`, `models.feed_documents`, `services.exposure` | the per-source documents kept daily (`exposure.refresh_documents`: one manifest snapshot per source, a failed fetch keeping the last document; `exposure.stored_document` reads one back, digest-checked); `exposure.advisory_names` is the batched door every advisory join goes through (canonical name plus aliases, CVEs split out), and `exposure.refresh_advisory_documents` keeps every linked advisory's documents, then ranks their scores into the daily `advisory-cvss` build that every finding view reads (`exposure.AdvisoryCvssReader`); each advisory source's CVSS from its stored document (`cve_list_scores`, `nvd_scores`, `osv_scores`, `rh_cve_scores`, `csaf_scores`, `scanner_score`; `score_of` refuses a malformed vector, a version that disagrees with it, a score outside 0–10 or one its vector doesn't compute; FIRST's 3.x and 4.0 formulas through the `cvss` library), and the one a finding shows: `effective(scores, package)` takes a vendor's score scoped to a product that is the finding's own package first (the highest when several match), else ranks NIST > GitHub-reviewed GHSA > CNA > ADP > vendor > scanner among the statements scoped to no product, takes a source's 3.1 before its 3.0, and a 4.0 score only when no source has a 3.x one (the highest-ranked eligible 4.0 shown alongside) | `AdvisoryRecord.cvss_score`, which reads only one feed's 3.x vectors |
 | **Validation recording** | `services.validation`, `models.validation` | `record_order(doc, provenance, bindings, run_order_id, principal, lease_generation=…)` binds machine reports to a live order lease; trusted-local `record(doc, provenance, bindings)` and `evidence(artifact_id)` retain their existing semantics | re-running probes, interpreting source labels as database IDs |
 | **Artifacts** | `models.artifacts` | the `ArtifactDocument` base + `SchemaView` (fields from the installed schema, `doc.findings[0].verdict`, unknown names raise) and the named documents (`TriageArtifact`, `SecurityAuditArtifact`, …, `Verdict`, `Severity`) | `json.load` + `.get("key")` |
 | **Artifact publishing** | `services.artifact_publishing` | `ctx.artifact_publisher(specs).publish(name, raw)` or `.publish_artifact(artifact)`: exact gate → content-addressed objects → an artifact UUID on SQLite and Postgres; `get(artifact_id)` verifies the persisted digest; `list_for_assessment(id, kind=…)` reads metadata | writing `analysis-results` files by hand or optional indexing |
@@ -384,8 +384,24 @@ The remaining correctness changes are:
 
 An advisory-backed finding (a dependency, image or SBOM finding tied to a CVE or GHSA) can be
 scored by several sources. `models.cvss` reads each source's scores from its stored document,
-and `services.findings.cvss.effective` picks the one the finding shows. The first source in this
-order with a usable CVSS 3.x score wins:
+and `services.findings.cvss.effective` picks the one the finding shows (`reason: precedence`
+either way):
+
+1. **A vendor's own score for its own product (D2).** A vendor's CSAF VEX score is scoped to the
+   products it lists (`CvssScore.product_scope`: the scored product ids and every product their
+   relationships reach, each with its purl, CPE and relationship). It applies when a scored
+   product, or what it is a component of through `product_reference` (never the platform end),
+   has a package URL naming the finding's package (`FindingPackage`, from `finding.package_id`
+   and `finding.purl`): with the finding's purl, the same type, namespace, canonical name and the
+   identity qualifiers both state; without it, the same ecosystem and canonical name, except for
+   distribution packages (rpm, deb, apk), whose namespace names the distribution. Unversioned
+   purls match. With several matches, the highest matching vendor score, 3.x before 4.0. A CPE
+   names a platform and never matches a package; choosing among matches by the finding's
+   platform waits for Core to record one (`NEED(cvss-platform)`).
+2. **Otherwise the normal order,** among the statements scoped to no product: the first source
+   in this order with a usable CVSS 3.x score wins. A score scoped only to other products is kept
+   (`EffectiveCvss.scores`) but never selected; `EffectiveCvss.eligible` holds the statements
+   that could be.
 
 | Rank | Source (`CvssSource`) | Read from (`models.cvss`) | How it is recognised |
 |---|---|---|---|
@@ -393,7 +409,7 @@ order with a usable CVSS 3.x score wins:
 | 2 | GitHub (`ghsa`) | OSV record (`osv_scores`) | a `GHSA-` record with `github_reviewed: true`; OSV's copy of a CVE record ranks nowhere (it can drop the CNA's scores) |
 | 3 | CNA (`cna`) | the CVE List record from cve.org (`cve_list_scores`); NVD's copy as a backup | the record's `cna` container, named by its `shortName`; an NVD `Secondary` metric from the record's own `sourceIdentifier` |
 | 4 | ADP (`adp`), e.g. CISA Vulnrichment, Red Hat's SADP | the CVE List record; NVD's copy as a backup | each `adp` container, by name; any other NVD `Secondary` metric (one from `nvd@nist.gov` ranks nowhere) |
-| 5 | Red Hat (`red-hat`) | the Security Data CVE record (`rh_cve_scores`), then CSAF VEX (`csaf_scores`) | `cvss3`; `vulnerabilities[].scores[].cvss_v3` |
+| 5 | A vendor (`vendor`), named by `publisher` (CSAF's `document.publisher`: name and namespace) | a vendor's CVE-wide record (`rh_cve_scores`, named by the publisher its feed declares in `feeds.yaml`), and CSAF VEX documents (`csaf_scores`, the `vex` feed, named by their own `document.publisher` and scoped to their products) | `cvss3`; `vulnerabilities[].scores[].cvss_v3` with `scores[].products` resolved through `product_tree` |
 | 6 | Scanner (`scanner`) | the occurrence (`scanner_score`) | the vector the scanner reported |
 
 - **Version.** Within the winning source, its CVSS 3.1 score, else its 3.0 score. Any source's
@@ -401,6 +417,16 @@ order with a usable CVSS 3.x score wins:
   taken in the same source order. The highest-ranked 4.0 score is also shown alongside
   (`EffectiveCvss.v4`). CVSS 2 is not read.
 - **Ties.** Two scores from the same source and version: the higher one.
+- **Conflict.** `conflicting` compares the eligible statements only, and tells vendors apart by
+  their publisher's namespace: one vendor's two scores for two products are no conflict.
+- **A stored build from before `vendor`.** The `advisory-cvss` build reads a statement's old
+  `red-hat` source as `vendor`, named by the publisher its document source declares; with none
+  declared it is left out and the build reads stale (`unreadable`) until the next rebuild. Data
+  channel `0005` restamps every finding's current answer under the new selection.
+- **A challenge with no Base.** When no eligible published Base remains (nothing selected and no
+  vector of the report's own), an Environmental challenge stays recorded with status
+  `awaiting_base`, not applied; when a Base returns it is re-applied on it (D18) and its
+  direction checked again (D17).
 - **Trust.** `score_of` refuses rather than guesses. It refuses:
   - a key or value outside FIRST's CVSS 3.0/3.1 or 4.0 metric tables, or a missing base metric;
   - a 4.0 vector whose metrics are out of the spec's order;
@@ -417,10 +443,20 @@ order with a usable CVSS 3.x score wins:
   `ValidationError`, never a silently missing score.
 - **Provenance.** Every statement is kept, once each (`EffectiveCvss.scores`, in ranking order):
   source, version, vector, score, the document it came from (`cve-list:CVE-…`, `nvd:CVE-…`,
-  `osv:GHSA-…`, `rh-cve:CVE-…`, `csaf:…`) and who scored it, so a reader sees what every
+  `osv:GHSA-…`, `rh-cve:CVE-…`, `csaf:…`), who scored it, a vendor's `publisher` and the
+  `product_scope` a CSAF score is for, so a reader sees what every
   source said. A CNA or ADP score that both the CVE List and NVD carry appears once per
   document; ranking is unaffected, since both are the same source.
 - **Unscored.** No usable 3.x or 4.0 score anywhere is `None`, never 0.
+
+**A finding's package.** Intake records a dependency finding's package from the report's or
+scan's `finding.dependency` block (contracts `0009`): `finding.package_id` (the one `package` row
+for its ecosystem and canonical name, added when none exists), `finding.purl` (the stated purl,
+canonical and version-less; one that doesn't parse or names another package is refused) and
+`finding.fork` (`dependency.fork`). The exposure identity includes the marker, so a fork and an
+import of one package hit by one advisory are two findings; an import keeps the identity it had
+before. The finding views and the REST `Finding` leave the three columns out (the contracts views
+don't carry them); the triage item carries `fork`.
 
 A finding's own audit-authored vector (a code finding) is not ranked against feeds; only
 advisory-backed findings take the feed-ranked score. No view reads the ranking yet: the
@@ -431,7 +467,8 @@ scores without a rescan.
 
 `exposure.refresh_documents(source, identifiers, run_order_id)` keeps
 a registered source's document for each identifier: `cve-list` (CVE Services API), `nvd`, `ghsa`
-(OSV's record by GHSA id) and `rh-cve` (the per-CVE Security Data record). One refresh is one
+(OSV's record by GHSA id), `rh-cve` (a vendor's per-CVE record) and `vex` (a vendor's CSAF VEX
+document per CVE; one stating other CVEs too is read for the one asked). One refresh is one
 manifest (`models.feed_documents.FeedDocumentManifest`: each identifier's sha256 and fetch time)
 recorded as a `feed` artifact plus a `feed_snapshot` named `<source>-documents`; the documents sit
 in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per distinct document.
@@ -1209,7 +1246,8 @@ Prepublishing a legacy artifact does not authorize a new deprecated write.
 ### Native triage REST records
 
 `GET /v1/assessments/{assessment_id}/triage-input` returns the existing
-`TriageInput`, including native finding and occurrence bindings.
+`TriageInput`, including native finding and occurrence bindings. Each item's `fork` says the
+finding's dependency is forked or vendored code, not an imported package.
 `POST /v1/assessments/{assessment_id}/triage-records` accepts strict
 `{"run_order_id": "<owned order UUID>", "lease_generation": 1, "payload": "<original UTF-8 JSON text>", "provenance": {...}}` and calls
 `FindingDecisions.record_triage`. Its `TriageRecordResult` always includes the

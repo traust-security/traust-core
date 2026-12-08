@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlsplit
 
 from traust_core.v1.errors import ConfigError, ServiceError, ValidationError
 from traust_core.v1.models.base import Dto
+from traust_core.v1.models.cvss import CvssPublisher
 from traust_core.v1.models.dependencies import (
     AdvisoryHits,
     AdvisoryIdentifier,
@@ -365,10 +366,12 @@ class FeedSource:
         keyless: str | None = None,
         max_bytes: int = DOCUMENT_BYTES,
         max_age: timedelta = timedelta(hours=24),
+        publisher: CvssPublisher | None = None,
     ) -> None:
         if max_bytes < 1:
             raise ConfigError(f"{name}: a document size cap is at least one byte")
         self.name = name
+        self.publisher = publisher  # who publishes its CVE-wide CVSS records, when a vendor
         self._max_bytes = max_bytes
         self.max_age = max_age  # how old its kept documents may be (`max_age_hours`)
         self.url = url

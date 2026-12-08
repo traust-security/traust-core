@@ -7,6 +7,7 @@ import json
 from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -232,7 +233,7 @@ def test_an_unchanged_rebuild_after_a_failed_read_serves_its_scores(
     world.service().refresh_advisory_documents()
     real = AdvisoryCvss.from_bytes
 
-    def flaky(raw: bytes) -> AdvisoryCvss:
+    def flaky(raw: bytes, publishers: object = None) -> AdvisoryCvss:
         raise ValidationError("not an advisory CVSS build (1 problem(s))")
 
     monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(flaky))
@@ -296,7 +297,7 @@ def test_an_unreadable_build_reads_as_unreadable_and_is_not_fresh(
     world.serve_log4shell()
     world.service().refresh_advisory_documents()
 
-    def corrupt(raw: bytes) -> AdvisoryCvss:
+    def corrupt(raw: bytes, publishers: object = None) -> AdvisoryCvss:
         raise ValidationError("not an advisory CVSS build (1 problem(s))")
 
     monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(corrupt))
@@ -383,9 +384,9 @@ def counting(monkeypatch: pytest.MonkeyPatch) -> Callable[[], int]:
     calls: list[int] = []
     real = AdvisoryCvss.from_bytes
 
-    def parse(raw: bytes) -> AdvisoryCvss:
+    def parse(raw: bytes, publishers: Any = None) -> AdvisoryCvss:
         calls.append(1)
-        return real(raw)
+        return real(raw, publishers)
 
     monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(parse))
     return lambda: len(calls)

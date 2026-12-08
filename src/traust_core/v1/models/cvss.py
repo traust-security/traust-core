@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -16,6 +16,7 @@ from cvss import CVSS3, CVSS4
 from cvss.exceptions import CVSSError
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
+from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.base import Dto, Model
 from traust_core.v1.models.values import canonical_decimal
@@ -29,8 +30,12 @@ class CvssSource(StrEnum):
     GHSA = "ghsa"
     CNA = "cna"
     ADP = "adp"
-    RED_HAT = "red-hat"
+    VENDOR = "vendor"
     SCANNER = "scanner"
+
+
+# the vendor source's value before traust-contracts#214, in builds stored before it
+_LEGACY_VENDOR = "red-hat"
 
 
 CvssVersion = Literal["3.0", "3.1", "4.0"]
@@ -54,8 +59,77 @@ _Stated = StrictFloat | StrictInt | StrictStr | None
 _D = TypeVar("_D", bound=Dto)
 
 
+class CvssPublisher(Model):
+    """A vendor that publishes CVSS statements, as CSAF's `document.publisher` names one: the
+    namespace URL identifies it."""
+
+    name: str = Field(min_length=1)
+    namespace: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9+.-]*:\S+$")
+
+
+CsafRelationshipCategory = Literal[
+    "default_component_of",
+    "external_component_of",
+    "installed_on",
+    "installed_with",
+    "optional_component_of",
+]
+
+
+class CvssProductRelationship(Model):
+    """A CSAF relationship: the component (`product_reference`) and what it relates to."""
+
+    category: CsafRelationshipCategory
+    product_reference: str = Field(min_length=1)
+    relates_to_product_reference: str = Field(min_length=1)
+
+
+class CvssProduct(Model):
+    """One product of a vendor's CSAF product tree: its identifiers, and for a relationship
+    product the relationship that defines it."""
+
+    purl: str | None = None
+    cpe: str | None = None
+    relationship: CvssProductRelationship | None = None
+
+
+class CvssProductScope(Model):
+    """The products a vendor's CSAF score is for: the ids it lists (`scored`), and every product
+    they name by id down to the leaves, each once."""
+
+    scored: tuple[str, ...] = Field(min_length=1)
+    products: Mapping[str, CvssProduct]
+
+    @pydantic.model_validator(mode="after")
+    def _resolved(self) -> Self:
+        if len(set(self.scored)) != len(self.scored):
+            raise ValueError("a scope lists each scored product once")
+        named = {
+            end
+            for product in self.products.values()
+            if (link := product.relationship) is not None
+            for end in (link.product_reference, link.relates_to_product_reference)
+        }
+        if missing := (set(self.scored) | named) - set(self.products):
+            raise ValueError(f"a scope names products it doesn't define: {sorted(missing)}")
+        return self
+
+    def components(self, product_id: str) -> Iterator[CvssProduct]:
+        """The product and, through each relationship's component end, what it is made of:
+        never the platform end it relates to."""
+        seen: set[str] = set()
+        while product_id not in seen:
+            seen.add(product_id)
+            product = self.products[product_id]
+            yield product
+            if product.relationship is None:
+                return
+            product_id = product.relationship.product_reference
+
+
 class CvssScore(Model):
-    """One score as one source stated it; `score` is None only for a 4.0 vector stated alone."""
+    """One score as one source stated it; `score` is None only for a 4.0 vector stated alone.
+    A vendor names its `publisher`, and a CSAF score the products it is for (`product_scope`)."""
 
     source: CvssSource
     version: CvssVersion
@@ -64,6 +138,16 @@ class CvssScore(Model):
     document: str
     scored_by: str | None = None
     acquired_at: datetime | None = None
+    publisher: CvssPublisher | None = None
+    product_scope: CvssProductScope | None = None
+
+    @pydantic.model_validator(mode="after")
+    def _vendor_named(self) -> Self:
+        if (self.source is CvssSource.VENDOR) != (self.publisher is not None):
+            raise ValueError("a vendor's statement, and only a vendor's, names its publisher")
+        if self.product_scope is not None and self.source is not CvssSource.VENDOR:
+            raise ValueError("only a vendor's statement is scoped to products")
+        return self
 
 
 class CvssStatement(Model):
@@ -77,6 +161,8 @@ class CvssStatement(Model):
     scored_by: str | None
     document: str
     acquired_at: datetime | None
+    publisher: CvssPublisher | None
+    product_scope: CvssProductScope | None
 
     @classmethod
     def of(cls, stated: CvssScore) -> Self:
@@ -112,22 +198,69 @@ class AdvisoryCvss(Model):
         return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 
     @classmethod
-    def from_bytes(cls, raw: bytes) -> AdvisoryCvss:
+    def from_bytes(
+        cls, raw: bytes, publishers: Mapping[str, CvssPublisher] | None = None
+    ) -> AdvisoryCvss:
+        """A stored build; one from before the vendor source was named `vendor` reads its old
+        value as it, named by the publisher its document source declares (`publishers`, by
+        document kind). A statement no declared publisher names is left out, and its source's
+        documents are listed unreadable, so the build reads stale until it is rebuilt."""
         try:
-            return cls.model_validate_json(raw)
+            body = json.loads(raw)
+        except ValueError as e:
+            raise ValidationError("not an advisory CVSS build (not JSON)") from e
+        if isinstance(body, dict) and isinstance(body.get("scores"), dict):
+            body = _renamed_vendor(body, publishers or {})
+        try:
+            return cls.model_validate(body)
         except pydantic.ValidationError as e:
             raise ValidationError(
                 f"not an advisory CVSS build ({e.error_count()} problem(s))"
             ) from e
 
 
+def _renamed_vendor(
+    body: dict[str, object], publishers: Mapping[str, CvssPublisher]
+) -> dict[str, object]:
+    scores, unreadable = body["scores"], list(body.get("unreadable") or ())
+    assert isinstance(scores, dict)
+    kept: dict[str, list[object]] = {}
+    for advisory, stated in scores.items():
+        kept[advisory] = []
+        for entry in stated if isinstance(stated, list) else [stated]:
+            if not isinstance(entry, dict) or entry.get("source") != _LEGACY_VENDOR:
+                kept[advisory].append(entry)
+                continue
+            kind = str(entry.get("document", "")).split(":", 1)[0]
+            publisher = publishers.get(kind)
+            if publisher is None:
+                if (feed := f"{kind}-documents") not in unreadable:
+                    unreadable.append(feed)
+                continue
+            vendor = CvssSource.VENDOR.value
+            named = {"source": vendor, "publisher": publisher.model_dump(mode="json")}
+            kept[advisory].append(entry | named)
+    return body | {"scores": kept, "unreadable": sorted(unreadable)}
+
+
+class FindingPackage(Model):
+    """The package a finding is filed against (its stored package and version-less purl): what
+    a vendor's product scope is matched with."""
+
+    ecosystem: str
+    name: str
+    purl: str | None = None
+
+
 class EffectiveCvss(Model):
     """A finding's chosen score (3.x; 4.0 only when no source has 3.x), the highest-ranked 4.0
-    beside it, and every source's."""
+    beside it, every source's, and those eligible for the finding (scoped to no product, or to
+    its package)."""
 
     chosen: CvssScore | None
     v4: CvssScore | None
     scores: tuple[CvssScore, ...]
+    eligible: tuple[CvssScore, ...] = ()
 
     @property
     def score(self) -> Decimal | None:
@@ -231,6 +364,8 @@ def score_of(
     stated: object = None,
     scored_by: str | None = None,
     acquired_at: datetime | None = None,
+    publisher: CvssPublisher | None = None,
+    product_scope: CvssProductScope | None = None,
 ) -> CvssScore | None:
     """A score, or None when it can't be trusted: never a guess at a malformed one. The score
     is the one its vector computes (FIRST's formula), which a stated score must agree with."""
@@ -253,6 +388,8 @@ def score_of(
         document=document,
         scored_by=scored_by,
         acquired_at=acquired_at,
+        publisher=publisher,
+        product_scope=product_scope,
     )
 
 
@@ -323,6 +460,7 @@ class _CsafCvssV3(Dto):
 
 class _CsafScore(Dto):
     cvss_v3: _CsafCvssV3 | None = None
+    products: tuple[StrictStr, ...] = ()
 
 
 class _CsafVulnerability(Dto):
@@ -334,12 +472,47 @@ class _CsafTracking(Dto):
     tracking_id: StrictStr | None = Field(None, alias="id")
 
 
+class _CsafPublisher(Dto):
+    name: StrictStr
+    namespace: StrictStr
+
+
 class _CsafMeta(Dto):
     tracking: _CsafTracking = Field(default_factory=_CsafTracking)
+    publisher: _CsafPublisher | None = None
+
+
+class _CsafHelper(Dto):
+    purl: StrictStr | None = None
+    cpe: StrictStr | None = None
+
+
+class _CsafProductName(Dto):
+    product_id: StrictStr
+    helper: _CsafHelper | None = Field(None, alias="product_identification_helper")
+
+
+class _CsafBranch(Dto):
+    product: _CsafProductName | None = None
+    branches: tuple[_CsafBranch, ...] = ()
+
+
+class _CsafRelationship(Dto):
+    category: CsafRelationshipCategory
+    product_reference: StrictStr
+    relates_to_product_reference: StrictStr
+    full_product_name: _CsafProductName
+
+
+class _CsafProductTree(Dto):
+    branches: tuple[_CsafBranch, ...] = ()
+    full_product_names: tuple[_CsafProductName, ...] = ()
+    relationships: tuple[_CsafRelationship, ...] = ()
 
 
 class _CsafDocument(Dto):
     meta: _CsafMeta = Field(default_factory=_CsafMeta, alias="document")
+    product_tree: _CsafProductTree = Field(default_factory=_CsafProductTree)
     vulnerabilities: tuple[_CsafVulnerability, ...] = ()
 
 
@@ -481,18 +654,24 @@ def osv_scores(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[Cvss
     return distinct(found)
 
 
-def rh_cve_scores(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[CvssScore, ...]:
-    """A Red Hat Security Data API CVE record's CVSS 3 score."""
+def rh_cve_scores(
+    raw: bytes, *, acquired_at: datetime | None = None, publisher: CvssPublisher | None = None
+) -> tuple[CvssScore, ...]:
+    """A vendor's CVE-wide CVSS 3 score from a Security Data API CVE record (the `rh-cve`
+    feed), named by the `publisher` its feed declares (`feeds.yaml`)."""
     record = _parsed(_RhCveRecord, raw, "a Red Hat Security Data CVE record")
     if record.cvss3 is None:
         return ()
+    if publisher is None:
+        raise ValidationError(f"rh-cve:{record.cve_id}: its feed declares no publisher")
     score = score_of(
-        CvssSource.RED_HAT,
+        CvssSource.VENDOR,
         record.cvss3.vector,
         document=f"rh-cve:{record.cve_id}",
         stated=record.cvss3.stated,
-        scored_by="redhat",
+        scored_by=publisher.name,
         acquired_at=acquired_at,
+        publisher=publisher,
     )
     return distinct([score])
 
@@ -500,25 +679,108 @@ def rh_cve_scores(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[C
 def csaf_scores(
     raw: bytes, cve_id: str, *, acquired_at: datetime | None = None
 ) -> tuple[CvssScore, ...]:
-    """A Red Hat CSAF VEX document's distinct CVSS 3 scores for `cve_id`, across product sets."""
+    """A CSAF VEX document's distinct CVSS 3 scores for `cve_id`, each named by the document's
+    own publisher and scoped to the products it lists, as its product tree states them."""
     document = _parsed(_CsafDocument, raw, "a CSAF VEX document")
     name = document.meta.tracking.tracking_id or cve_id
-    found = [
-        score_of(
-            CvssSource.RED_HAT,
-            entry.cvss_v3.vector,
-            document=f"csaf:{name}",
-            version=entry.cvss_v3.version,
-            stated=entry.cvss_v3.stated,
-            scored_by="redhat",
-            acquired_at=acquired_at,
-        )
+    stated = [
+        entry
         for vulnerability in document.vulnerabilities
         if (vulnerability.cve_id or "").upper() == cve_id.upper()
         for entry in vulnerability.scores
         if entry.cvss_v3 is not None
     ]
+    if not stated:
+        return ()
+    publisher = _csaf_publisher(document, name)
+    tree = _csaf_products(document.product_tree)
+    found = [
+        score_of(
+            CvssSource.VENDOR,
+            entry.cvss_v3.vector,
+            document=f"csaf:{name}",
+            version=entry.cvss_v3.version,
+            stated=entry.cvss_v3.stated,
+            scored_by=publisher.name,
+            acquired_at=acquired_at,
+            publisher=publisher,
+            product_scope=_csaf_scope(tree, entry.products, name) if entry.products else None,
+        )
+        for entry in stated
+        if entry.cvss_v3 is not None
+    ]
     return distinct(found)
+
+
+def _csaf_publisher(document: _CsafDocument, name: str) -> CvssPublisher:
+    stated = document.meta.publisher
+    if stated is None:
+        raise ValidationError(f"csaf:{name}: the document names no publisher")
+    try:
+        return CvssPublisher(name=stated.name, namespace=stated.namespace)
+    except pydantic.ValidationError as e:
+        raise ValidationError(f"csaf:{name}: the document's publisher is malformed") from e
+
+
+def _csaf_products(tree: _CsafProductTree) -> dict[str, CvssProduct]:
+    """Every product the tree defines, by id: branch leaves, full product names and
+    relationships, in document order. An id defined twice keeps its first definition: CSAF
+    forbids it, but vendor documents do it (one module build's purl per stream)."""
+    named: list[tuple[str, CvssProduct]] = []
+    pending = list(reversed(tree.branches))
+    while pending:
+        branch = pending.pop()
+        pending.extend(reversed(branch.branches))
+        if branch.product is not None:
+            named.append(_csaf_product(branch.product, None))
+    named += [_csaf_product(p, None) for p in tree.full_product_names]
+    named += [
+        _csaf_product(
+            r.full_product_name,
+            CvssProductRelationship(
+                category=r.category,
+                product_reference=r.product_reference,
+                relates_to_product_reference=r.relates_to_product_reference,
+            ),
+        )
+        for r in tree.relationships
+    ]
+    products: dict[str, CvssProduct] = {}
+    for product_id, product in named:
+        products.setdefault(product_id, product)
+    return products
+
+
+def _csaf_product(
+    named: _CsafProductName, relationship: CvssProductRelationship | None
+) -> tuple[str, CvssProduct]:
+    helper = named.helper or _CsafHelper()
+    product = CvssProduct(purl=helper.purl, cpe=helper.cpe, relationship=relationship)
+    return named.product_id, product
+
+
+def _csaf_scope(
+    tree: Mapping[str, CvssProduct], scored: Sequence[str], name: str
+) -> CvssProductScope:
+    """The scored products and every product their relationships reach, each once; a
+    reference the tree doesn't define, a relationship that reaches itself, or an identifier
+    CSAF would refuse is an error."""
+    products: dict[str, CvssProduct] = {}
+    pending = [(product_id, ()) for product_id in dict.fromkeys(scored)]
+    while pending:
+        product_id, path = pending.pop()
+        if product_id in path:
+            raise ValidationError(f"csaf:{name}: product {product_id} is defined by itself")
+        if (product := tree.get(product_id)) is None:
+            raise ValidationError(f"csaf:{name}: product {product_id} isn't in its product tree")
+        for kind, value in (("cvss_purl", product.purl), ("cvss_cpe", product.cpe)):
+            if value is not None and not contracts.is_view_value("finding-records", kind, value):
+                raise ValidationError(f"csaf:{name}: product {product_id}'s {kind} is malformed")
+        products[product_id] = product
+        if (link := product.relationship) is not None:
+            ends = (link.product_reference, link.relates_to_product_reference)
+            pending += [(end, (*path, product_id)) for end in ends]
+    return CvssProductScope(scored=tuple(dict.fromkeys(scored)), products=products)
 
 
 def scanner_score(vector: str | None, *, document: str) -> CvssScore | None:
@@ -562,7 +824,8 @@ def distinct(scores: Iterable[CvssScore | None]) -> tuple[CvssScore, ...]:
     for score in scores:
         if score is not None:
             key = (score.source, score.version, score.vector, score.document, score.scored_by)
-            seen.setdefault((*key, score.score), score)
+            scope = score.product_scope.scored if score.product_scope is not None else None
+            seen.setdefault((*key, score.score, scope), score)
     return tuple(seen.values())
 
 
@@ -578,4 +841,7 @@ def record_ids(kind: str, raw: bytes) -> tuple[str, ...]:
         return (_parsed(_OsvRecord, raw, "an OSV record").record_id,)
     if kind == "rh-cve":
         return (_parsed(_RhCveRecord, raw, "a Red Hat Security Data CVE record").cve_id,)
+    if kind == "csaf":
+        document = _parsed(_CsafDocument, raw, "a CSAF VEX document")
+        return tuple(dict.fromkeys(v.cve_id for v in document.vulnerabilities if v.cve_id))
     raise ValidationError(f"{kind}: not a document kind with record ids")

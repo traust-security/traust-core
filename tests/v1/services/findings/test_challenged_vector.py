@@ -239,7 +239,7 @@ def test_a_raise_applies_at_once() -> None:
 
 
 def test_the_authoritys_base_score_stays_visible_beside_an_applied_challenge() -> None:
-    picked = NS(scores=(authority(),), chosen=authority())
+    picked = NS(scores=(authority(),), chosen=authority(), eligible=(authority(),))
     label = RATING.severity_label(occurrence(), folded(LOCAL, LOCAL), authority())
     state = RATING.challenge_state(occurrence(), folded(LOCAL, LOCAL), authority())
     cvss = finding_cvss(occurrence(), label, picked, state)  # type: ignore[arg-type]
@@ -610,7 +610,7 @@ def test_the_counted_score_is_ratings_and_the_view_reads_it() -> None:
     assert RatingPolicy.counted_score(occurrence(), authority(), applied) == Decimal("8.4")
     assert RatingPolicy.counted_score(occurrence(), authority(), waiting) == Decimal("9.8")
     label = RATING.severity_label(occurrence(), folded(LOCAL, LOCAL), authority())
-    picked = NS(scores=(authority(),), chosen=authority())
+    picked = NS(scores=(authority(),), chosen=authority(), eligible=(authority(),))
     cvss = finding_cvss(occurrence(), label, picked, applied)  # type: ignore[arg-type]
     assert cvss is not None and cvss.effective_score == Decimal("8.4")
 

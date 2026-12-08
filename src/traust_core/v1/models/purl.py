@@ -74,6 +74,17 @@ class Purl:
     def package_id(self) -> str:
         return canonical_package_id(self.type, self.namespace, self.name)
 
+    @property
+    def versionless(self) -> str:
+        """`canonical` without the version: the package across every version of it."""
+        return PackageURL(
+            type=self.type,
+            namespace=self.namespace,
+            name=self.name,
+            qualifiers=dict(self.qualifiers) or None,
+            subpath=self.subpath,
+        ).to_string()
+
     @classmethod
     def parse(cls, raw: str) -> Purl:
         """Parse a PURL string via `packageurl-python`; raises `ValueError` on invalid input."""

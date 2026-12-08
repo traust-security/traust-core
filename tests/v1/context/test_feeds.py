@@ -804,3 +804,49 @@ def test_an_age_limit_that_isnt_positive_is_a_config_error(tmp_path: Path, hours
     assert text != REGISTRY
     with pytest.raises(ConfigError, match="max_age_hours"):
         Context(Config()).register_feeds(_registry(tmp_path, text))
+
+
+VENDOR_PUBLISHER = SOURCES.replace(
+    "    probe: {ident: none}\n",
+    "    probe: {ident: none}\n"
+    "    publisher: {name: Example Vendor PSIRT, namespace: 'https://vendor.example'}\n",
+    1,
+)
+
+
+def test_a_vendor_source_declares_the_publisher_of_its_cve_records(tmp_path: Path) -> None:
+    from traust_core.v1.models.cvss import CvssPublisher
+
+    sources = _sources(tmp_path, VENDOR_PUBLISHER, {})
+    assert sources["rh-cve"].publisher == CvssPublisher(
+        name="Example Vendor PSIRT", namespace="https://vendor.example"
+    )
+    assert sources["vex"].publisher is None  # a CSAF document names its own
+
+
+@pytest.mark.parametrize(
+    "publisher",
+    ["{name: Example}", "{name: Example, namespace: vendor.example}", "{namespace: 'urn:x:y'}"],
+)
+def test_a_publisher_without_a_name_and_an_absolute_namespace_is_a_config_error(
+    tmp_path: Path, publisher: str
+) -> None:
+    text = SOURCES.replace(
+        "    probe: {ident: none}\n", f"    probe: {{ident: none}}\n    publisher: {publisher}\n", 1
+    )
+    with pytest.raises(ConfigError, match="publisher"):
+        _sources(tmp_path, text, {})
+
+
+def test_the_shipped_vendor_cve_source_names_its_publisher() -> None:
+    shipped = Path(__file__).parents[3] / "src/traust_core/v1/context/shipped/feeds.yaml"
+    http = _Recorder()
+    sources = load_feed_sources(
+        shipped,
+        http=http,  # type: ignore[arg-type]
+        probe_http=http,  # type: ignore[arg-type]
+        clock=FixedClock(datetime(2026, 11, 17, tzinfo=UTC)),
+    )
+    named = {s.name: s.publisher for s in sources if s.publisher is not None}
+    assert set(named) == {"rh-cve"}
+    assert named["rh-cve"].namespace.startswith("https://")

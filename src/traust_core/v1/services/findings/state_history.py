@@ -17,7 +17,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from traust_core.v1.models.cvss import CvssScore, CvssSource
+from traust_core.v1.models.cvss import CvssScore, CvssSource, FindingPackage
 from traust_core.v1.models.findings import (
     Decision,
     DecisionDivergence,
@@ -34,7 +34,7 @@ from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings.cvss import selection
-from traust_core.v1.services.findings.facts import decision_lines
+from traust_core.v1.services.findings.facts import decision_lines, finding_packages
 from traust_core.v1.services.findings.rating import RatingPolicy, finding_cvss, rated_occurrence
 from traust_core.v1.services.portfolio import Inventory
 
@@ -129,6 +129,7 @@ def fold(
         occurrence.cvss_score if occurrence is not None else None,
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
+        package=_package(uow, finding_id) if authority else None,
     )
     advisory = advisory_id is not None
     label = rating.severity_label(occurrence, disposition, picked.chosen, advisory=advisory)
@@ -166,8 +167,13 @@ def published(
         occurrence.cvss_score if occurrence is not None else None,
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
+        package=_package(uow, finding_id) if authority else None,
     )
     return occurrence, picked.chosen
+
+
+def _package(uow: TraustUnitOfWork, finding_id: UUID) -> FindingPackage | None:
+    return finding_packages(uow, [uow.findings.get(finding_id)]).get(finding_id)
 
 
 def _same_commit(uow: TraustUnitOfWork, proposal: Decision, occurrence: Occurrence | None) -> bool:
@@ -337,6 +343,7 @@ def restamp_all(
         _title,
         _created,
         advisory_id,
+        *_,
     ) in uow.findings.census_for_repositories(repository_ids):
         decisions = uow.decisions.list_for_finding(finding_id)
         folded = fold(uow, rating, finding_id, kind, decisions, cvss, advisory_id)
@@ -372,7 +379,7 @@ def backfill(
     """
     stamped = absent = 0
     rows = uow.findings.census_for_repositories(repository_ids)
-    for finding_id, _repository_id, kind, _title, _created, advisory_id in rows:
+    for finding_id, _repository_id, kind, _title, _created, advisory_id, *_ in rows:
         decisions = uow.decisions.list_for_finding(finding_id)
         if not decisions:
             absent += 1
@@ -422,7 +429,7 @@ def check(
     matched = drifted = unstamped = 0
     drifted_ids: list[UUID] = []
     rows = uow.findings.census_for_repositories(repository_ids)
-    for finding_id, _r, kind, _t, _c, advisory_id in rows:
+    for finding_id, _r, kind, _t, _c, advisory_id, *_ in rows:
         decisions = uow.decisions.list_for_finding(finding_id)
         if not decisions:
             continue

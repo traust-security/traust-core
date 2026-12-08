@@ -1,14 +1,31 @@
-"""The score a finding shows: NIST > GHSA > CNA > ADP > Red Hat > scanner, 3.1 before 3.0,
-and 4.0 only when no source has a 3.x score."""
+"""The score a finding shows: a vendor's own score for the finding's own package first (D2),
+else NIST > GHSA > CNA > ADP > vendor > scanner, 3.1 before 3.0, and 4.0 only when no source
+has a 3.x score."""
 
 from __future__ import annotations
 
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
-from traust_core.v1.models.cvss import CvssScore, CvssSource, scanner_score, score_of
-from traust_core.v1.services.findings.cvss import PRECEDENCE, effective
+from traust_core.v1.models.cvss import (
+    CvssProductScope,
+    CvssPublisher,
+    CvssScore,
+    CvssSource,
+    FindingPackage,
+    csaf_scores,
+    scanner_score,
+    score_of,
+)
+from traust_core.v1.services.findings.cvss import (
+    PRECEDENCE,
+    conflicting,
+    covers,
+    effective,
+    selection,
+)
 
 V31 = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 8.1
 V31_CRIT = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 9.8
@@ -16,10 +33,45 @@ V30 = "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"  # 9.1
 V40 = "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
 
 
-def _score(source: CvssSource, vector: str, stated: str | None = None) -> CvssScore:
-    made = score_of(source, vector, document=f"test:{source.value}", stated=stated)
+EXAMPLE_VEX = (
+    Path(__file__).parents[3] / "fixtures/dependencies/cvss/csaf-example-vendor-CVE-2099-0101.json"
+)
+VENDOR = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
+OTHER_VENDOR = CvssPublisher(name="Other Vendor", namespace="urn:example:other-vendor")
+WIDGET = FindingPackage(ecosystem="npm", name="example-widget")
+GADGET = FindingPackage(ecosystem="npm", name="example-gadget", purl="pkg:npm/example-gadget")
+UNSCORED = FindingPackage(ecosystem="npm", name="example-unscored")
+
+
+def _score(
+    source: CvssSource, vector: str, stated: str | None = None, **vendor: object
+) -> CvssScore:
+    if source is CvssSource.VENDOR:
+        vendor.setdefault("publisher", VENDOR)
+    made = score_of(source, vector, document=f"test:{source.value}", stated=stated, **vendor)  # type: ignore[arg-type]
     assert made is not None
     return made
+
+
+def _vex() -> tuple[CvssScore, ...]:
+    return csaf_scores(EXAMPLE_VEX.read_bytes(), "CVE-2099-0101")
+
+
+def _scope(*products: tuple[str, str | None, str | None]) -> CvssProductScope:
+    """A scope scoring one `<platform>:<package>` relationship per (package, purl, cpe)."""
+    entries: dict[str, object] = {}
+    scored = []
+    for package, purl, cpe in products:
+        entries[package] = {"purl": purl, "cpe": None, "relationship": None}
+        entries["PLATFORM"] = {"purl": None, "cpe": cpe, "relationship": None}
+        link = {
+            "category": "default_component_of",
+            "product_reference": package,
+            "relates_to_product_reference": "PLATFORM",
+        }
+        entries[f"PLATFORM:{package}"] = {"purl": None, "cpe": None, "relationship": link}
+        scored.append(f"PLATFORM:{package}")
+    return CvssProductScope.model_validate({"scored": scored, "products": entries})
 
 
 @pytest.mark.parametrize("winner", PRECEDENCE)
@@ -29,13 +81,13 @@ def test_each_tier_wins_over_every_tier_below_it(winner: CvssSource) -> None:
     assert effective(scores).source is winner  # rank decides, never the higher number
 
 
-def test_the_order_is_nist_ghsa_cna_adp_red_hat_scanner() -> None:
+def test_the_order_is_nist_ghsa_cna_adp_vendor_scanner() -> None:
     assert PRECEDENCE == (
         CvssSource.NIST,
         CvssSource.GHSA,
         CvssSource.CNA,
         CvssSource.ADP,
-        CvssSource.RED_HAT,
+        CvssSource.VENDOR,
         CvssSource.SCANNER,
     )
 
@@ -46,7 +98,7 @@ def test_within_a_source_31_wins_over_30_even_when_lower() -> None:
 
 
 def test_a_sources_30_still_wins_over_a_lower_sources_31() -> None:
-    result = effective([_score(CvssSource.CNA, V30), _score(CvssSource.RED_HAT, V31_CRIT)])
+    result = effective([_score(CvssSource.CNA, V30), _score(CvssSource.VENDOR, V31_CRIT)])
     assert (result.source, result.chosen.version) == (CvssSource.CNA, "3.0")  # type: ignore[union-attr]
 
 
@@ -64,7 +116,7 @@ def test_the_scanners_vector_ranks_last() -> None:
     scanner = scanner_score(V31_CRIT, document="occurrence:1")
     assert scanner is not None and scanner.source is CvssSource.SCANNER
     assert effective([scanner]).source is CvssSource.SCANNER
-    assert effective([scanner, _score(CvssSource.RED_HAT, V31)]).source is CvssSource.RED_HAT
+    assert effective([scanner, _score(CvssSource.VENDOR, V31)]).source is CvssSource.VENDOR
     assert scanner_score(None, document="occurrence:1") is None
 
 
@@ -108,5 +160,177 @@ def test_the_40_fallback_takes_sources_in_the_same_order_and_the_highest_on_a_ti
 def test_a_zero_score_is_a_real_score_and_can_win() -> None:
     zero = _score(CvssSource.NIST, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N")
     assert zero.score == Decimal("0.0")
-    result = effective([zero, _score(CvssSource.RED_HAT, V31_CRIT)])
+    result = effective([zero, _score(CvssSource.VENDOR, V31_CRIT)])
     assert (result.source, result.score) == (CvssSource.NIST, Decimal("0.0"))
+
+
+# ---- D2: a vendor's own score for its own product ------------------------------------------
+
+
+def test_a_vendor_score_for_the_findings_own_package_wins_over_nist() -> None:
+    nist = _score(CvssSource.NIST, V31)  # 8.1, CVE-wide
+    result = effective([nist, *_vex()], GADGET)
+    assert result.source is CvssSource.VENDOR and result.score == Decimal("4.4")
+    assert result.chosen is not None and result.chosen.product_scope is not None
+    assert result.chosen.product_scope.scored == ("EXP-2:example-gadget",)
+    assert len(result.scores) == 4  # every statement kept, the other products' included
+
+
+def test_several_matching_products_take_the_highest_vendor_score_never_a_lower_one() -> None:
+    nist = _score(CvssSource.NIST, V31)
+    result = effective([nist, *_vex()], WIDGET)  # EXP-1's 9.8 and EXP-2's 4.7 both match
+    assert (result.source, result.score) == (CvssSource.VENDOR, Decimal("9.8"))
+    low_first = effective([*reversed(_vex()), nist], WIDGET)
+    assert low_first.score == Decimal("9.8")  # order of the statements decides nothing
+
+
+def test_with_no_matching_product_the_normal_order_applies_among_unscoped_statements() -> None:
+    nist, cna = _score(CvssSource.NIST, V31), _score(CvssSource.CNA, V31_CRIT)
+    for package in (UNSCORED, None):
+        result = effective([*_vex(), cna, nist], package)
+        assert (result.source, result.score) == (CvssSource.NIST, Decimal("8.1"))
+        assert {s.source for s in result.eligible} == {CvssSource.NIST, CvssSource.CNA}
+        assert len(result.scores) == 5  # the vendor's scoped statements are kept, unselected
+
+
+def test_scores_scoped_only_to_other_products_select_nothing() -> None:
+    result = effective(_vex(), UNSCORED)
+    assert result.chosen is None and result.eligible == () and len(result.scores) == 3
+
+
+def test_a_vendor_cve_wide_record_keeps_its_place_in_the_normal_order() -> None:
+    wide = _score(CvssSource.VENDOR, V31_CRIT)  # no product scope
+    adp = _score(CvssSource.ADP, V31)
+    assert effective([wide, adp, *_vex()], UNSCORED).source is CvssSource.ADP
+    assert effective([wide, *_vex()], UNSCORED).chosen == wide
+
+
+def test_a_matching_vendor_score_wins_whatever_its_version_and_3x_comes_first() -> None:
+    v4 = _score(CvssSource.VENDOR, V40, product_scope=_scope(("w", "pkg:npm/example-widget", None)))
+    v31 = _score(
+        CvssSource.VENDOR, V31, product_scope=_scope(("w", "pkg:npm/example-widget", None))
+    )
+    nist = _score(CvssSource.NIST, V31_CRIT)
+    assert effective([nist, v4], WIDGET).chosen == v4
+    assert effective([nist, v4, v31], WIDGET).chosen == v31  # 3.x before 4.0, even lower
+
+
+def test_the_v4_beside_the_choice_is_an_eligible_one() -> None:
+    other = _score(CvssSource.VENDOR, V40, product_scope=_scope(("o", "pkg:npm/other", None)))
+    assert effective([other], WIDGET).v4 is None
+    assert effective([other], FindingPackage(ecosystem="npm", name="other")).v4 == other
+
+
+def test_selection_passes_the_package_through() -> None:
+    picked = selection(_vex(), None, None, reported=True, document="occurrence:1", package=GADGET)
+    assert picked.score == Decimal("4.4")
+    unreported = selection(_vex(), None, None, reported=False, document="", package=GADGET)
+    assert unreported.chosen is None
+
+
+@pytest.mark.parametrize(
+    ("purl", "package", "matches"),
+    [
+        # with the finding's own purl: the same type, namespace and canonical name
+        ("pkg:npm/example-widget", WIDGET, True),
+        ("pkg:npm/Example-Widget", WIDGET, True),  # npm names compare lower-case
+        ("pkg:npm/example-widget@1.2.3", GADGET, False),
+        ("pkg:pypi/Example_Widget", FindingPackage(ecosystem="pypi", name="example-widget"), True),
+        ("pkg:npm/%40scope/widget", FindingPackage(ecosystem="npm", name="@scope/widget"), True),
+        ("pkg:pypi/example-widget", WIDGET, False),  # another ecosystem
+        # a versioned product purl matches the version-less finding
+        (
+            "pkg:npm/example-gadget@4.0.0",
+            FindingPackage(ecosystem="npm", name="example-gadget", purl="pkg:npm/example-gadget"),
+            True,
+        ),
+        # a distribution's package is told apart by its namespace, so needs the finding's purl
+        ("pkg:rpm/example/openssl", FindingPackage(ecosystem="rpm", name="openssl"), False),
+        (
+            "pkg:rpm/example/openssl?arch=src",
+            FindingPackage(ecosystem="rpm", name="openssl", purl="pkg:rpm/example/openssl"),
+            True,
+        ),
+        (
+            "pkg:rpm/other-distro/openssl",
+            FindingPackage(ecosystem="rpm", name="openssl", purl="pkg:rpm/example/openssl"),
+            False,
+        ),
+        (
+            "pkg:rpm/example/openssl?arch=x86_64",
+            FindingPackage(
+                ecosystem="rpm", name="openssl", purl="pkg:rpm/example/openssl?arch=aarch64"
+            ),
+            False,  # an identity qualifier both state disagrees
+        ),
+        ("not a purl", WIDGET, False),
+    ],
+)
+def test_a_scored_products_purl_matches_the_findings_package(
+    purl: str, package: FindingPackage, matches: bool
+) -> None:
+    assert covers(_scope(("pkg", purl, None)), package) is matches
+
+
+def test_neither_a_cpe_nor_the_platform_end_of_a_relationship_matches_a_package() -> None:
+    by_platform = CvssProductScope.model_validate(
+        {
+            "scored": ["P:x"],
+            "products": {
+                "P": {"purl": "pkg:npm/example-widget", "cpe": None, "relationship": None},
+                "x": {"purl": "pkg:npm/unrelated", "cpe": None, "relationship": None},
+                "P:x": {
+                    "purl": None,
+                    "cpe": None,
+                    "relationship": {
+                        "category": "installed_on",
+                        "product_reference": "x",
+                        "relates_to_product_reference": "P",
+                    },
+                },
+            },
+        }
+    )
+    assert not covers(by_platform, WIDGET)  # the package is the platform end here
+    cpe_only = _scope(("pkg", None, "cpe:/a:example:widget"))
+    assert not covers(cpe_only, WIDGET)
+    assert not covers(_scope(("pkg", "pkg:npm/example-widget", None)), None)
+
+
+def test_a_relationship_cycle_ends_the_walk() -> None:
+    looped = CvssProductScope.model_validate(
+        {
+            "scored": ["a"],
+            "products": {
+                "a": {
+                    "purl": None,
+                    "cpe": None,
+                    "relationship": {
+                        "category": "default_component_of",
+                        "product_reference": "a",
+                        "relates_to_product_reference": "a",
+                    },
+                }
+            },
+        }
+    )
+    assert not covers(looped, WIDGET)
+
+
+def test_two_vendors_are_two_authorities_one_vendors_two_products_are_not() -> None:
+    scope = _scope(("w", "pkg:npm/example-widget", None))
+    high = _score(CvssSource.VENDOR, V31_CRIT, product_scope=scope)
+    low = _score(CvssSource.VENDOR, "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N")
+    assert not conflicting([high, low])  # one vendor
+    other = _score(
+        CvssSource.VENDOR, "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N", publisher=OTHER_VENDOR
+    )
+    assert conflicting([high, other])  # two namespaces, two bands
+
+
+def test_a_conflict_counts_only_the_statements_eligible_for_the_finding() -> None:
+    nist = _score(CvssSource.NIST, V31_CRIT)  # critical
+    medium_elsewhere = effective([nist, *_vex()], UNSCORED)
+    assert not conflicting(medium_elsewhere.eligible)  # the vendor's medium scores other products
+    gadget = effective([nist, *_vex()], GADGET)
+    assert conflicting(gadget.eligible)  # its own product's medium against NIST's critical

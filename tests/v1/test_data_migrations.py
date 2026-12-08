@@ -98,3 +98,49 @@ def test_an_existing_store_gets_every_findings_score_from_the_fold(
                 )
             }
         assert again == rows
+
+
+VENDOR_ENTRY = "0005_finding_current_vendor_cvss_backfill"
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_an_existing_store_restamps_every_findings_score_under_the_vendor_source(
+    backend: str, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from traust_core.v1.models.cvss import CvssPublisher, CvssScore, CvssSource
+
+    with contract_db(backend, tmp_path) as engine:
+        finding_table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
+        with SqlTraustUnitOfWork(engine) as uow:
+            seed = Seed(uow)
+            repository = seed.repository(url="https://github.com/example/backfill-vendor")
+            advisory = seed.advisory()
+            found = seed.finding(repository, advisory_id=advisory.id, advisory_match="confirmed")
+            seed.occurrence(found, seed.assessment(seed.repository_ref(repository)), severity="low")
+            uow.commit()
+        vendor = CvssScore(
+            source=CvssSource.VENDOR,
+            version="3.1",
+            vector=HIGH,
+            score=Decimal("7.5"),
+            document="rh-cve:CVE-2099-0101",
+            publisher=CvssPublisher(name="Example Vendor", namespace="https://vendor.example"),
+        )
+        cvss = SimpleNamespace(
+            read=lambda uow, ids: SimpleNamespace(scores={advisory.id: (vendor,)})
+        )
+        with engine.begin() as conn:  # the store before the vendor source: entry pending
+            conn.exec_driver_sql(f"UPDATE {finding_table} SET current_cvss_score = NULL")
+            conn.exec_driver_sql(f"DELETE FROM core_upgrade WHERE name = '{VENDOR_ENTRY}'")
+
+        assert [entry.name for entry in data_migrations.pending(engine)] == [VENDOR_ENTRY]
+        applied = data_migrations.run(engine, cvss=cvss)  # type: ignore[arg-type]
+
+        assert [entry.name for entry in applied] == [VENDOR_ENTRY]
+        with engine.connect() as conn:
+            row = conn.exec_driver_sql(
+                f"SELECT current_severity, current_cvss_score FROM {finding_table}"
+            ).one()
+        assert (row[0], Decimal(str(row[1]))) == ("high", Decimal("7.5"))

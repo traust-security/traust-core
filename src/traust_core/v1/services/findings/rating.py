@@ -175,7 +175,7 @@ def finding_cvss(
         basis=label.basis,
         authority_scores=tuple(CvssStatement.of(s) for s in authority),
         selected=None if chosen is None else SelectedCvss(**CvssStatement.of(chosen).model_dump()),
-        conflict=conflicting(authority),
+        conflict=conflicting(picked.eligible if picked is not None else ()),
         challenge=None
         if challenge is None
         else CvssChallenge(

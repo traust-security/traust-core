@@ -43,6 +43,7 @@ from traust_core.v1.models.common import (
     TimeBucket,
     TimeWindow,
 )
+from traust_core.v1.models.cvss import FindingPackage
 from traust_core.v1.models.finding_claims import FindingClaim
 from traust_core.v1.models.findings import (
     Decision,
@@ -104,7 +105,7 @@ from traust_core.v1.services.findings.census import (
 from traust_core.v1.services.findings.claims import FindingClaims, retained_claim_artifact
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import with_exposures
-from traust_core.v1.services.findings.facts import FindingFacts
+from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
 from traust_core.v1.services.findings.identity import primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
@@ -637,6 +638,11 @@ class FindingService:
         """Where these occurrences were reported, by occurrence, path and line."""
         with self._uow as uow:
             return uow.locations.list_for_occurrences(occurrence_ids, read_budget=read_budget)
+
+    def packages(self, findings: Sequence[Finding]) -> dict[UUID, FindingPackage]:
+        """The package each finding is filed against, which a vendor's CVSS scope matches."""
+        with self._uow as uow:
+            return finding_packages(uow, findings)
 
     def rule_hits(self) -> list[Occurrence]:
         """Every occurrence a scanner rule reported."""

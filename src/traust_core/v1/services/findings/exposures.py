@@ -24,14 +24,24 @@ def stored_name(ecosystem: str, module: str) -> str:
         return module
 
 
-def exposure_key(advisory: Advisory, ecosystem: str, module: str) -> ExposureKey:
-    """The key both an impact analysis and a report use, the package spelled as core stores it."""
+def exposure_key(
+    advisory: Advisory,
+    ecosystem: str,
+    module: str,
+    *,
+    fork: bool = False,
+    purl: str | None = None,
+) -> ExposureKey:
+    """The key both an impact analysis and a report use, the package spelled as core stores it;
+    a fork of the package (`fork`) is keyed apart from an import of it."""
     assert advisory.id is not None
     return ExposureKey(
         advisory_id=advisory.id,
         advisory=advisory.identifier,
         ecosystem=ecosystem,
         package=stored_name(ecosystem, module),
+        fork=fork,
+        purl=purl,
     )
 
 
@@ -69,6 +79,12 @@ def with_exposures(
         if canonical is None or ecosystem is None:
             out.append(candidate)
             continue
-        key = exposure_key(canonical, ecosystem, dependency.module)
+        key = exposure_key(
+            canonical,
+            ecosystem,
+            dependency.module,
+            fork=dependency.fork is True,
+            purl=dependency.purl,
+        )
         out.append(candidate.model_copy(update={"exposure": key}))
     return out

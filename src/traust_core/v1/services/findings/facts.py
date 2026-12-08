@@ -9,7 +9,7 @@ from uuid import UUID
 
 from traust_core.v1.models.assessment import Assessment
 from traust_core.v1.models.common import RecordBudget
-from traust_core.v1.models.cvss import CvssScore
+from traust_core.v1.models.cvss import CvssScore, FindingPackage
 from traust_core.v1.models.findings import (
     Decision,
     DecisionDivergence,
@@ -31,6 +31,22 @@ if TYPE_CHECKING:
     from traust_core.v1.services.exposure import AdvisoryCvssReader
 
 
+def finding_packages(
+    uow: TraustUnitOfWork, findings: Sequence[Finding]
+) -> dict[UUID, FindingPackage]:
+    """The package each finding is filed against, by finding id: one read of the packages the
+    findings name; a finding filed against none is absent."""
+    named = [f for f in findings if f.id is not None and f.package_id is not None]
+    if not named:
+        return {}
+    stored = {p.id: p for p in uow.packages.list_by_ids({f.package_id for f in named})}
+    return {
+        f.id: FindingPackage(ecosystem=package.ecosystem, name=package.name, purl=f.purl)
+        for f in named
+        if f.id is not None and (package := stored.get(f.package_id)) is not None
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class FindingFacts:
     """What a set of findings' views fold from, loaded with one query per table."""
@@ -48,6 +64,8 @@ class FindingFacts:
     authority: Mapping[UUID, Sequence[CvssScore]] = field(default_factory=dict)
     # what re-applications (D18) dropped, each prior value read from the admitting vector
     dropped: Mapping[UUID, Sequence[DroppedMetric]] = field(default_factory=dict)
+    # the package each advisory finding is filed against, which a vendor's scope matches (D2)
+    packages: Mapping[UUID, FindingPackage] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -148,6 +166,7 @@ class FindingFacts:
                 else {}
             ),
             dropped=dropped,
+            packages=finding_packages(uow, [f for f in findings if f.advisory_id is not None]),
         )
 
     def dropped_metrics(self, disposition: Disposition | None) -> Sequence[DroppedMetric]:

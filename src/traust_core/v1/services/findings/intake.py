@@ -20,7 +20,7 @@ from traust_core.v1.models.artifacts import ReportArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentIntakeBindings
 from traust_core.v1.models.common import CodeHash, CodeSpan
 from traust_core.v1.models.cvss import cvss_computed_score
-from traust_core.v1.models.dependencies import AdvisoryMatch
+from traust_core.v1.models.dependencies import AdvisoryMatch, Package
 from traust_core.v1.models.findings import (
     Cwe,
     Decision,
@@ -40,6 +40,7 @@ from traust_core.v1.models.findings import (
 )
 from traust_core.v1.models.integrity import Fingerprint, FingerprintInput, FingerprintLocation
 from traust_core.v1.models.inventory import Repository
+from traust_core.v1.models.purl import Purl
 from traust_core.v1.models.vocabulary import (
     ActorKind,
     FindingKind,
@@ -377,6 +378,8 @@ class FindingIntake:
             raise ValidationError("invalid finding candidate") from error
         if candidate.kind is not None:
             contracts.validate_enum("finding_kind", candidate.kind)
+        if exposure is not None and exposure.purl is not None:
+            exposure = exposure.model_copy(update={"purl": _package_purl(exposure, candidate)})
         update: dict[str, object] = {"locations": locations, "exposure": exposure}
         if candidate.cvss_vector is not None and candidate.cvss_score is None:
             # the data model's cvss_score: computed from cvss_vector at intake (plan D14); a
@@ -529,6 +532,13 @@ class FindingIntake:
         finding = self._match(uow, candidate.repository_id, (fp.algo, fp.value), identities)
         new = finding is None
         if finding is None:
+            package = (
+                uow.packages.get_or_add(
+                    Package(ecosystem=exposure.ecosystem, name=exposure.package)
+                )
+                if exposure
+                else None
+            )
             finding = uow.findings.add(
                 Finding(
                     repository_id=candidate.repository_id,
@@ -538,6 +548,9 @@ class FindingIntake:
                     kind=kind,
                     advisory_id=exposure.advisory_id if exposure else None,
                     advisory_match=AdvisoryMatch.CONFIRMED if exposure else None,
+                    package_id=package.id if package else None,
+                    purl=exposure.purl if exposure else None,
+                    fork=exposure.fork if exposure else False,
                 )
             )
         assert finding.id is not None
@@ -683,6 +696,24 @@ class FindingIntake:
             uow.commit()
         self._uow.after_commit(lambda: log.info("finding %s moved", finding.id))
         return [moved]
+
+
+def _package_purl(exposure: ExposureKey, candidate: FindingCandidate) -> str:
+    """The filing's package URL as stored, version-less (the finding spans versions); one that
+    doesn't parse or names another package than the filing's is refused."""
+    assert exposure.purl is not None
+    stated = Purl.try_parse(exposure.purl)
+    if stated is None:
+        raise ValidationError(f"{candidate.label}: dependency purl is not a package URL")
+    if stated.ecosystem is None or (stated.ecosystem.value, stated.package_id) != (
+        exposure.ecosystem,
+        exposure.package,
+    ):
+        raise ValidationError(
+            f"{candidate.label}: dependency purl names another package than "
+            f"{exposure.ecosystem}/{exposure.package}"
+        )
+    return stated.versionless
 
 
 def _scored_per_fingerprint(

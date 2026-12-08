@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
 from traust_core.v1.models.common import RecordBudget
-from traust_core.v1.models.findings import Finding, FindingSort, SortDirection
+from traust_core.v1.models.findings import CensusFinding, Finding, FindingSort, SortDirection
 from traust_core.v1.models.vocabulary import Severity, Validity
 from traust_core.v1.repositories.tables import (
     TRAUST,
@@ -32,8 +32,13 @@ FINDING = TableSpec(
         text_column("fingerprint"),
         text_column("kind", nullable=True),
         text_column("title"),
+        uuid_column("package_id", nullable=True),
+        text_column("purl", nullable=True),
+        sa.Column("fork", sa.Boolean, nullable=False),
     ),
 )
+# stored columns the finding's serialized form leaves out (`Finding`), written all the same
+_PACKAGE_FACTS = ("package_id", "purl", "fork")
 
 
 class FindingRepository(MutableRecordRepository[Finding], Protocol):
@@ -45,12 +50,10 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
 
     def list_for_repository(self, repository_id: UUID) -> list[Finding]: ...
     def list_for_repositories(self, repository_ids: Collection[UUID]) -> list[Finding]: ...
-    def census_for_repositories(
-        self, repository_ids: Collection[UUID]
-    ) -> list[tuple[UUID, UUID, str | None, str, datetime, UUID | None]]:
-        """(id, repository_id, kind, title, created_at, advisory_id) per finding, newest first
-        in bounded batches: the census counts states, severities and labels without a model
-        per row, in the order the views' own fold counts."""
+    def census_for_repositories(self, repository_ids: Collection[UUID]) -> list[CensusFinding]:
+        """(id, repository_id, kind, title, created_at, advisory_id, package_id, purl) per
+        finding, newest first in bounded batches: the census counts states, severities and
+        labels without a model per row, in the order the views' own fold counts."""
         ...
 
     def census_counts_for_repositories(
@@ -104,6 +107,9 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
 class SqlFindingRepository(SqlMutableRepository[Finding]):
     spec = FINDING
     record = Finding
+
+    def _values(self, record: Finding) -> dict[str, Any]:
+        return super()._values(record) | {name: getattr(record, name) for name in _PACKAGE_FACTS}
 
     def stamp_current(
         self,
@@ -173,22 +179,31 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
     def list_for_repositories(self, repository_ids: Collection[UUID]) -> list[Finding]:
         return self._many_in("list for repositories", self.table.c.repository_id, repository_ids)
 
-    def census_for_repositories(
-        self, repository_ids: Collection[UUID]
-    ) -> list[tuple[UUID, UUID, str | None, str, datetime, UUID | None]]:
-        """(id, repository_id, kind, title, created_at, advisory_id) per finding, newest first
-        in bounded batches: the census counts states, severities and labels without a model
-        per row, in the order the views' own fold counts."""
+    def census_for_repositories(self, repository_ids: Collection[UUID]) -> list[CensusFinding]:
+        """(id, repository_id, kind, title, created_at, advisory_id, package_id, purl) per
+        finding, newest first in bounded batches: the census counts states, severities and
+        labels without a model per row, in the order the views' own fold counts."""
         c = self.table.c
-        found: list[tuple[UUID, UUID, str | None, str, datetime, UUID | None]] = []
+        found: list[CensusFinding] = []
         for batch in self._batches(repository_ids):
             stmt = (
-                sa.select(c.id, c.repository_id, c.kind, c.title, c.created_at, c.advisory_id)
+                sa.select(
+                    c.id,
+                    c.repository_id,
+                    c.kind,
+                    c.title,
+                    c.created_at,
+                    c.advisory_id,
+                    c.package_id,
+                    c.purl,
+                )
                 .where(c.repository_id.in_(batch))
                 .order_by(c.created_at.desc(), c.id.desc())
             )
             rows = self._execute(f"census for {len(batch)} repositories", stmt)
-            found.extend((row[0], row[1], row[2], row[3], row[4], row[5]) for row in rows)
+            found.extend(
+                (row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]) for row in rows
+            )
         return found
 
     def census_counts_for_repositories(
