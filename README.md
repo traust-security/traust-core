@@ -433,11 +433,14 @@ view's statements.
 - **CSAF documents.** `csaf_scores` reads CSAF 2.0 `scores` (3.x) and CSAF 2.1 `metrics`
   (3.x and 4.0), 2.0 `purl` and 2.1 `purls`, 2.0 `relationships` and 2.1 `product_paths`. A
   product's `purls` are alternatives, each matched (`CvssScopedProduct.alternatives`; a view
-  shows the first). A path is shown by its first step, its component the beginning product;
-  its later nodes are kept (`path`) and named in a view's scope, never matched. A 2.1 metric is
-  the vendor's when it names no `source`, or one of the document's `self` references, the
-  publisher's namespace, or a URL under it (same scheme and host, the namespace's path a
-  prefix); another party's is quoted and left out, logged by count. A score listing no
+  shows the one a finding matched, else the first). A path is shown by its first step, its
+  component the beginning product; its later nodes are kept in the build (`path`), never
+  matched, and left out of a view, whose products are exactly what its relationships reach.
+  Repeated definitions listing the same `purls` keep each one. A 2.1 metric is the vendor's
+  when it names no `source`, or one of the document's `self` references, the publisher's
+  namespace, or a URL under it (same scheme and host, the namespace's path segments a prefix;
+  a dot segment, plain or encoded, is never under it); another party's is quoted and left out,
+  logged by count. Every `self` reference is checked before any metric is attributed. A score listing no
   product, a malformed publisher (its namespace must be an absolute URI), metric source or
   `self` reference, a malformed relationship, an undefined reference, a cycle, or an in-scope
   purl or CPE outside the contract's patterns makes the document unreadable; refusals name the
@@ -482,10 +485,14 @@ for its ecosystem and canonical name, added when none exists), `finding.purl` (t
 canonical and version-less; one that doesn't parse or names another package is refused) and
 `finding.fork` (`dependency.fork`; absent means an import). The package is recorded whether or not
 the advisory is stored, when the block names its ecosystem, the stored advisory settles it, or
-the purl's own type names it. Recording checks the purl; reading a recorded report back (its
+(when it doesn't) the purl's own type names it; the exposure spells the package as the
+advisory does (a NuGet id in another case is one finding). A report row binds to the identity
+its filing gave it (`with_exposures`), else its reported fingerprint. Recording checks the purl; reading a recorded report back (its
 identity, its bindings) never does. A later filing of the finding fills in a package or purl the
-first didn't state, never replacing one. A fork that names no package is refused (contracts
-`0009` records a fork only with its package). A producer's stamp on a fork row may be the
+first didn't state, never replacing one. A fork whose block names no ecosystem and no purl of a
+known one is refused, whatever the stored advisory settles (contracts `0009` records a fork
+only with its package). A held rebaseline move is the exact row (`move_key`: label and
+identity), so another row sharing its label is still admitted. A producer's stamp on a fork row may be the
 recipe without the marker, as the pinned report schema states it (`FindingIntake.stamps`); the
 row is filed under its own identity. A finding filed before `0009` gains its package only
 when a report files it again: there is no backfill. An impact analysis files the import; a
@@ -520,7 +527,8 @@ in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per di
   carry has no entry. Every failure is logged and reported in `DocumentRefresh.failed`. A `vex`
   document the last manifest held and the source now answers 404 for is withdrawn, never
   carried: it drops out (`DocumentRefresh.withdrawn`, logged once its manifest is recorded).
-  That needs another document the source served in the same refresh to state its own record;
+  That needs another document the source served in the same refresh to be one the build reads
+  (it states its own record and its scores parse);
   otherwise the 404s may be a fault, and are failures that keep the last documents. A 404 for
   a document never held is a failure, never a withdrawal.
 - **An outage writes nothing.** When no document was fetched at all, the refresh raises

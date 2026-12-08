@@ -36,7 +36,7 @@ from traust_core.v1.models.vocabulary import (
     Severity,
 )
 from traust_core.v1.services.findings import challenge as challenged
-from traust_core.v1.services.findings.cvss import conflicting, matched
+from traust_core.v1.services.findings.cvss import conflicting, matched, matched_purls
 
 _DEFAULT_RESOLVE_DAYS: Mapping[Severity, int | None] = {
     Severity.CRITICAL: 30,
@@ -171,7 +171,9 @@ def finding_cvss(
 
     def shown(stated: CvssScore) -> CvssStatement:
         scope = stated.product_scope
-        return CvssStatement.of(stated, () if scope is None else matched(scope, package))
+        if scope is None:
+            return CvssStatement.of(stated)
+        return CvssStatement.of(stated, matched(scope, package), matched_purls(scope, package))
 
     return FindingCvss(
         counted=RatingPolicy.counted_score(occurrence, chosen, challenge),

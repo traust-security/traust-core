@@ -282,12 +282,56 @@ def test_a_distro_package_takes_its_vendor_score_once_a_filing_states_its_purl(
     )
 
 
+V21 = VEX.with_name("csaf-2.1-example-vendor-CVE-2099-0101.json")
+
+
+def test_a_finding_matching_a_products_second_purl_is_shown_by_that_purl(
+    context: Any, ref: UUID
+) -> None:
+    """Both the selected statement and the authority's own show the stream that matched."""
+    stream = "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:{}"
+    feeds = Feeds(context, "nvd", "vex")
+    doc = json.loads(V21.read_text())
+    lib = doc["product_tree"]["branches"][0]["branches"][3]["product"]
+    lib["product_identification_helper"]["purls"] = [stream.format(1), stream.format(2)]
+    feeds.serve(vex=json.dumps(doc).encode())
+    _store_advisory(context, CVE)
+    (view,) = _views(
+        context,
+        ref,
+        _dependency("R-1", "Containerfile", "example-lib", ecosystem="rpm", purl=stream.format(2)),
+    )
+    _within_contract(view)
+    selected = view.cvss.selected
+    assert selected.source is CvssSource.VENDOR
+    vendors = [s for s in view.cvss.authority_scores if s.product_scope and s.product_scope.matched]
+    assert vendors
+    for scope in (selected.product_scope, *(s.product_scope for s in vendors)):
+        shown = {p.purl for p in scope.products.values() if p.purl}
+        assert stream.format(2) in shown and stream.format(1) not in shown
+
+
 def test_a_malformed_vex_relationship_leaves_the_build_and_its_other_sources(
     context: Any, ref: UUID
 ) -> None:
     feeds = Feeds(context, "nvd", "vex")
     doc = json.loads(VEX.read_text())
     doc["product_tree"]["relationships"][0]["relates_to_product_reference"] = ""
+    feeds.serve(vex=json.dumps(doc).encode())
+    _store_advisory(context, CVE)
+    (view,) = _views(context, ref, _dependency("W-1", "package.json", "example-widget"))
+    assert view.cvss.selected.source is CvssSource.NIST
+    assert context.services().exposure.refresh_advisory_cvss().unreadable == (f"vex:{CVE}",)
+
+
+def test_a_vex_self_reference_no_parser_reads_marks_it_unreadable_and_keeps_the_rest(
+    context: Any, ref: UUID
+) -> None:
+    """A `self` URL whose authority can't be parsed refuses its document alone: the build is
+    still published, the finding scored from NIST."""
+    feeds = Feeds(context, "nvd", "vex")
+    doc = json.loads(VEX.read_text())
+    doc["document"]["references"] = [{"category": "self", "summary": "s", "url": "https://[vex"}]
     feeds.serve(vex=json.dumps(doc).encode())
     _store_advisory(context, CVE)
     (view,) = _views(context, ref, _dependency("W-1", "package.json", "example-widget"))
@@ -497,6 +541,36 @@ def test_a_reply_for_another_record_never_corroborates_a_withdrawal(context: Any
     assert CVE in exposure.document_manifest("vex").documents
 
 
+def test_a_reply_the_build_cant_read_never_corroborates_a_withdrawal(context: Any) -> None:
+    """The only document served names its own CVE but its product tree is malformed, so the
+    build would refuse it: the held document's 404 may be a fault, and it is kept."""
+    feeds, exposure = _held_vex(context)
+    _answer(feeds, VEX_URL, 404)
+    doc = json.loads(_other_vex())
+    doc["product_tree"]["relationships"][0]["relates_to_product_reference"] = ""
+    feeds.http.answers[OTHER_URL] = json.dumps(doc).encode()
+    refreshed = exposure.refresh_documents("vex", [CVE, OTHER])
+    assert refreshed.withdrawn == ()
+    assert CVE in refreshed.carried and CVE in exposure.document_manifest("vex").documents
+
+
+def test_a_snapshot_says_what_it_did_as_an_outcome(
+    context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.services.exposure import ExposureService, SnapshotOutcome
+
+    said: list[object] = []
+    real = ExposureService._snapshot
+
+    def kept(self: Any, *args: Any) -> Any:
+        said.append(outcome := real(self, *args))
+        return outcome
+
+    monkeypatch.setattr(ExposureService, "_snapshot", kept)
+    _held_vex(context)
+    assert said and all(isinstance(outcome, SnapshotOutcome) for outcome in said)
+
+
 @pytest.mark.parametrize("snapshot", ["recorded", "repeated", "superseded", "raises"])
 def test_a_withdrawal_is_announced_only_once_its_manifest_is_recorded(
     context: Any, snapshot: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -504,16 +578,16 @@ def test_a_withdrawal_is_announced_only_once_its_manifest_is_recorded(
     import logging
 
     from traust_core.v1.errors import ServiceError
-    from traust_core.v1.services.exposure import ExposureService
+    from traust_core.v1.services.exposure import ExposureService, SnapshotOutcome
 
     feeds, exposure = _held_vex(context)
     _answer(feeds, VEX_URL, 404)
     if snapshot != "recorded":
 
-        def stand_in(*_: object) -> str:
+        def stand_in(*_: object) -> SnapshotOutcome:
             if snapshot == "raises":
                 raise ServiceError("the store failed")
-            return snapshot
+            return SnapshotOutcome(snapshot)
 
         monkeypatch.setattr(ExposureService, "_snapshot", stand_in)
     caplog.set_level(logging.INFO, logger="traust_core.v1.services.exposure")

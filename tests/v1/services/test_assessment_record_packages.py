@@ -434,16 +434,43 @@ def test_rows_sharing_a_label_are_each_their_own_dependency(
     assert set(stamped) == {f.id for f in found} and None not in stamped.values()
 
 
-def test_a_purl_names_the_ecosystem_an_advisory_leaves_ambiguous(context: Any, ref: UUID) -> None:
+@pytest.mark.parametrize("kind", [AssessmentKind.CONTAINER, AssessmentKind.SECURE_CODE_CANONICAL])
+def test_a_purl_names_the_ecosystem_an_advisory_leaves_ambiguous(
+    context: Any, ref: UUID, kind: AssessmentKind
+) -> None:
     """The advisory names the module in two ecosystems, so it can't settle the one a block
-    leaves out; the purl's own names it, and the finding is the advisory's exposure."""
+    leaves out; the purl's own names it, and the finding is the advisory's exposure. The
+    saved row binds to it, so its page has the report's evidence."""
     advisory_id = _store_advisory(context, ADVISORY)
     _link_packages(context, advisory_id, ("npm", "example-widget"), ("pypi", "example-widget"))
     entry = _widget("W-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
     entry["dependency"].pop("ecosystem")
-    (found,) = _filed(context, ref, entry)
+    assessment = record(context, report(entry), ref, kind)
+    assert assessment.id is not None
+    services = context.services()
+    with SqlTraustUnitOfWork(context.database) as uow:
+        (occurrence,) = uow.occurrences.list_for_assessment(assessment.id)
+        found = uow.findings.get(occurrence.finding_id)
     assert (found.fingerprint_algo, found.advisory_id) == ("exposure-v1", advisory_id)
     assert _package(context, found.package_id) == ("npm", "example-widget")
+    row = services.findings.report_row(found.id)
+    assert row is not None and row.id == "W-1"
+    if kind is AssessmentKind.SECURE_CODE_CANONICAL:
+        bound = services.assessment.intake_bindings(assessment.id).findings
+        assert bound == {"W-1": found.id}
+
+
+def test_a_purl_contradicting_the_ecosystem_the_advisory_settles_is_refused(
+    context: Any, ref: UUID
+) -> None:
+    """The advisory names the module only in npm: a same-name PyPI purl doesn't override it,
+    it contradicts the filing and is refused."""
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+    entry = _widget("W-1", "package.json", purl="pkg:pypi/example-widget@1.0.0")
+    entry["dependency"].pop("ecosystem")
+    with pytest.raises(ValidationError, match="purl"):
+        _filed(context, ref, entry)
 
 
 @pytest.mark.parametrize("purl", ["pkg:nuget/newtonsoft.json", "pkg:nuget/NEWTONSOFT.JSON@13.0.1"])
@@ -454,6 +481,21 @@ def test_a_nuget_purl_in_another_case_is_the_same_package(
     entry["dependency"] |= {"module": "Newtonsoft.Json", "ecosystem": "nuget"}
     (found,) = _filed(context, ref, entry)
     assert _package(context, found.package_id) == ("nuget", "Newtonsoft.Json")
+
+
+def test_one_nuget_package_stated_in_two_cases_is_one_finding(context: Any, ref: UUID) -> None:
+    """NuGet ids ignore case: two reports of the advisory's package, its id spelled in two
+    cases, file one finding against the advisory's own spelling."""
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("nuget", "Newtonsoft.Json"))
+    filed = []
+    for module in ("Newtonsoft.Json", "newtonsoft.json"):
+        entry = _widget("N-1", "packages.config", purl="pkg:nuget/newtonsoft.json")
+        entry["dependency"] |= {"module": module, "ecosystem": "nuget"}
+        (found,) = _filed(context, ref, entry)
+        filed.append(found)
+    assert len({f.id for f in filed}) == 1
+    assert _package(context, filed[0].package_id) == ("nuget", "Newtonsoft.Json")
 
 
 def test_an_unstated_fork_marker_is_an_import_but_stays_unstated(context: Any, ref: UUID) -> None:
@@ -506,6 +548,41 @@ def test_a_fork_naming_no_package_is_refused_never_stored_as_an_import(
         intake.check(repository_id, [forked])
     with pytest.raises(ValidationError, match="a fork names the package it was copied from"):
         intake.accept(assessment.id, [forked])
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_a_fork_naming_no_ecosystem_is_refused_whatever_the_feed_settles(
+    context: Any, ref: UUID, settled: bool
+) -> None:
+    """A fork must name its package itself, as the report schema requires of its block: one
+    stating no ecosystem and no purl is refused the same whether or not the stored advisory
+    settled its exposure (a candidate no schema checked)."""
+    from traust_core.v1.models.common import CodeSpan, RepoPath
+    from traust_core.v1.models.findings import FindingCandidate, Label, StatedPackage
+    from traust_core.v1.models.vocabulary import ScannerSeverity
+
+    advisory_id = _store_advisory(context, ADVISORY)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository_id = uow.repository_refs.get(ref).repository_id
+    exposure = ExposureKey(
+        advisory_id=advisory_id,
+        advisory=ADVISORY,
+        ecosystem="npm",
+        package="example-widget",
+        fork=True,
+    )
+    forked = FindingCandidate(
+        label=Label("F-1"),
+        repository_id=repository_id,
+        title=f"{ADVISORY} in example-widget",
+        cwes=("CWE-1395",),
+        locations=(CodeSpan(path=RepoPath("vendor/widget.js")),),
+        reported_severity=ScannerSeverity("medium"),
+        package=StatedPackage(module="example-widget", fork=True),
+        exposure=exposure if settled else None,
+    )
+    with pytest.raises(ValidationError, match="a fork names the package it was copied from"):
+        context.services().findings.intake.check(repository_id, [forked])
 
 
 def test_a_fork_rows_stamp_may_be_the_recipe_without_its_marker(context: Any, ref: UUID) -> None:

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from traust_core.v1.models.artifacts import AssessmentArtifact, ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.dependencies import Advisory, Ecosystem, package_name
 from traust_core.v1.models.findings import ExposureKey, FindingCandidate
-from traust_core.v1.models.purl import Purl
+from traust_core.v1.models.purl import PURL_ECOSYSTEMS, Purl, package_key
 
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import StoredAdvisories
@@ -23,6 +23,14 @@ def stored_name(ecosystem: str, module: str) -> str:
         return package_name(Ecosystem(ecosystem), module)
     except ValueError:
         return module
+
+
+def same_package(ecosystem: str, a: str, b: str) -> bool:
+    """Whether two names are one package in `ecosystem`: as core stores them (`stored_name`),
+    or as its package URLs compare them (a NuGet id in any case)."""
+    one, other = stored_name(ecosystem, a), stored_name(ecosystem, b)
+    kinds = [kind for kind, named in PURL_ECOSYSTEMS.items() if named.value == ecosystem]
+    return one == other or any(package_key(k, one) == package_key(k, other) for k in kinds)
 
 
 def exposure_key(
@@ -56,9 +64,9 @@ def with_exposures(
 ) -> list[FindingCandidate]:
     """A report or vuln-scan finding whose `dependency` names a stored advisory and its module
     is identified as the dependency finding an impact analysis files for it. An omitted
-    ecosystem is the stated purl's when it names the module, else the stored advisory's only
-    when it names the module in exactly one; a dependency naming an advisory core doesn't keep
-    stays fingerprinted as reported.
+    ecosystem is the stored advisory's when it names the module in exactly one, else the
+    stated purl's when that names the module; a dependency naming an advisory core doesn't
+    keep stays fingerprinted as reported.
     Recording and the settling of held moves both call this, so a candidate has one identity
     in either. `candidates` are the document's findings, in row order: each is identified by
     its own row's dependency, never by another row sharing its label."""
@@ -77,19 +85,23 @@ def with_exposures(
             out.append(candidate)
             continue
         canonical = advisories.canonical(dependency.advisory)
+        settled = (
+            advisories.ecosystem_of(canonical.id, dependency.module)
+            if canonical is not None and canonical.id is not None
+            else None
+        )
+        # the advisory's ecosystem stands, so intake refuses a purl contradicting it
         ecosystem = (
             str(dependency.ecosystem)
             if dependency.ecosystem
-            else purl_ecosystem(candidate)
-            or (
-                advisories.ecosystem_of(canonical.id, dependency.module)
-                if canonical is not None and canonical.id is not None
-                else None
-            )
+            else settled or purl_ecosystem(candidate)
         )
         if canonical is None or ecosystem is None:
             out.append(candidate)
             continue
-        key = exposure_key(canonical, ecosystem, dependency.module, fork=candidate.fork)
+        assert canonical.id is not None
+        # the advisory's own spelling, so a NuGet id stated in another case is one finding
+        module = advisories.spelling_of(canonical.id, ecosystem, dependency.module)
+        key = exposure_key(canonical, ecosystem, module or dependency.module, fork=candidate.fork)
         out.append(candidate.model_copy(update={"exposure": key}))
     return out

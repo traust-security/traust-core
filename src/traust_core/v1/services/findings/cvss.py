@@ -87,28 +87,39 @@ def covers(scope: CvssProductScope, package: FindingPackage | None) -> bool:
 
 def matched(scope: CvssProductScope, package: FindingPackage | None) -> frozenset[str]:
     """The scored products that are the finding's package: their own package URL, or one they
-    are a component of through their relationships, names it. With the finding's own purl,
-    the same type, namespace, name and the identity qualifiers both state; without one, the
-    same ecosystem and name, except where a namespace names the distribution. A CPE names a
-    platform, so it never matches a package; the platform end of a relationship never does."""
+    are a component of through their relationships, names it (`matched_purls`)."""
+    stating = matched_purls(scope, package)
+    return scope.scored_of(stating) if stating else frozenset()
+
+
+def matched_purls(scope: CvssProductScope, package: FindingPackage | None) -> dict[str, str]:
+    """Each product one of whose own package URLs is the finding's package, with the first of
+    them that is. With the finding's own purl, the same type, namespace, name and the identity
+    qualifiers both state; without one, the same ecosystem and name, except where a namespace
+    names the distribution. A CPE names a platform, so it never matches a package."""
     if package is None:
-        return frozenset()
+        return {}
     named = scope.packages
     if package.purl is not None:
         if (own := _purl(package.purl)) is None:
-            return frozenset()
+            return {}
         found = named.get((own.type, package_key(own.type, own.package_id)), ())
-        products = [p for purl, p in found if purl.namespace == own.namespace and _agree(own, purl)]
+        stating = [
+            (p, t) for purl, p, t in found if purl.namespace == own.namespace and _agree(own, purl)
+        ]
     elif package.ecosystem in _NAMESPACED:
-        return frozenset()
+        return {}
     else:
-        products = [
-            product_id
+        stating = [
+            (product_id, text)
             for kind, ecosystem in PURL_ECOSYSTEMS.items()
             if ecosystem is package.ecosystem
-            for _, product_id in named.get((kind, package_key(kind, package.name)), ())
+            for _, product_id, text in named.get((kind, package_key(kind, package.name)), ())
         ]
-    return scope.scored_of(products) if products else frozenset()
+    first: dict[str, str] = {}
+    for product_id, text in stating:
+        first.setdefault(product_id, text)
+    return first
 
 
 def _agree(own: Purl, product: Purl) -> bool:

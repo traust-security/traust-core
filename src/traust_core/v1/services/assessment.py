@@ -118,6 +118,7 @@ from traust_core.v1.services.artifact_publishing import (
 from traust_core.v1.services.cloud_config import CloudConfigCitations
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import with_exposures
+from traust_core.v1.services.findings.identity import moved
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.service import FindingService
@@ -814,8 +815,10 @@ class AssessmentService:
                 # Before the audit row: its review then predates it, which is how settling
                 # finds the audits it holds (`FindingService._held`).
                 assert self._findings is not None
-                held = {m.label for m in self._findings.hold_moves(repository_id, candidates)}
-                candidates = [c for c in candidates if c.label not in held]
+                held = {moved(m) for m in self._findings.hold_moves(repository_id, candidates)}
+                if held:  # the exact rows held: another row sharing a label is still admitted
+                    keys = self._intake.identities(candidates)
+                    candidates = [c for c, k in zip(candidates, keys, strict=True) if k not in held]
             recorded, report = self._record(doc, assessment, artifact)
             assert recorded.id is not None
             taken = self._intake.accept(recorded.id, candidates)
@@ -1411,7 +1414,7 @@ class AssessmentService:
             doc = self.report(assessment_id)
             if doc is None:
                 raise NotFoundError(f"assessment {assessment_id} has no report artifact")
-            return self._intake.bindings(assessment, doc, strict=True)
+            return self._intake.bindings(assessment, doc, strict=True, advisories=self._advisories)
 
     def observation_target(
         self, *, repository_id: UUID | None = None, repo_url: str | None = None

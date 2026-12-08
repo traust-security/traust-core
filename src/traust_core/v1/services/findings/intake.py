@@ -36,6 +36,7 @@ from traust_core.v1.models.findings import (
     Location,
     LocationHash,
     Occurrence,
+    StatedPackage,
     normalize_finding,
 )
 from traust_core.v1.models.integrity import Fingerprint, FingerprintInput, FingerprintLocation
@@ -52,14 +53,18 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import exposures, state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
-from traust_core.v1.services.findings.identity import IdentityPolicy
+from traust_core.v1.services.findings.identity import IdentityPolicy, MoveKey, move_key
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 from traust_core.v1.services.findings.review import request
 from traust_core.v1.services.findings.taxonomy import TaxonomyPolicy
 from traust_core.v1.services.portfolio import Inventory
 
 if TYPE_CHECKING:
-    from traust_core.v1.services.exposure import AdvisoryCvssReader, StoredPackages
+    from traust_core.v1.services.exposure import (
+        AdvisoryCvssReader,
+        StoredAdvisories,
+        StoredPackages,
+    )
     from traust_core.v1.services.ledger import LedgerService
 
 log = logging.getLogger(__name__)
@@ -270,14 +275,19 @@ class FindingIntake:
         return None if found is None else found.id
 
     def bindings(
-        self, assessment: Assessment, doc: ReportArtifact, *, strict: bool = False
+        self,
+        assessment: Assessment,
+        doc: ReportArtifact,
+        *,
+        strict: bool = False,
+        advisories: StoredAdvisories | None = None,
     ) -> AssessmentIntakeBindings:
         """The report's row labels bound to the findings its assessment admitted — the rule
         the `intake_bindings` doors serve. A row that identifies no admitted finding is left
         out; a view read just carries no prose for it. `strict` (the doors) refuses an
         admitted finding no row covers. Coverage counts every row, not the label map: a
         report may repeat a label across rows naming different findings."""
-        rows = self.row_findings(assessment, doc, strict=strict)
+        rows = self.row_findings(assessment, doc, strict=strict, advisories=advisories)
         bound = {
             Label(row.id): finding_id
             for row, finding_id in zip(doc.findings, rows, strict=True)
@@ -286,13 +296,19 @@ class FindingIntake:
         return AssessmentIntakeBindings(findings=bound)
 
     def row_findings(
-        self, assessment: Assessment, doc: ReportArtifact, *, strict: bool = False
+        self,
+        assessment: Assessment,
+        doc: ReportArtifact,
+        *,
+        strict: bool = False,
+        advisories: StoredAdvisories | None = None,
     ) -> list[UUID | None]:
         """Each report row's admitted finding, in row order (None for a row that identifies
         none): the per-row binding a reader uses to pick a finding's own row even when two
-        rows share a label. `strict` refuses an admitted finding no row covers. The
-        repository and its retained claim identities are read once for the whole report,
-        not once per row."""
+        rows share a label. A dependency row is identified as recording identified it
+        (`with_exposures`, through `advisories`), else by its reported fingerprint. `strict`
+        refuses an admitted finding no row covers. The repository and its retained claim
+        identities are read once for the whole report, not once per row."""
         assert assessment.id is not None
         with self._uow as uow:
             _, repository = self._inventory.resolve(assessment.repository_ref_id)
@@ -301,14 +317,16 @@ class FindingIntake:
             admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)}
             identities, _ = self._claimed_identities(uow, repository_id)
             rows: list[UUID | None] = []
-            for candidate in FindingCandidate.of_report(doc.findings, repository_id):
-                fingerprint = self._fingerprint(
-                    repository, self._validate(candidate), "intake binding"
-                )
-                found = self._match(
-                    uow, repository_id, (fingerprint.algo, fingerprint.value), identities
-                )
-                rows.append(found.id if found is not None and found.id in admitted else None)
+            reported = FindingCandidate.of_report(doc.findings, repository_id)
+            filed = exposures.with_exposures(doc, reported, advisories)
+            for plain, candidate in zip(reported, filed, strict=True):
+                ids = []
+                # the filed identity first, then the reported one (a report filed before it)
+                for each in (candidate,) if candidate is plain else (candidate, plain):
+                    key = self._fingerprint(repository, self._validate(each), "intake binding")
+                    found = self._match(uow, repository_id, (key.algo, key.value), identities)
+                    ids.append(found.id if found is not None else None)
+                rows.append(next((i for i in ids if i in admitted), None))
         if strict and {f for f in rows if f is not None} != admitted:
             raise IntegrityError(
                 f"assessment {assessment.id}: report labels do not cover its admitted findings"
@@ -657,12 +675,20 @@ class FindingIntake:
         """Which recorded findings a re-audit's candidates report under another identity."""
         if not candidates:
             return []
+        return self._identity.moves(previous, candidates, self._reaudit_keys(candidates))
+
+    def identities(self, candidates: Sequence[FindingCandidate]) -> list[MoveKey]:
+        """Each re-audit candidate as a move names it (`move_key`): its label and identity."""
+        keys = self._reaudit_keys(candidates) if candidates else []
+        return [move_key(c.label, k) for c, k in zip(candidates, keys, strict=True)]
+
+    def _reaudit_keys(self, candidates: Sequence[FindingCandidate]) -> list[Fingerprint]:
         repository_ids = {c.repository_id for c in candidates}
         if len(repository_ids) != 1:
             raise ValidationError("a rebaseline compares candidates of one repository")
         repo = self._inventory.get_repository(repository_ids.pop())
         keys, _ = self._fingerprints(repo, candidates, "the re-audit")
-        return self._identity.moves(previous, candidates, keys)
+        return keys
 
     def rebaseline(self, moves: Sequence[IdentityMove], review_item_id: UUID) -> list[Finding]:
         """Move a finding onto the identity a re-audit gives it: same id, so its occurrences and
@@ -739,10 +765,11 @@ def _with_package(candidate: FindingCandidate) -> FindingCandidate:
     """The candidate with its stated package checked, as recording takes it: a purl that
     doesn't parse, or names another package than the filing's, is refused, and is kept
     version-less (the finding spans versions). With no ecosystem stated or settled, the purl's
-    own names it. A fork naming no package is refused. Reading a recorded report back (its
-    identity, its bindings) never checks."""
+    own names it. A fork whose block names no package itself (an ecosystem, or a purl of a
+    known one) is refused, whatever the advisory store could settle, so refusal never depends
+    on the feeds. Reading a recorded report back (its identity, its bindings) never checks."""
     stated = candidate.package
-    if candidate.fork and _filed_package(candidate) is None and (stated is None or not stated.purl):
+    if candidate.fork and not _names_its_package(stated):
         # a fork names the upstream it was copied from (contracts 0009): it is never an import
         raise ValidationError(f"{candidate.label}: a fork names the package it was copied from")
     if stated is None or stated.purl is None:
@@ -756,8 +783,6 @@ def _with_package(candidate: FindingCandidate) -> FindingCandidate:
         update={"package": stated.model_copy(update={"purl": purl.versionless})}
     )
     filed = _filed_package(checked)
-    if filed is None and candidate.fork:
-        raise ValidationError(f"{candidate.label}: a fork names the package it was copied from")
     if filed is not None and not (
         purl.ecosystem is not None and purl.ecosystem.value == filed[0] and purl.names(filed[1])
     ):
@@ -765,6 +790,14 @@ def _with_package(candidate: FindingCandidate) -> FindingCandidate:
             f"{candidate.label}: dependency purl names another package than {filed[0]}/{filed[1]}"
         )
     return checked
+
+
+def _names_its_package(stated: StatedPackage | None) -> bool:
+    """Whether a dependency block names its package's ecosystem itself: stated, or its purl's."""
+    if stated is None:
+        return False
+    purl = Purl.try_parse(stated.purl) if stated.purl else None
+    return stated.ecosystem is not None or (purl is not None and purl.ecosystem is not None)
 
 
 def _scored_per_fingerprint(

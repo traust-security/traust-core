@@ -168,11 +168,12 @@ class IdentityPolicy:
         """The rebaseline ladder: candidates whose fingerprint (`keys`) is a recorded finding's
         need no move; the rest are proposed by equal path set and primary CWE, then overlapping
         paths (Jaccard >= 0.5), then title similarity (>= 0.6), a fork only ever as a fork.
-        Every proposal needs a person."""
+        Every proposal needs a person. A candidate is its label and identity (`move_key`):
+        rows sharing a label are each their own."""
         known = {(v.finding.fingerprint_algo, v.finding.fingerprint) for v in previous}
         reported = {(k.algo, k.value) for k in keys}
         open_ = {
-            c.label: (c, k)
+            move_key(c.label, k): (c, k)
             for c, k in zip(candidates, keys, strict=True)
             if (k.algo, k.value) not in known
         }
@@ -184,12 +185,12 @@ class IdentityPolicy:
         ]
         moves: list[IdentityMove] = []
 
-        def claim(view: FindingView, label: Label, tier: str, **scores: float) -> None:
-            candidate, key = open_.pop(label)
+        def claim(view: FindingView, which: MoveKey, tier: str, **scores: float) -> None:
+            candidate, key = open_.pop(which)
             moves.append(
                 IdentityMove(
                     finding_id=view.finding.id,  # type: ignore[arg-type]
-                    label=label,
+                    label=candidate.label,
                     fingerprint_algo=key.algo,
                     fingerprint=key.value,
                     matched_by=AliasMatchedBy(tier),
@@ -227,6 +228,18 @@ class IdentityPolicy:
             if scored and (best := max(scored, key=lambda t: t[1]))[1] >= 0.6:
                 claim(view, best[0], "title", similarity=best[1])
         return moves
+
+
+MoveKey = tuple[Label, str, str]
+
+
+def move_key(label: Label, key: Fingerprint) -> MoveKey:
+    """Which candidate a move is for: its label and identity, since rows may share a label."""
+    return label, key.algo, key.value
+
+
+def moved(move: IdentityMove) -> MoveKey:
+    return move.label, move.fingerprint_algo, move.fingerprint
 
 
 def _kin(view: FindingView, candidate: FindingCandidate) -> bool:

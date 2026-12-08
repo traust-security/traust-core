@@ -11,8 +11,9 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
+from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import JsonValue, TypeAdapter, computed_field
@@ -198,7 +199,7 @@ from traust_core.v1.services.artifact_publishing import (
     stored_bytes,
 )
 from traust_core.v1.services.findings.cvss import effective
-from traust_core.v1.services.findings.exposures import exposure_key, stored_name
+from traust_core.v1.services.findings.exposures import exposure_key, same_package
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.records import FindingRecords
 from traust_core.v1.services.operations import OpsService, PolicyDenied
@@ -370,6 +371,15 @@ _ITEM_LISTS = ("findings", "candidates")
 _ITEM_KEYS = ("id", "fingerprint", "osv_id")
 
 log = logging.getLogger(__name__)
+
+
+class SnapshotOutcome(StrEnum):
+    """What recording a feed snapshot did: recorded it, found a retry's already recorded, or
+    found the order superseded by a newer one."""
+
+    RECORDED = "recorded"
+    REPEATED = "repeated"
+    SUPERSEDED = "superseded"
 
 
 @dataclass(frozen=True)
@@ -3204,8 +3214,9 @@ class ExposureService:
         raw = FeedDocumentManifest(source=source, documents=documents).to_bytes()
         key = ObjectKey.parse(f"feeds/{source}/manifests/{sha256_hex(raw)}.json")
         snapshot = self._snapshot(_documents_feed(source), key, raw, run_order_id)
-        withdrawn = [] if snapshot == "superseded" else [missing.identifier for missing in gone]
-        if withdrawn and snapshot == "recorded":
+        superseded = snapshot is SnapshotOutcome.SUPERSEDED
+        withdrawn = [] if superseded else [missing.identifier for missing in gone]
+        if withdrawn and snapshot is SnapshotOutcome.RECORDED:
             log.info("%s: %d document(s) withdrawn (404), dropped", source, len(withdrawn))
         return DocumentRefresh(
             source=source,
@@ -3216,11 +3227,11 @@ class ExposureService:
         )
 
     def _states_record(self, source: str, identifier: str, entry: FeedDocument) -> bool:
-        """Whether a fetched document states the record it was asked for."""
-        raw = self._objects.read(_document_object(source, entry.digest), entry.digest)
+        """Whether a fetched document is one the build reads: it states the record it was asked
+        for and its scores parse (`_document_scores`, the builder's own read)."""
         try:
-            _checked_record(source, identifier, raw)
-        except ValidationError:
+            self._document_scores(source, identifier, entry)
+        except (ValidationError, NotFoundError, IntegrityError):
             return False
         return True
 
@@ -3276,7 +3287,7 @@ class ExposureService:
 
     def _snapshot(
         self, feed: str, key: ObjectKey, raw: bytes, run_order_id: UUID | None
-    ) -> Literal["recorded", "repeated", "superseded"]:
+    ) -> SnapshotOutcome:
         """Record the bytes and the feed's snapshot; the retry checks run after the artifact
         insert, which serializes writers of the kind, so concurrent refreshes see each other.
         Says whether it recorded them, a retry found them recorded, or a newer order holds."""
@@ -3289,11 +3300,12 @@ class ExposureService:
             latest = uow.feed_snapshots.latest(feed)
             if run_order_id is not None and latest is not None:
                 if latest.run_order_id == run_order_id and latest.artifact_id == artifact.id:
-                    return "repeated"  # a retry that kept the same bytes
+                    return SnapshotOutcome.REPEATED  # a retry that kept the same bytes
                 if latest.run_order_id != run_order_id and uow.feed_snapshots.for_run_order(
                     feed, run_order_id
                 ):
-                    return "superseded"  # a late retry of an order a newer one has superseded
+                    # a late retry of an order a newer one has superseded
+                    return SnapshotOutcome.SUPERSEDED
             now = self._clock.now()
             # strictly after the latest, so a clock that stepped back can't hide this manifest
             if latest is not None and now <= latest.retrieved_at:
@@ -3304,7 +3316,7 @@ class ExposureService:
                 )
             )
             uow.commit()
-        return "recorded"
+        return SnapshotOutcome.RECORDED
 
     def _required_payload(self, feed: FeedName) -> bytes:
         payload = self.feed_payload(feed)
@@ -3694,18 +3706,24 @@ class StoredAdvisories:
     def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
         """The one ecosystem in which the stored advisory names `module`; None when it names
         the module in none or in more than one, so an ecosystem is never guessed."""
+        ecosystems = {p.ecosystem for p in self._naming(advisory_id, module)}
+        return ecosystems.pop() if len(ecosystems) == 1 else None
+
+    def spelling_of(self, advisory_id: UUID, ecosystem: str, module: str) -> str | None:
+        """The name the stored advisory gives `module` in `ecosystem`, which may spell it in
+        another case its package URLs ignore; None when it names it under no one name."""
+        names = {p.name for p in self._naming(advisory_id, module) if p.ecosystem == ecosystem}
+        return names.pop() if len(names) == 1 else None
+
+    def _naming(self, advisory_id: UUID, module: str) -> list[Package]:
         with self._uow as uow:
             packages = (
                 uow.packages.get(link.package_id)
                 for link in uow.advisory_packages.list_for_advisory(advisory_id)
             )
-            ecosystems = {
-                p.ecosystem
-                for p in packages
-                if p is not None
-                and stored_name(p.ecosystem, p.name) == stored_name(p.ecosystem, module)
-            }
-        return ecosystems.pop() if len(ecosystems) == 1 else None
+            return [
+                p for p in packages if p is not None and same_package(p.ecosystem, p.name, module)
+            ]
 
 
 def _exposure_candidate(

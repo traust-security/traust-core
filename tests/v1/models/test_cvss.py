@@ -16,11 +16,13 @@ from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.cvss import (
     AdvisoryCvss,
+    CvssMatchedScope,
     CvssProduct,
     CvssProductScope,
     CvssPublisher,
     CvssScore,
     CvssSource,
+    FindingPackage,
     csaf_scores,
     cve_list_scores,
     cvss_base_score,
@@ -31,7 +33,7 @@ from traust_core.v1.models.cvss import (
     rh_cve_scores,
     score_of,
 )
-from traust_core.v1.services.findings.cvss import effective
+from traust_core.v1.services.findings.cvss import covers, effective
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "dependencies" / "cvss"
 V31 = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 8.1
@@ -973,6 +975,14 @@ def _sourced_metric(source: str | None, *, namespace: str | None = None) -> Edit
         ("https://vendor.example/psirt/CVE-2099-0101", "https://vendor.example/psirt", True),
         ("https://vendor.example/psirtx/CVE-2099-0101", "https://vendor.example/psirt", False),
         ("https://vendor.example/other/CVE-2099-0101", "https://vendor.example/psirt", False),
+        # under the namespace as written, outside it once its dot segments resolve
+        (
+            "https://vendor.example/psirt/../other/CVE-2099-0101",
+            "https://vendor.example/psirt",
+            False,
+        ),
+        ("https://vendor.example/psirt/%2e%2E/other/CVE", "https://vendor.example/psirt", False),
+        ("https://vendor.example/psirt/./CVE-2099-0101", "https://vendor.example/psirt", False),
     ],
 )
 def test_a_metric_sourced_under_the_publishers_namespace_is_the_vendors(
@@ -982,13 +992,39 @@ def test_a_metric_sourced_under_the_publishers_namespace_is_the_vendors(
     assert (Decimal("4.4") in {s.score for s in scores}) is kept
 
 
-@pytest.mark.parametrize("bad", ["", "not a uri", "/relative/CVE-2099-0101"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "not a uri",
+        "/relative/CVE-2099-0101",
+        "https://[vendor.example/CVE-2099-0101",  # an authority urlsplit can't parse
+        "https://vendor.example:port/CVE-2099-0101",
+    ],
+)
 def test_a_malformed_metric_source_or_self_reference_is_refused(bad: str) -> None:
     with pytest.raises(ValidationError, match="source or self reference is malformed"):
         _v21(_sourced_metric(bad))
 
     def bad_self(doc: dict[str, Any]) -> None:
         doc["document"]["references"][0]["url"] = bad or " "
+
+    with pytest.raises(ValidationError, match="source or self reference is malformed"):
+        _v21(bad_self)
+
+
+@pytest.mark.parametrize("url", [None, "", "https://[vendor.example/self"])
+def test_a_bad_self_reference_refuses_the_document_whatever_its_metrics_name(
+    url: str | None,
+) -> None:
+    """Every `self` reference is checked before any metric is attributed, so a metric with no
+    `source` (or a 2.0 score) is never the vendor's from a document with a malformed one."""
+
+    def bad_self(doc: dict[str, Any]) -> None:
+        reference = {"category": "self", "summary": "this document"}
+        doc["document"]["references"] = [reference | ({} if url is None else {"url": url})]
+        for metric in doc["vulnerabilities"][0]["metrics"]:
+            metric.pop("source", None)
 
     with pytest.raises(ValidationError, match="source or self reference is malformed"):
         _v21(bad_self)
@@ -1011,22 +1047,87 @@ def test_a_products_alternative_purls_are_each_its_own() -> None:
     assert lib.shown().model_dump() == {"purl": lib.purl, "cpe": None, "relationship": None}
 
 
-def test_a_paths_later_nodes_are_named_by_its_product() -> None:
+def _reachable(shown: CvssMatchedScope) -> set[str]:
+    """The product ids a consumer reaches from `matched` through the serialized relationships."""
+    seen: set[str] = set()
+    pending = list(shown.matched)
+    while pending:
+        if (product_id := pending.pop()) not in seen:
+            seen.add(product_id)
+            if (link := shown.products[product_id].relationship) is not None:
+                pending += [link.product_reference, link.relates_to_product_reference]
+    return seen
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_repeated_definitions_listing_the_same_purls_keep_each_one(reverse: bool) -> None:
+    """Two definitions of one product listing the same two streams, in either order, agree:
+    both streams match, a third doesn't."""
+    stream = "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:{}"
+    listed = [stream.format(1), stream.format(2)]
+
+    def repeated(doc: dict[str, Any]) -> None:
+        lib = doc["product_tree"]["branches"][0]["branches"][3]["product"]
+        lib["product_identification_helper"]["purls"] = listed
+        twin = {
+            "product_id": lib["product_id"],
+            "name": lib["name"],
+            "product_identification_helper": {"purls": list(reversed(listed))},
+        }
+        names = doc["product_tree"].setdefault("full_product_names", [])
+        names[:0] = [twin] if reverse else []
+        names += [] if reverse else [twin]
+
+    scope = _scoped(_v21(repeated), "7.5")
+    assert {scope.products["example-lib"].purl, *scope.products["example-lib"].alternatives} == {
+        *listed
+    }
+
+    def finding(n: int) -> FindingPackage:
+        return FindingPackage(ecosystem="rpm", name="example-lib", purl=stream.format(n))
+
+    assert covers(scope, finding(1)) and covers(scope, finding(2))
+    assert not covers(scope, finding(3))
+
+
+def test_a_paths_later_nodes_stay_in_the_build_and_out_of_the_view() -> None:
+    """A view's products are exactly what its serialized relationships reach from what
+    matched (traust-contracts' `cvss_product_scope`): a 2.1 path's later step can't be
+    serialized, so its node stays in the stored build only."""
     image = _scoped(_v21(), "6.1")
     path = image.products["EXP-2:example-image:example-widget"]
     assert path.path == ("EXP-2",)
     shown = image.narrowed({"EXP-2:example-image:example-widget"})
-    assert set(shown.products) == {
-        "EXP-2:example-image:example-widget",
-        "example-widget",
-        "example-image",
-        "EXP-2",
-    }
+    assert (
+        set(shown.products)
+        == _reachable(shown)
+        == {
+            "EXP-2:example-image:example-widget",
+            "example-widget",
+            "example-image",
+        }
+    )
     assert contracts.is_view_value(
         "finding-records", "cvss_product_scope", shown.model_dump(mode="json")
     )
     widget = _scoped(_v21(), "9.8").narrowed({"EXP-1:example-widget"})
-    assert "EXP-2" not in widget.products  # the platform of a path the widget isn't on
+    assert set(widget.products) == _reachable(widget)
+
+
+def test_a_view_shows_the_package_url_a_finding_matched() -> None:
+    lib = "pkg:rpm/example/example-lib?arch=x86_64"
+    scope = CvssProductScope.model_validate(
+        {
+            "scored": ["lib"],
+            "products": {
+                "lib": {"purl": f"{lib}&rpmmod=s:1", "alternatives": [f"{lib}&rpmmod=s:2"]}
+            },
+        }
+    )
+    assert scope.narrowed({"lib"}, {"lib": f"{lib}&rpmmod=s:2"}).products["lib"].purl == (
+        f"{lib}&rpmmod=s:2"
+    )
+    assert scope.narrowed({"lib"}).products["lib"].purl == f"{lib}&rpmmod=s:1"
 
 
 class _Asked(frozenset[str]):

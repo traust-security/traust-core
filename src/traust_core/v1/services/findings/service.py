@@ -106,7 +106,7 @@ from traust_core.v1.services.findings.claims import FindingClaims, retained_clai
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
-from traust_core.v1.services.findings.identity import primary_cwe
+from traust_core.v1.services.findings.identity import moved, primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
     CWE_IDENTIFIER,
@@ -415,7 +415,7 @@ class FindingService:
         for assessment, artifact in self._reports.held(assessments):
             try:
                 report = self._reports.read(artifact)
-                rows = self.intake.row_findings(assessment, report)
+                rows = self.intake.row_findings(assessment, report, advisories=self._advisories)
             except (ConflictError, IntegrityError):
                 # the stored report contradicts what intake admitted: someone must act
                 log.error(
@@ -597,10 +597,11 @@ class FindingService:
                 REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id),
                 self._advisories,
             )
-            by_label = {c.label: c for c in candidates}
+            # the exact row a move is for: rows sharing a label are each their own
+            by_key = dict(zip(self.intake.identities(candidates), candidates, strict=True))
             assert assessment.id is not None
             held += [
-                (assessment.id, by_label[m.label], m)
+                (assessment.id, by_key[moved(m)], m)
                 for m in self.intake.moves(previous, candidates)
                 if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
             ]
