@@ -606,6 +606,7 @@ class FindingDecisions:
                 anyones = True
                 continue
             raws = json.loads(doc.payload)["findings"]
+            unattributed = ambiguous = 0  # readable gapped rows no one finding owns
             for i, (raw, bound) in enumerate(zip(raws, rows, strict=True)):
                 row: StatedAdvisory | None
                 try:
@@ -619,8 +620,25 @@ class FindingDecisions:
                     continue  # unattributed, but it states no gap a finding could lack
                 elif bound:
                     incomplete |= bound  # unreadable, or gapped and binding two findings
+                    ambiguous += row is not None
                 else:
                     anyones = True  # gapped or unreadable, and binding none
+                    unattributed += row is not None
+            if unattributed or ambiguous:
+                # an unreadable row has its own warning; counts only, never the rows' text
+                log.warning(
+                    "assessment %s: artifact %s has %d gapped row(s) binding no finding and %d "
+                    "binding several: their findings' evidence is incomplete",
+                    assessment.id,
+                    artifact.id,
+                    unattributed,
+                    ambiguous,
+                    extra={
+                        "count": unattributed + ambiguous,
+                        "unattributed": unattributed,
+                        "ambiguous": ambiguous,
+                    },
+                )
         return {
             f: tuple(rows)
             for f, rows in stated.items()

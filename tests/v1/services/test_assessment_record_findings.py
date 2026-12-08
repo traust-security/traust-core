@@ -946,10 +946,13 @@ def test_a_document_that_cant_be_read_leaves_every_finding_incomplete(
 
 
 def test_a_gapped_row_that_binds_nothing_leaves_every_finding_incomplete(
-    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A gapped row no identity binds now (a rebaseline moved its finding) may be any admitted
     finding's: a sibling's ungapped row never reads as that finding's whole evidence."""
+    import logging
+
+    from traust_core.v1.services.findings import decisions
     from traust_core.v1.services.findings.intake import FindingIntake
 
     _store_advisory(context, "GHSA-m425-mq94-257g")
@@ -965,7 +968,12 @@ def test_a_gapped_row_that_binds_nothing_leaves_every_finding_incomplete(
         return [frozenset(), second]
 
     monkeypatch.setattr(FindingIntake, "row_candidates", moved)
-    assert list(_prepared(context, assessment).values()) == [None]
+    with caplog.at_level(logging.WARNING, logger=decisions.__name__):
+        assert list(_prepared(context, assessment).values()) == [None]
+    # the withheld evidence is diagnosable: one warning for the artifact, counts only
+    [warning] = [r for r in caplog.records if r.name == decisions.__name__]
+    assert (warning.unattributed, warning.ambiguous) == (1, 0)  # type: ignore[attr-defined]
+    assert "GHSA-m425-mq94-257g" not in logging.Formatter().format(warning)
 
 
 def test_an_ungapped_row_that_binds_two_findings_hides_no_gap(
@@ -1009,3 +1017,26 @@ def test_a_resolved_ecosystem_is_read_once_per_row(
     [evidence] = list(_prepared(context, assessment).values())
     assert evidence is not None
     assert calls == ["google.golang.org/grpc"]
+
+
+def test_a_gapped_row_binding_two_findings_is_logged_once_per_artifact(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from traust_core.v1.services.findings import decisions
+    from traust_core.v1.services.findings.intake import FindingIntake
+
+    assessment = _two_pins(context, ref, gapped=True)
+    real = FindingIntake.row_candidates
+
+    def ambiguous(self: Any, *args: Any, **kwargs: Any) -> list[frozenset[UUID]]:
+        first, second = real(self, *args, **kwargs)
+        return [first | {uuid4()}, second]
+
+    monkeypatch.setattr(FindingIntake, "row_candidates", ambiguous)
+    with caplog.at_level(logging.WARNING, logger=decisions.__name__):
+        [evidence] = list(_prepared(context, assessment).values())
+    assert evidence is None  # its only gapped row can't be attributed
+    [warning] = [r for r in caplog.records if r.name == decisions.__name__]
+    assert (warning.unattributed, warning.ambiguous) == (0, 1)  # type: ignore[attr-defined]
