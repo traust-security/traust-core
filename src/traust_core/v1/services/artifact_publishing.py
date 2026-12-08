@@ -478,6 +478,7 @@ class AssessmentLog:
                     digest=published.digest,
                     kind=published.kind,
                     uri=published.uri,
+                    role=published.role,
                 ),
             )
 
@@ -707,7 +708,12 @@ class ArtifactPublisher:
         with self._uow as uow:
             row, created = _record_imported_with_status(
                 uow,
-                Artifact(digest=primary.sha256, kind=artifact.schema, uri=str(primary.key)),
+                Artifact(
+                    digest=primary.sha256,
+                    kind=artifact.schema,
+                    uri=str(primary.key),
+                    role=artifact.role,
+                ),
                 successor,
                 None if successor is None else lambda row: _live_head(self._objects, row),
             )

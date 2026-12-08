@@ -120,12 +120,53 @@ def _finding_current_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -
     )
 
 
+def _artifact_role_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -> None:
+    """Stamp the report artifacts' roles: the baseline audit and the cumulative restatement
+    share kind = schema = 'report', and the row never kept which was which (the parse-time
+    knowledge died with the publishing call). The one signal that survived is the arrival
+    order per repository, so it is applied here once, at the data level: the earliest report
+    artifact a repository holds is the baseline, every later one is the cumulative
+    restatement — the same approximation consumers make per request, with its known failure
+    (a corpus holding only a restatement labels it baseline) now a stored fact, and a failed
+    heuristic a visible one. Imported report artifacts belong to no repository and keep
+    NULL. Replay is safe: the stamp fills NULLs only."""
+    with engine.begin() as connection:
+        result = connection.execute(
+            sa.text(
+                """
+                WITH ranked AS (
+                    SELECT a.id AS id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY ref.repository_id
+                               ORDER BY a.created_at, a.id
+                           ) AS arrival
+                    FROM artifact AS a
+                    JOIN assessment AS s ON s.id = a.assessment_id
+                    JOIN repository_ref AS ref ON ref.id = s.repository_ref_id
+                    WHERE a.kind = 'report'
+                )
+                UPDATE artifact
+                SET role = CASE WHEN ranked.arrival = 1 THEN 'baseline' ELSE 'cumulative' END
+                FROM ranked
+                WHERE artifact.id = ranked.id AND artifact.role IS NULL
+                """
+            )
+        )
+        stamped = result.rowcount
+    log.info(
+        "data channel: artifact role stamped=%d",
+        stamped,
+        extra={"operation": "data.apply", "outcome": "stamped", "count": stamped},
+    )
+
+
 ENTRIES: tuple[DataMigration, ...] = (
     DataMigration("0001_state_projection_backfill", _state_projection_backfill),
     DataMigration("0002_finding_current_backfill", _finding_current_backfill),
     # the same restamp, run again: the stamp now carries the validity (contracts 0006)
     DataMigration("0003_finding_current_validity_backfill", _finding_current_backfill),
     DataMigration("0004_finding_current_cvss_backfill", _finding_current_backfill),
+    DataMigration("0005_artifact_role_backfill", _artifact_role_backfill),
 )
 
 
