@@ -571,15 +571,17 @@ class FindingDecisions:
     def _stated(self, assessment: Assessment) -> dict[UUID, tuple[StatedAdvisory, ...]]:
         """Each admitted finding's advisory evidence, every row of the assessment's report or
         scan bound to it in row order, each bound as recording identified it. A finding with
-        no readable bound row is left out: unknown, never "no gap"; one with an unreadable row
-        keeps its readable rows only when one states a gap. A missing document, or one whose
+        no readable bound row is left out: unknown, never "no gap". A finding whose evidence is
+        incomplete, a bound row unreadable or a row that binds it and another finding at once
+        (which one's gap that row carries can't be told), keeps its readable rows only when one
+        states a gap: nothing missing can take that gap away. A missing document, or one whose
         content can't be read or bound, only leaves its findings unknown; a store failure or a
         corrupt claim history still raises. The warnings name the failure's class, never its
         text: that quotes the document."""
         if self._intake is None:
             return {}
         stated: dict[UUID, list[StatedAdvisory]] = defaultdict(list)
-        unreadable: set[UUID] = set()
+        incomplete: set[UUID] = set()
         for _, artifact in self._log.documents([assessment], list(_STATED_DOCUMENTS)):
             try:
                 doc = _STATED_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
@@ -587,13 +589,15 @@ class FindingDecisions:
                 self._degraded(assessment, artifact, error, "can't be read")
                 continue
             try:
-                rows = self._intake.row_findings(assessment, doc, advisories=self._advisories)
+                rows = self._intake.row_candidates(assessment, doc, advisories=self._advisories)
             except UnboundRowError as error:
                 self._degraded(assessment, artifact, error, "can't be bound to its findings")
                 continue
-            for raw, finding_id in zip(json.loads(doc.payload)["findings"], rows, strict=True):
-                if finding_id is None:
+            for raw, bound in zip(json.loads(doc.payload)["findings"], rows, strict=True):
+                if len(bound) != 1:
+                    incomplete |= bound
                     continue
+                [finding_id] = bound
                 try:
                     stated[finding_id].append(StatedAdvisory.of_row(StatedRow.model_validate(raw)))
                 except pydantic.ValidationError as error:
@@ -603,11 +607,11 @@ class FindingDecisions:
                         error,
                         f"states finding {finding_id}'s evidence unreadably",
                     )
-                    unreadable.add(finding_id)
+                    incomplete.add(finding_id)
         return {
             f: tuple(rows)
             for f, rows in stated.items()
-            if f not in unreadable or any(r.dependency and r.dependency.gap for r in rows)
+            if f not in incomplete or any(r.dependency and r.dependency.gap for r in rows)
         }
 
     @staticmethod

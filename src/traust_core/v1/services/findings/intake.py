@@ -297,19 +297,43 @@ class FindingIntake:
         advisories: StoredAdvisories | None = None,
     ) -> list[UUID | None]:
         """Each report or scan row's admitted finding, in row order (None for a row that
-        identifies none): the per-row binding a reader uses to pick a finding's own row even
-        when two rows share a label. With `advisories`, a row naming a stored advisory is
-        identified by its exposure, as recording identified it (`with_exposures`). `strict`
-        refuses an admitted finding no row covers. The repository and its retained claim
-        identities are read once for the whole document, not once per row."""
+        identifies none, or two: `row_candidates`): the per-row binding a reader uses to pick
+        a finding's own row even when two rows share a label. `strict` refuses an admitted
+        finding no row covers."""
+        rows = [
+            next(iter(bound)) if len(bound) == 1 else None
+            for bound in self.row_candidates(assessment, doc, advisories=advisories)
+        ]
+        if strict and {f for f in rows if f is not None} != set(self._admitted(assessment)):
+            raise IntegrityError(
+                f"assessment {assessment.id}: report labels do not cover its admitted findings"
+            )
+        return rows
+
+    def row_candidates(
+        self,
+        assessment: Assessment,
+        doc: ReportArtifact | VulnFindingsArtifact,
+        *,
+        advisories: StoredAdvisories | None = None,
+    ) -> list[frozenset[UUID]]:
+        """Each report or scan row's admitted findings, in row order: empty for a row that
+        identifies none, one for a bound row. With `advisories`, a row naming a stored advisory
+        is tried by its exposure, as recording identified it (`with_exposures`), and by the
+        report's own identity: an advisory stored only after the assessment was recorded leaves
+        its occurrence under the report identity. Two findings mean the two identities bind two
+        (an alias stored later names another row's exposure): which one recording bound can't
+        be told. An identity the current rules can't compute is no candidate (recording
+        couldn't have used it either); a row with none raises `UnboundRowError`. The repository
+        and its retained claim identities are read once for the whole document, not per row."""
         assert assessment.id is not None
+        admitted = set(self._admitted(assessment))
         with self._uow as uow:
             _, repository = self._inventory.resolve(assessment.repository_ref_id)
             assert repository.id is not None
             repository_id = repository.id
-            admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)}
             identities, _ = self._claimed_identities(uow, repository_id)
-            rows: list[UUID | None] = []
+            rows: list[frozenset[UUID]] = []
             stated = (
                 FindingCandidate.of_report(doc.findings, repository_id)
                 if isinstance(doc, ReportArtifact)
@@ -317,31 +341,29 @@ class FindingIntake:
             )
             exposed = with_exposures(doc, stated, advisories)
             for plain, candidate in zip(stated, exposed, strict=True):
-                # the exposure identity or the report's own: an advisory stored only after the
-                # assessment was recorded leaves its occurrence under the report identity. When
-                # both bind, to two findings (an alias stored later names another row's
-                # exposure), which one recording bound can't be told: the row binds neither.
-                bound: set[UUID] = set()
+                fingerprints, refused = [], None
                 for tried in dict.fromkeys((candidate, plain)):
                     try:
-                        fingerprint = self._fingerprint(
-                            repository, self._validate(tried), "intake binding"
+                        fingerprints.append(
+                            self._fingerprint(repository, self._validate(tried), "intake binding")
                         )
                     except ValidationError as error:
-                        raise UnboundRowError(
-                            f"assessment {assessment.id}: row {len(rows)} has no identity"
-                        ) from error
-                    found = self._match(
-                        uow, repository_id, (fingerprint.algo, fingerprint.value), identities
-                    )
-                    if found is not None and found.id in admitted:
-                        bound.add(found.id)
-                rows.append(bound.pop() if len(bound) == 1 else None)
-        if strict and {f for f in rows if f is not None} != admitted:
-            raise IntegrityError(
-                f"assessment {assessment.id}: report labels do not cover its admitted findings"
-            )
+                        refused = error
+                if not fingerprints:
+                    raise UnboundRowError(
+                        f"assessment {assessment.id}: row {len(rows)} has no identity"
+                    ) from refused
+                found = (
+                    self._match(uow, repository_id, (f.algo, f.value), identities)
+                    for f in fingerprints
+                )
+                rows.append(frozenset(f.id for f in found if f is not None and f.id in admitted))
         return rows
+
+    def _admitted(self, assessment: Assessment) -> list[UUID]:
+        assert assessment.id is not None
+        with self._uow as uow:
+            return [o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)]
 
     def _claimed_identities(
         self, uow: TraustUnitOfWork, repository_id: UUID

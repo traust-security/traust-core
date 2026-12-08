@@ -1756,9 +1756,10 @@ class TriageItem(Model):
     """One reported finding to judge: the finding, how this assessment reported it, and where.
     `stated` is the advisory evidence of every row of the assessment's report or scan bound
     to it, in row order (one exposure may span pins); None when no readable row is bound, so
-    an absent gap is unknown, never known absent. When a bound row can't be read, the readable
-    rows stand only if one of them states a gap (the unreadable row can't take a gap away);
-    otherwise `stated` is None."""
+    an absent gap is unknown, never known absent. When the evidence is incomplete (a bound row
+    can't be read, or a row binds this finding and another at once), the readable rows stand
+    only if one of them states a gap (nothing missing can take a gap away); otherwise `stated`
+    is None."""
 
     finding: Finding
     occurrence: Occurrence

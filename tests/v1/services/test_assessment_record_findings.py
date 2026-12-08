@@ -697,8 +697,9 @@ def test_an_alias_stored_later_never_binds_a_row_to_another_finding(
 ) -> None:
     """A row filed under an advisory unknown at recording keeps its report identity; once the
     advisory is stored as an alias of another row's advisory, the row's exposure is that other
-    row's finding. Which one recording bound can't be told, so the row is unknown, never the
-    other finding's."""
+    row's finding. Which one recording bound can't be told, so the row binds neither, and
+    since its gap may be either one's, neither finding reads as gap-free from its other rows:
+    both are unknown, and the gap never lands on the canonical finding."""
     canonical = _store_advisory(context, "GHSA-m425-mq94-257g")
     known = _dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")
     alias = _gapped(_dependency_finding("GRPC-2", "CVE-2023-44487"))
@@ -712,10 +713,7 @@ def test_an_alias_stored_later_never_binds_a_row_to_another_finding(
     assert assessment.id is not None
     items = context.services().findings.decisions.prepare(assessment.id).items
     stated = {i.finding.advisory_id: i.stated for i in items}
-    [canonical_row] = stated[canonical] or ()
-    assert canonical_row.dependency is not None
-    assert canonical_row.dependency.advisory == "GHSA-m425-mq94-257g"
-    assert stated[None] is None  # the alias row's own finding: unknown, never misplaced
+    assert stated == {canonical: None, None: None}
 
 
 @pytest.mark.parametrize(
@@ -835,3 +833,45 @@ def test_a_degraded_read_logs_no_document_text(
     formatted = "\n".join(logging.Formatter().format(r) for r in records)
     assert marker not in formatted and "stale" not in formatted
     assert all(r.exc_info is None for r in records)
+
+
+def _scanned_dependency(label: str, advisory: str, file: str, **dependency: Any) -> dict[str, Any]:
+    return scanned(
+        label,
+        file,
+        None,
+        category="supply-chain",
+        title=f"{advisory} in google.golang.org/grpc ({label})",
+        dependency={
+            "advisory": advisory,
+            "module": "google.golang.org/grpc",
+            "ecosystem": "go",
+            "installed_version": "v1.56.0",
+            **dependency,
+        },
+    )
+
+
+def test_a_row_only_its_exposure_identifies_still_binds(context: Any, ref: UUID) -> None:
+    """A scan row whose location no report identity accepts (`file: "."`) is recorded by its
+    exposure alone: it binds by that, and the scan's other rows keep their evidence."""
+    _store_advisory(context, "GHSA-m425-mq94-257g")
+    _store_advisory(context, "GHSA-qppj-fm5r-hxr3")
+    root = _scanned_dependency("REPO-abcdef0-001", "GHSA-m425-mq94-257g", ".")
+    gapped = _scanned_dependency(
+        "REPO-abcdef0-002",
+        "GHSA-qppj-fm5r-hxr3",
+        "go.mod",
+        classification="not_imported",
+        impact_artifact="0b0e6c2c-3f7e-4d0a-9d3c-7e1f2a4b5c6d",
+        gap="undetermined",
+    )
+    assessment = record(context, scan(root, gapped), ref, AssessmentKind.VULN_SCAN_CANONICAL)
+    stated = {
+        t: [(e.dependency.advisory, e.dependency.gap) for e in v or ()]
+        for t, v in _prepared(context, assessment).items()
+    }
+    assert sorted(stated.values()) == [
+        [("GHSA-m425-mq94-257g", None)],
+        [("GHSA-qppj-fm5r-hxr3", "undetermined")],
+    ]
