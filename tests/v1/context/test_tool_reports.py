@@ -783,28 +783,61 @@ def test_osv_sbom_offline_forwards_local_db_cache_env(
     assert body["candidates"] == []
 
 
-@pytest.mark.parametrize("selector", reports.osv_cache_selectors())
-def test_an_explicit_keep_env_dropping_the_hosts_cache_selector_never_scans_another_database(
-    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch, selector: str
-) -> None:
-    selectors = reports.osv_cache_selectors()
-    for earlier in selectors[: selectors.index(selector)]:
-        monkeypatch.delenv(earlier, raising=False)
-    value = str(tmp_path / "private-cache-marker")
-    monkeypatch.setenv(selector, value)
-    launched = tmp_path / "launched"
-    # launched without the selector, osv-scanner answers from its fallback cache: clean-looking
+# (host variables set, keep_env, the dropped variables the failure names)
+DROPPED_CACHE = [
+    ({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "db"}, ("PATH", "HOME", "TMPDIR"), "OSV_SCANNER_"),
+    ({"HOME": "home"}, ("PATH", "TMPDIR"), "HOME"),
+    ({"TMPDIR": "tmp"}, ("PATH",), "TMPDIR"),  # no user cache: os.TempDir
+    # a relative XDG_CACHE_HOME is an os.UserCacheDir error, so os.TempDir again
+    ({"XDG_CACHE_HOME": "rel/cache", "TMPDIR": "tmp"}, ("PATH", "XDG_CACHE_HOME"), "TMPDIR"),
+]
+
+
+def cache_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, host: dict[str, str]
+) -> dict[str, str]:
+    for name in reports.OSV_CACHE_ENV:
+        monkeypatch.delenv(name, raising=False)
+    values = {
+        name: value if name == "XDG_CACHE_HOME" else str(tmp_path / f"private-{value}-marker")
+        for name, value in host.items()
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    return values
+
+
+def keep_env_context(tmp_path: Path, keep: tuple[str, ...]) -> Context:
+    ctx = Context(
+        Config(home=tmp_path / "store", process=ProcessConfig(keep_env=keep)),
+        clock=FixedClock(NOW),
+    )
+    ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
+    return ctx
+
+
+def launch_marking_fake(bindir: Path, launched: Path) -> None:
+    # launched, osv-scanner answers from whatever database it resolved: clean-looking
     fake(
         bindir,
         "osv-scanner",
         f"open({str(launched)!r}, 'w').close()\n" + "print(json.dumps({'results': []}))\n",
     )
-    kept = tuple(name for name in ("PATH", "HOME") if name != selector)
-    ctx = Context(
-        Config(home=tmp_path / "store", process=ProcessConfig(keep_env=kept)),
-        clock=FixedClock(NOW),
-    )
-    ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
+
+
+@pytest.mark.parametrize(("host", "keep", "named"), DROPPED_CACHE)
+def test_an_explicit_keep_env_that_moves_the_offline_database_never_scans_another_one(
+    tmp_path: Path,
+    bindir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host: dict[str, str],
+    keep: tuple[str, ...],
+    named: str,
+) -> None:
+    values = cache_env(monkeypatch, tmp_path, host)
+    launched = tmp_path / "launched"
+    launch_marking_fake(bindir, launched)
+    ctx = keep_env_context(tmp_path, keep)
     for body in (
         reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60),
         reports.osv_sbom_report(ctx, syft(tmp_path), scanner="osv-scanner", timeout=60),
@@ -812,11 +845,41 @@ def test_an_explicit_keep_env_dropping_the_hosts_cache_selector_never_scans_anot
         prov = body["provenance"]
         assert prov["status"] == "failed" and body["candidates"] == []
         assert prov["failure"]["status"] == "error"
-        assert f"process.keep_env leaves out {selector}" in prov["failure"]["detail"]
-        assert value not in json.dumps(body)
+        assert prov["failure"]["detail"].startswith(f"process.keep_env leaves out {named}")
+        assert not any(value in json.dumps(body) for value in values.values() if "/" in value)
     assert not launched.exists()
     online = reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60, freeze=False)
     assert online["provenance"]["status"] == "complete" and launched.exists()
+
+
+def test_a_dropped_variable_that_does_not_move_the_database_leaves_the_scan_alone(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_env(monkeypatch, tmp_path, {"HOME": "home", "TMPDIR": "tmp"})
+    launched = tmp_path / "launched"
+    launch_marking_fake(bindir, launched)
+    body = reports.osv_report(
+        keep_env_context(tmp_path, ("PATH", "HOME")), tmp_path, scanner="osv-scanner", timeout=60
+    )
+    assert body["provenance"]["status"] == "complete" and launched.exists()
+
+
+@pytest.mark.parametrize(
+    ("env", "platform", "root"),
+    [
+        ({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "/db", "HOME": "/h"}, "linux", "/db"),
+        ({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "", "HOME": "/h"}, "linux", "/h/.cache"),
+        ({"XDG_CACHE_HOME": "/x", "HOME": "/h"}, "linux", "/x"),
+        ({"XDG_CACHE_HOME": "rel", "HOME": "/h", "TMPDIR": "/t"}, "linux", "/t"),
+        ({"XDG_CACHE_HOME": "/x", "HOME": "/h"}, "darwin", "/h/Library/Caches"),
+        ({"TMPDIR": "/t"}, "darwin", "/t"),
+        ({}, "linux", "/tmp"),
+    ],
+)
+def test_the_cache_root_follows_osv_scanners_own_resolution(
+    env: dict[str, str], platform: str, root: str
+) -> None:
+    assert reports.osv_cache_root(env, platform) == root
 
 
 @pytest.mark.parametrize(
@@ -844,19 +907,6 @@ def test_an_sbom_with_nothing_to_look_up_completes_whatever_keep_env_drops(
     prov = body["provenance"]
     assert prov["status"] == "complete" and body["candidates"] == []
     assert prov["grype_dedupe"] == {"also_in_grype": 0, "osv_only": 0}
-
-
-@pytest.mark.parametrize(
-    ("platform", "selectors"),
-    [
-        ("linux", ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME", "HOME")),
-        ("darwin", ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "HOME")),
-    ],
-)
-def test_the_cache_selectors_follow_osv_scanners_own_order(
-    platform: str, selectors: tuple[str, ...]
-) -> None:
-    assert reports.osv_cache_selectors(platform) == selectors
 
 
 @pytest.mark.parametrize("scanner", ["osv-scanner", None])

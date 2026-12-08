@@ -45,6 +45,7 @@ from traust_core.v1.providers.tools.yara import YARA_TIMEOUT
 from traust_core.v1.services.provider_catalog import ToolStamp
 
 if TYPE_CHECKING:
+    from traust_core.v1.context.config import ProcessConfig
     from traust_core.v1.context.context import Context
 
 Doc = dict[str, Any]
@@ -55,6 +56,8 @@ HEAD_SECONDS = 15.0
 OSV_SCANNER_OK_EXITS = (0, 1)
 # Env vars osv-scanner reads to locate an adopter-provided offline OSV database.
 OSV_SCANNER_KEEP_ENV = ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME")
+# Everything osv-scanner's offline database location depends on (`osv_cache_root`).
+OSV_CACHE_ENV = ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME", "HOME", "TMPDIR")
 OSV_AIR_GAPPED_HELP = (
     "air-gapped OSV scanning needs osv-scanner and an offline OSV database, both "
     "provided by you (the harness installs neither); a traust.yaml process.keep_env is the "
@@ -403,26 +406,35 @@ def _offline(scanner: str, run: Callable[[], Doc]) -> Doc:
         return _failed_body(_error(f"{e} — {OSV_AIR_GAPPED_HELP}"))
 
 
-def osv_cache_selectors(platform: str = sys.platform) -> tuple[str, ...]:
-    """What locates osv-scanner's offline database, in its order: its own variable, then Go's
-    os.UserCacheDir (XDG_CACHE_HOME, which macOS ignores, then HOME)."""
-    xdg = () if platform == "darwin" else ("XDG_CACHE_HOME",)
-    return ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", *xdg, "HOME")
+def osv_cache_root(env: Mapping[str, str], platform: str = sys.platform) -> str:
+    """Where osv-scanner looks for its offline database under `env`: its own variable, else Go's
+    os.UserCacheDir, else os.TempDir. A relative XDG_CACHE_HOME or no HOME errors in the second."""
+    if root := env.get("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"):
+        return root
+    home, xdg = env.get("HOME"), env.get("XDG_CACHE_HOME")
+    if platform == "darwin":
+        if home:
+            return f"{home}/Library/Caches"
+    elif xdg:
+        if Path(xdg).is_absolute():
+            return xdg
+    elif home:
+        return f"{home}/.cache"
+    return env.get("TMPDIR") or "/tmp"
 
 
 def _hidden_cache(ctx: Context) -> RunFailure | None:
-    """The host's cache selector when an explicit process.keep_env drops it: osv-scanner would
-    fall back to another cache and a database nobody chose, so the scan never runs."""
-    process = ctx.config.process
-    if "keep_env" not in process.model_fields_set:
+    """The host's cache variables process.keep_env drops when that moves osv-scanner's offline
+    database: it would read one nobody chose, so the scan never runs. Values are never named."""
+    keep = _kept_env(ctx.config.process, OSV_SCANNER_KEEP_ENV)
+    child = {name: os.environ[name] for name in keep if name in os.environ}
+    if osv_cache_root(child) == osv_cache_root(os.environ):
         return None
-    selector = next((name for name in osv_cache_selectors() if os.environ.get(name)), None)
-    if selector is None or selector in process.keep_env:
-        return None
+    dropped = ", ".join(n for n in OSV_CACHE_ENV if os.environ.get(n) and n not in keep)
     return _error(
-        f"process.keep_env leaves out {selector}, which locates osv-scanner's offline database "
-        "on this host: without it osv-scanner would read another database, so the scan did not "
-        f"run; list {selector} in process.keep_env"
+        f"process.keep_env leaves out {dropped}, which this host uses to locate osv-scanner's "
+        "offline database: without them osv-scanner would read another database, so the scan "
+        f"did not run; list {dropped} in process.keep_env"
     )
 
 
@@ -480,15 +492,18 @@ def _runner(
     *,
     extra_keep_env: Sequence[str] = (),
 ) -> ProcessRunner:
-    process = ctx.config.process
+    return ProcessRunner(
+        {Path(b).name for b in binaries},
+        keep_env=_kept_env(ctx.config.process, extra_keep_env),
+        timeout_seconds=timeout,
+    )
+
+
+def _kept_env(process: ProcessConfig, extra_keep_env: Sequence[str]) -> tuple[str, ...]:
     # an operator's explicit process.keep_env is the whole policy; extras only extend the default
     explicit = "keep_env" in process.model_fields_set
     keep = process.keep_env if explicit else (*process.keep_env, *extra_keep_env)
-    return ProcessRunner(
-        {Path(b).name for b in binaries},
-        keep_env=tuple(dict.fromkeys(keep)),
-        timeout_seconds=timeout,
-    )
+    return tuple(dict.fromkeys(keep))
 
 
 def _head(ctx: Context, repo: Path) -> str | None:
