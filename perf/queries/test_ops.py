@@ -422,3 +422,11 @@ def test_find_open_whole_repo_is_null_stays_indexed(engine: sa.Engine, explained
 
     (stmt,) = explained(lookup)
     fast(stmt, "idx_ops_run_order_asset_state", 5)
+
+
+def test_a_reports_builds_for_its_input_by_index(explained: Profile) -> None:
+    built = (OrderState.SUCCEEDED, OrderState.DEGRADED)
+    (listed,) = explained(
+        lambda uow: uow.run_orders.list_with_input("report", UUID(int=1), built, 10)
+    )
+    fast(listed, "idx_ops_run_order_input", 5)
