@@ -20,7 +20,7 @@ from traust_core.v1.context.tools import (
     yara_engine,
 )
 from traust_core.v1.errors import ConfigError, TraustError, ValidationError
-from traust_core.v1.models.dependencies import ImpactState
+from traust_core.v1.models.dependencies import FailureReason, RunFailure
 from traust_core.v1.models.rule_mining import RuleQualityReport
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner, ProcessTimeout
@@ -277,7 +277,11 @@ def osv_report(
     def run() -> Doc:
         done, invocation = osv.run_scanner(process, scanner, repo, timeout, freeze=freeze)
         if done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT:
-            return _not_scanned(done, invocation, osv.scanner_version(process, scanner) or "")
+            body = _failed_body(_not_scanned(done.returncode))
+            body["provenance"].update(
+                tool_version=osv.scanner_version(process, scanner) or "", invocation=invocation
+            )
+            return body
         scan = _scanner_json(done, json_first=True)
         return {
             "provenance": {
@@ -332,7 +336,9 @@ def osv_sbom_report(
 
         body = _offline(scanner, run)
         osv_sbom.with_stats(body["provenance"], stats, doc)
-        osv_sbom.unversioned_gap(body["provenance"], packages, stats)
+        gap = osv_sbom.unversioned_gap(len(packages), stats["skipped_unversioned"])
+        if gap is not None and body["provenance"]["status"] != "failed":
+            body["provenance"].update(status="failed", failure=gap.model_dump(mode="json"))
     if grype is not None:
         grype_doc = dict(grype)
         matches = osv_sbom.grype_os_installed_matches(grype_doc, doc)
@@ -384,37 +390,39 @@ def _offline(scanner: str, run: Callable[[], Doc]) -> Doc:
     """An osv-scanner run, or a failed body naming the air-gapped setup when the binary is
     missing, times out or fails: never a clean-looking scan."""
     if not shutil.which(scanner):
-        return _failed_body(f"osv-scanner not found ({scanner}): {OSV_AIR_GAPPED_HELP}")
+        return _failed_body(_error(f"osv-scanner not found ({scanner}): {OSV_AIR_GAPPED_HELP}"))
     try:
         return run()
     except ProcessTimeout as e:
-        return _failed_body(f"{e.__cause__} — {OSV_AIR_GAPPED_HELP}")
+        return _failed_body(_error(f"{e.__cause__} — {OSV_AIR_GAPPED_HELP}"))
     except RuntimeError as e:
-        return _failed_body(f"{e} — {OSV_AIR_GAPPED_HELP}")
+        return _failed_body(_error(f"{e} — {OSV_AIR_GAPPED_HELP}"))
 
 
-def _failed_body(detail: str, status: str = "error") -> Doc:
+def _error(detail: str) -> RunFailure:
+    return RunFailure(status=FailureReason.ERROR, detail=detail)
+
+
+def _failed_body(failure: RunFailure) -> Doc:
     return {
         "provenance": {
             "source": "osv-scanner",
             "status": "failed",
-            "failure": {"status": status, "detail": detail},
+            "failure": failure.model_dump(mode="json"),
         },
         "candidates": [],
     }
 
 
-def _not_scanned(done: ProcessResult, invocation: str, tool_version: str) -> Doc:
+def _not_scanned(returncode: int) -> RunFailure:
     """osv-scanner found no package source (exit 128): nothing was scanned, so the checkout's
     dependencies are a coverage gap, never zero advisories. Its stderr stays out of the report."""
-    body = _failed_body(
-        f"osv-scanner found no package source it can scan (exit {done.returncode}), so no "
+    return RunFailure(
+        status=FailureReason.COVERAGE_UNKNOWN,
+        detail=f"osv-scanner found no package source it can scan (exit {returncode}), so no "
         "dependency was checked: a checkout without a lockfile needs one, an SBOM or a build to "
         "establish its installed versions",
-        ImpactState.COVERAGE_UNKNOWN.value,
     )
-    body["provenance"].update(tool_version=tool_version, invocation=invocation)
-    return body
 
 
 def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:

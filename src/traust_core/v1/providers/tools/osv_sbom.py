@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from traust_core.v1.errors import ValidationError
-from traust_core.v1.models.dependencies import ImpactState
+from traust_core.v1.models.dependencies import FailureReason, RunFailure
 from traust_core.v1.models.purl import Purl
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.osv import OsvAdvisoryLookup
@@ -140,19 +140,16 @@ def with_stats(provenance: Doc, stats: Doc, doc: Doc) -> Doc:
     return provenance
 
 
-def unversioned_gap(provenance: Doc, packages: dict[Key, Doc], stats: Doc) -> Doc:
-    """An SBOM whose language packages all lack a usable version looked nothing up: a coverage
+def unversioned_gap(looked_up: int, skipped_unversioned: int) -> RunFailure | None:
+    """An SBOM whose language packages all lack a usable version looks nothing up: a coverage
     gap, never zero advisories. One with no language package stays complete."""
-    if not packages and stats["skipped_unversioned"] and provenance.get("status") != "failed":
-        provenance.update(
-            status="failed",
-            failure={
-                "status": ImpactState.COVERAGE_UNKNOWN.value,
-                "detail": f"{stats['skipped_unversioned']} language package(s) in the SBOM carry "
-                "no usable version, so none was looked up: their advisories are unknown",
-            },
-        )
-    return provenance
+    if looked_up or not skipped_unversioned:
+        return None
+    return RunFailure(
+        status=FailureReason.COVERAGE_UNKNOWN,
+        detail=f"{skipped_unversioned} language package(s) in the SBOM carry no usable version, "
+        "so none was looked up: their advisories are unknown",
+    )
 
 
 def scan_sbom(sbom: Path | Doc, advisories: OsvAdvisoryLookup, clock: Clock) -> Doc:
@@ -164,7 +161,10 @@ def scan_sbom(sbom: Path | Doc, advisories: OsvAdvisoryLookup, clock: Clock) -> 
     )
     packages, stats = collect_sbom_packages(doc)
     candidates, provenance = lookup(packages, advisories, clock)
-    provenance = unversioned_gap(with_stats(provenance, stats, doc), packages, stats)
+    with_stats(provenance, stats, doc)
+    gap = unversioned_gap(len(packages), stats["skipped_unversioned"])
+    if gap is not None and provenance["status"] != "failed":
+        provenance.update(status="failed", failure=gap.model_dump(mode="json"))
     return {"provenance": provenance, "candidates": candidates}
 
 
@@ -175,7 +175,7 @@ def scan(sbom: Path, advisories: OsvAdvisoryLookup, clock: Clock) -> Doc:
     if prov["status"] == "failed":
         failure = prov.get("failure") or {}
         detail = failure.get("detail") or "no package was answered"
-        if failure.get("status") == ImpactState.COVERAGE_UNKNOWN:
+        if failure.get("status") == FailureReason.COVERAGE_UNKNOWN:
             raise RuntimeError(f"OSV over the SBOM looked nothing up: {detail}")
         raise RuntimeError(f"OSV API unavailable at {prov['base_url']}: {detail}")
     return doc

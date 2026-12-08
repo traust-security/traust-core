@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from tests.v1.providers.tools.osv_support import CLOCK, FakeLookup, Key
-from traust_core.v1.models.dependencies import AdvisoryHits
+from traust_core.v1.models.dependencies import AdvisoryHits, FailureReason, RunFailure
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.process import ProcessResult
 from traust_core.v1.providers.tools import osv_sbom as m
@@ -96,6 +96,24 @@ def test_what_is_sent() -> None:
     assert packages[("PyPI", "requests", "2.19.0")]["sources"] == ["/opt/app-root/lib/requests"]
     assert stats["skipped_unversioned"] == 1  # the Go main module
     assert stats["unsupported_types"] == {"binary": 1}  # grype's CPE matching covers it
+
+
+@pytest.mark.parametrize(
+    ("looked_up", "unversioned", "gap"),
+    [
+        (0, 2, FailureReason.COVERAGE_UNKNOWN),
+        (0, 0, None),  # no language package: the SBOM itself is the coverage
+        (1, 2, None),  # something was looked up
+    ],
+)
+def test_the_unversioned_gap_is_a_typed_failure_decided_from_the_counts(
+    looked_up: int, unversioned: int, gap: FailureReason | None
+) -> None:
+    failure = m.unversioned_gap(looked_up, unversioned)
+    assert (failure.status if failure else None) == gap
+    if failure is not None:
+        assert isinstance(failure, RunFailure)
+        assert failure.detail.startswith("2 language package(s) in the SBOM carry no usable")
 
 
 def test_cyclonedx_is_refused(tmp_path: Path) -> None:

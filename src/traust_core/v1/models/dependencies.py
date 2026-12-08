@@ -1071,6 +1071,24 @@ def repo_label(url: str) -> str:
     return "repo:" + url.removeprefix("https://").removeprefix("http://")
 
 
+class FailureReason(StrEnum):
+    """Why a scanner run didn't scan: `providers.http.failure_status`'s words, or D11's
+    `coverage_unknown` (nothing it could look up). `unknown` reads any other text."""
+
+    ERROR = "error"
+    QUOTA_DEFERRED = "quota-deferred"
+    UNREACHABLE = "unreachable"
+    COVERAGE_UNKNOWN = ImpactState.COVERAGE_UNKNOWN.value
+    UNKNOWN = "unknown"
+
+
+class RunFailure(Model):
+    """A failed scanner run's `failure` block: why, and fixed text saying what to do."""
+
+    status: FailureReason
+    detail: str
+
+
 class MatchScanner(StrEnum):
     """The deterministic scanners whose advisory matches the adjudication joins (plan step 3):
     the OSV pre-scan, grype over a syft SBOM (a checkout's or an image's), and govulncheck."""
