@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib
 from datetime import UTC, datetime, timedelta
 
+import boto3
 import pytest
+from moto import mock_aws
 
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import Seed, apart
@@ -14,6 +16,7 @@ from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories import InMemoryObjectStore
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.repositories.objects.s3 import S3ObjectStore
 from traust_core.v1.repositories.objects.store import ObjectKey, ObjectStore
 from traust_core.v1.services.retention import _CURSOR, ArtifactRetention
 
@@ -25,13 +28,13 @@ BUILDS = "insight-builds"
 WEEK = timedelta(days=7)
 
 
-def _document(seed: Seed, store: InMemoryObjectStore, uri: str, kind: str, **kw) -> Artifact:
+def _document(seed: Seed, store: ObjectStore, uri: str, kind: str, **kw: object) -> Artifact:
     body = f'{{"uri": "{uri}"}}'.encode()
     store.put(ObjectKey.parse(uri), body)
     return seed.artifact(kind=kind, digest=f"sha256:{body.hex()}", uri=uri, **kw)
 
 
-def _imported(seed: Seed, store: InMemoryObjectStore, uri: str, kind: str = LIVENESS) -> Artifact:
+def _imported(seed: Seed, store: ObjectStore, uri: str, kind: str = LIVENESS) -> Artifact:
     return _document(seed, store, uri, kind, assessment_id=None)
 
 
@@ -304,6 +307,80 @@ def test_an_absent_store_fails_the_kind_instead_of_pruning_nothing(
 
     assert pruned is not None and pruned.stopped == "RepositoryError" and pruned.deleted == 0
     assert store.exists(ObjectKey.parse(old.uri))  # nothing was pruned on a suspicion
+
+
+@pytest.mark.parametrize("versioning", [None, "Enabled", "Suspended"])
+def test_s3_retention_removes_bytes_only_in_an_unversioned_bucket(
+    uow: SqlTraustUnitOfWork, seed: Seed, versioning: str | None
+) -> None:
+    bucket = "retained-artifacts"
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket=bucket)
+        if versioning is not None:
+            client.put_bucket_versioning(
+                Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+            )
+        store = S3ObjectStore(bucket, client=client)
+        row = _imported(seed, store, "artifacts/repo-liveness/old.json")
+        if versioning == "Suspended":
+            client.put_bucket_versioning(
+                Bucket=bucket, VersioningConfiguration={"Status": "Suspended"}
+            )
+        sweep_at = _after(row, WEEK + timedelta(seconds=1))
+        retention = _retention(uow, store, sweep_at, **{LIVENESS: WEEK})
+
+        swept = retention.sweep(full=True)
+        versions = client.list_object_versions(Bucket=bucket, Prefix=row.uri)
+        assert not versions.get("DeleteMarkers")
+        if versioning is None:
+            assert swept.complete and swept.kinds[0].deleted == 1
+            assert not versions.get("Versions")
+            assert not store.exists(ObjectKey.parse(row.uri))
+        else:
+            assert not swept.complete and swept.kinds[0].deleted == 0
+            assert len(versions["Versions"]) == 1
+            assert store.exists(ObjectKey.parse(row.uri))
+
+
+@pytest.mark.parametrize("failure", ["listing_denied", "versioning_changed"])
+def test_s3_retention_does_not_count_failed_reclamation_or_advance(
+    uow: SqlTraustUnitOfWork, seed: Seed, failure: str
+) -> None:
+    bucket = "retained-artifacts"
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket=bucket)
+        store = S3ObjectStore(bucket, client=client)
+        row = _imported(seed, store, "artifacts/repo-liveness/old.json")
+        sweep_at = _after(row, WEEK + timedelta(seconds=1))
+        retention = _retention(uow, store, sweep_at, **{LIVENESS: WEEK})
+
+        if failure == "listing_denied":
+            from botocore.exceptions import ClientError
+
+            def deny_listing(**_: object) -> None:
+                raise ClientError({"Error": {"Code": "AccessDenied"}}, "ListObjectsV2")
+
+            client.meta.events.register("before-call.s3.ListObjectsV2", deny_listing)
+        else:
+
+            def enable_versioning(**_: object) -> None:
+                client.put_bucket_versioning(
+                    Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+                )
+
+            client.meta.events.register("before-call.s3.DeleteObject", enable_versioning)
+
+        swept = retention.sweep()
+
+        assert not swept.complete
+        assert swept.kinds[0].deleted == 0
+        versions = client.list_object_versions(Bucket=bucket, Prefix=row.uri)
+        assert len(versions["Versions"]) == 1
+        assert bool(versions.get("DeleteMarkers")) is (failure == "versioning_changed")
+        cursor = client.list_object_versions(Bucket=bucket, Prefix=_CURSOR.format(kind=LIVENESS))
+        assert not cursor.get("Versions")
 
 
 def test_a_pass_resumes_where_the_last_one_stopped(uow: SqlTraustUnitOfWork, seed: Seed) -> None:

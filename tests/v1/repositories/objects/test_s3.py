@@ -98,6 +98,19 @@ def test_prefix_scoped_permissions_allow_storage_without_bucket_wide_access(
     assert not store.exists(ObjectKey.parse("missing.json"))
 
 
+def test_retention_fails_closed_when_bucket_versioning_cannot_be_read(client: BaseClient) -> None:
+    store = S3ObjectStore("traust", client=client, prefix="deploy-a")
+    with Stubber(client) as stub:
+        stub.add_client_error(
+            "get_bucket_versioning",
+            "AccessDenied",
+            http_status_code=403,
+            expected_params={"Bucket": "traust"},
+        )
+        with pytest.raises(RepositoryError, match="cannot check versioning"):
+            store.check_reclamation()
+
+
 def test_scoped_list_distinguishes_missing_key_403_from_denied_existing_key(
     client: BaseClient,
 ) -> None:

@@ -22,7 +22,7 @@ from traust_core.v1.errors import NotFoundError, RepositoryError, ValidationErro
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.base import Dto
 from traust_core.v1.providers.clock import Clock
-from traust_core.v1.repositories.objects.store import ObjectKey, ObjectStore
+from traust_core.v1.repositories.objects.store import ObjectKey, ObjectStore, ReclamationCheck
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
 from traust_core.v1.services.artifact_publishing import ArtifactLane
 
@@ -94,11 +94,12 @@ class ArtifactRetention:
         first = True
         while rows := self._expired(kind, cutoff, cursor):
             if first:
-                # A row to walk means the store has to be there: an absent volume is a failure,
-                # never an empty store whose objects have all "already gone".
+                # Check that the store is there and that pruning actually reclaims its bytes.
                 first = False
                 try:
                     self._objects.ready()
+                    if isinstance(self._objects, ReclamationCheck):
+                        self._objects.check_reclamation()
                 except RepositoryError as e:
                     return self._failed(kind, window, e, deleted, retained, unreadable)
             kept: set[str] | None = None

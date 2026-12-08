@@ -51,12 +51,7 @@ def _check_migrations(ctx: Any) -> None:
 
 
 def _check_object_store(ctx: Any) -> None:
-    # artifacts_path() raises when s3 is configured, so it is only read for a
-    # local store — hoisting it unconditionally made every S3 deployment report
-    # object_store failed, 503 forever (the review's REGRESSION).
-    s3_configured = ctx.config.artifacts.s3 is not None
-    local_root = None if s3_configured else ctx.config.artifacts_path()
-    object_store_answers(ctx.object_store, s3_configured=s3_configured, local_root=local_root)
+    object_store_answers(ctx.object_store)
 
 
 @router.get("/v1/readyz", response_model=None)
