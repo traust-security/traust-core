@@ -178,7 +178,7 @@ class _Tests(Dto):
     fixtest_results: dict[str, JsonValue]
 
 
-class _DryRun(Dto):
+class _OfflineScan(Dto):
     results: tuple[JsonValue, ...]
     errors: tuple[JsonValue, ...]
     skipped_rules: tuple[JsonValue, ...] = ()
@@ -510,7 +510,9 @@ def _process_failure(error: ServiceError | ValidationError) -> str:
     return "native process could not complete"
 
 
-OFFLINE_VALIDATE_DETAIL = "offline validation (dry-run + local rule lints)"
+OFFLINE_VALIDATE_DETAIL = (
+    "offline validation (strict scan of an empty directory + local rule lints)"
+)
 _VALIDATE_CONFIG_CHUNK = 256
 # Well under argv limits (ARG_MAX is 256 KiB on older macOS), whatever the staged path length.
 _VALIDATE_ARGV_BYTES = 64 << 10
@@ -561,7 +563,6 @@ def _validate(
                 argv = [
                     binary,
                     "scan",
-                    "--dryrun",
                     "--strict",
                     "--no-git-ignore",
                     "--json",
@@ -573,14 +574,16 @@ def _validate(
                 result = _run(runner, argv, timeout, budget)
                 output = (result.stdout + result.stderr).decode(errors="replace")
                 if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
-                    issues.append(f"native validate exited {result.returncode} or reported errors")
+                    issues.append(
+                        f"offline strict scan exited {result.returncode} or reported errors"
+                    )
                     break
-                dryrun = _DryRun.model_validate_json(result.stdout)
-                if dryrun.errors:
-                    issues.append("native validate reported errors")
-                if dryrun.skipped_rules:
-                    issues.append("native validate skipped rules")
-                if dryrun.errors or dryrun.skipped_rules:
+                scan = _OfflineScan.model_validate_json(result.stdout)
+                if scan.errors:
+                    issues.append("offline strict scan reported errors")
+                if scan.skipped_rules:
+                    issues.append("offline strict scan skipped rules")
+                if scan.errors or scan.skipped_rules:
                     break
         elif not offline:
             result = _run(runner, [binary, "validate", str(root)], timeout, budget)
@@ -590,7 +593,7 @@ def _validate(
     except NativeBudgetError:
         raise
     except ModelValidationError:
-        issues.append("native validate returned invalid output")
+        issues.append("offline strict scan returned invalid output")
     except (ServiceError, ValidationError) as error:
         issues.append(_process_failure(error))
     detail = "; ".join(issues)[:3000] if issues else (OFFLINE_VALIDATE_DETAIL if offline else "")

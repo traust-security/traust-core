@@ -84,7 +84,7 @@ A read-only server with no recording bindings does not require these credentials
 
 | Key | Effect |
 |---|---|
-| `feeds.osv_access` | `api` (default) queries the OSV API; `air-gapped` reads exported OSV records only (`Context.use_exported_advisories`) and validates Opengrep rules offline via `opengrep scan --dryrun --strict` instead of fetching `p/semgrep-rule-lints`. The feeds registry no longer carries this switch |
+| `feeds.osv_access` | `api` (default) queries the OSV API; `air-gapped` reads exported OSV records only (`Context.use_exported_advisories`) and validates Opengrep rules offline, instead of fetching `p/semgrep-rule-lints`, with `opengrep scan --strict` over an empty directory plus local rule lints. The feeds registry no longer carries this switch |
 | `feeds.api_keys` | feed source -> the environment variable holding its API key (`{nvd: NVD_API_KEY}`). Optional: a source not named goes keyless at its lower rate limit, with no warnings; a named variable that is unset or empty logs an error and the source goes keyless. See [Feed API keys](#feed-api-keys) |
 | `execution.sandbox` | `none` (default) or `podman`: how lanes run a target's own build and test code |
 | `campaign.tracking_reference`, `campaign.display_name` | the tracking key and title reports cite |
@@ -119,7 +119,8 @@ Only fixture paths present in each rule's native `check.matches` count toward co
 Expected autofix outputs such as `policy.fixed.py` cannot supply missing negative cases.
 
 `opengrep_quality_report` checks without a database. Actual scans run native validation
-(`opengrep validate`, or offline `opengrep scan --dryrun --strict` when `feeds.osv_access: air-gapped`)
+(`opengrep validate`, or when `feeds.osv_access: air-gapped` an `opengrep scan --strict` over an empty
+directory plus local rule lints)
 and strict native tests over private snapshots and then consume those same snapshots.
 Missing fixtures, skipped/unreported tests, unknown test IDs, duplicate rule IDs, failed
 assertions, abnormal native exits, or invalid enabled sources refuse the run; there is no

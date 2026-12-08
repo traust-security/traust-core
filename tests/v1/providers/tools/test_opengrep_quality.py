@@ -78,22 +78,22 @@ class NativeRunner:
             elif self.failure == "test-wrong-type":
                 check["passed"] = "true"
             output = json.dumps(data).encode()
-        elif args[1] == "scan" and "--dryrun" in args:
-            if self.failure == "dryrun-exit":
+        elif args[1] == "scan" and "--strict" in args:
+            if self.failure == "offline-scan-exit":
                 code = 7
                 output = b"PRIVATE_NATIVE_SENTINEL"
-            elif self.failure == "dryrun-errors":
+            elif self.failure == "offline-scan-errors":
                 output = (
                     b'{"results":[],"errors":[{"type":"InvalidRuleSchemaError"}],'
                     b'"skipped_rules":[]}'
                 )
-            elif self.failure == "dryrun-skipped":
+            elif self.failure == "offline-scan-skipped":
                 output = b'{"results":[],"errors":[],"skipped_rules":[{"rule_id":"example-rule"}]}'
-            elif self.failure == "dryrun-invalid-json":
+            elif self.failure == "offline-scan-invalid-json":
                 output = b"PRIVATE_NATIVE_SENTINEL"
-            elif self.failure == "dryrun-bad-schema":
+            elif self.failure == "offline-scan-bad-schema":
                 output = b'{"errors":"PRIVATE_NATIVE_SENTINEL"}'
-            elif self.failure == "dryrun-no-results":
+            elif self.failure == "offline-scan-no-results":
                 output = b'{"errors":[]}'
         elif args[1] == "scan":
             self.scanned = True
@@ -780,12 +780,12 @@ def test_large_mixed_packs_plan_single_target_native_work(
 @pytest.mark.parametrize(
     ("failure", "expected_detail"),
     [
-        ("dryrun-exit", "native validate exited 7"),
-        ("dryrun-errors", "native validate reported errors"),
-        ("dryrun-skipped", "native validate skipped rules"),
-        ("dryrun-invalid-json", "native validate returned invalid output"),
-        ("dryrun-bad-schema", "native validate returned invalid output"),
-        ("dryrun-no-results", "native validate returned invalid output"),
+        ("offline-scan-exit", "offline strict scan exited 7"),
+        ("offline-scan-errors", "offline strict scan reported errors"),
+        ("offline-scan-skipped", "offline strict scan skipped rules"),
+        ("offline-scan-invalid-json", "offline strict scan returned invalid output"),
+        ("offline-scan-bad-schema", "offline strict scan returned invalid output"),
+        ("offline-scan-no-results", "offline strict scan returned invalid output"),
     ],
 )
 def test_offline_validation_fails_closed_without_scanning_or_leaking(
@@ -838,8 +838,23 @@ def test_offline_validation_threads_through_scan_additions_intake_and_sweep(
     )
     assert report["outcome"] == "succeeded"
     assert all(call[1] != "validate" for call in scan_runner.calls)
-    assert sum(call[1] == "scan" and "--dryrun" in call for call in scan_runner.calls) == 2
-    assert report["quality_checks"][0]["detail"] == quality.OFFLINE_VALIDATE_DETAIL
+    offline_scans = [call for call in scan_runner.calls if call[1] == "scan" and "--strict" in call]
+    assert len(offline_scans) == 2
+    for call in offline_scans:
+        assert call[:7] == (
+            "opengrep",
+            "scan",
+            "--strict",
+            "--no-git-ignore",
+            "--json",
+            "--quiet",
+            "--config",
+        )
+        assert call[-2] == "--"
+        assert Path(call[-1]).name == "empty"
+    assert report["quality_checks"][0]["detail"] == (
+        "offline validation (strict scan of an empty directory + local rule lints)"
+    )
     intake_runner = NativeRunner()
     intake = intake_rules(
         [str(extra)],
@@ -856,7 +871,7 @@ def test_offline_validation_threads_through_scan_additions_intake_and_sweep(
     )
     assert intake["admitted"] is True
     assert all(call[1] != "validate" for call in intake_runner.calls)
-    assert sum(call[1] == "scan" and "--dryrun" in call for call in intake_runner.calls) == 1
+    assert sum(call[1] == "scan" and "--strict" in call for call in intake_runner.calls) == 1
     assert intake["quality_checks"][0]["detail"] == quality.OFFLINE_VALIDATE_DETAIL
     sweep_runner = NativeRunner()
     monkeypatch.setattr(sweep_provider, "ProcessRunner", lambda *a, **kw: sweep_runner)
@@ -871,7 +886,7 @@ def test_offline_validation_threads_through_scan_additions_intake_and_sweep(
     )
     assert swept.error is None
     assert all(call[1] != "validate" for call in sweep_runner.calls)
-    assert sum(call[1] == "scan" and "--dryrun" in call for call in sweep_runner.calls) == 1
+    assert sum(call[1] == "scan" and "--strict" in call for call in sweep_runner.calls) == 1
     assert swept.quality_checks[0].detail == quality.OFFLINE_VALIDATE_DETAIL
     empty_dir = tmp_path / "empty-pack"
     empty_dir.mkdir()
@@ -972,12 +987,14 @@ def test_offline_validation_batches_ordinary_dir_and_chunks_directory_fixtures(
     with checked_rules([pack], runner, load=yaml_documents, budget=budget, offline=True) as checked:
         assert checked.report.passed
         assert checked.report.checks[0].detail == quality.OFFLINE_VALIDATE_DETAIL
-    dryruns = [call for call in runner.calls if call[1] == "scan" and "--dryrun" in call]
+    offline_scans = [call for call in runner.calls if call[1] == "scan" and "--strict" in call]
     # 1 ordinary dir + 3 directory-fixture configs = 4 targets → 2 chunks of 2
-    assert len(dryruns) == 2
-    first_configs = [dryruns[0][i + 1] for i, arg in enumerate(dryruns[0]) if arg == "--config"]
+    assert len(offline_scans) == 2
+    first_configs = [
+        offline_scans[0][i + 1] for i, arg in enumerate(offline_scans[0]) if arg == "--config"
+    ]
     assert any(Path(c).name == "ordinary" for c in first_configs)
-    assert all(sum(1 for arg in call if arg == "--config") <= 2 for call in dryruns)
+    assert all(sum(1 for arg in call if arg == "--config") <= 2 for call in offline_scans)
 
 
 @pytest.mark.parametrize(
@@ -1342,8 +1359,10 @@ def test_offline_validation_names_a_rule_with_an_empty_fixture_folder(tmp_path: 
         assert checked.report.checks[0].passed
         assert not checked.report.checks[1].passed
         ordinary = staged.parents[3] / "ordinary"
-    dryruns = [call for call in runner.calls if call[1] == "scan" and "--dryrun" in call]
-    configs = [call[i + 1] for call in dryruns for i, arg in enumerate(call) if arg == "--config"]
+    offline_scans = [call for call in runner.calls if call[1] == "scan" and "--strict" in call]
+    configs = [
+        call[i + 1] for call in offline_scans for i, arg in enumerate(call) if arg == "--config"
+    ]
     assert sorted(configs) == sorted([str(ordinary), str(staged)])
 
 
@@ -1451,5 +1470,5 @@ def test_offline_budget_plans_batches_on_the_real_staging_root(
     budget = NativeBudget(FIXED_CLOCK)
     with checked_rules([pack], runner, load=yaml_documents, budget=budget, offline=True) as checked:
         assert checked.report.passed, checked.report.checks
-    assert sum(call[1] == "scan" and "--dryrun" in call for call in runner.calls) == 2
+    assert sum(call[1] == "scan" and "--strict" in call for call in runner.calls) == 2
     assert budget.calls == 0
