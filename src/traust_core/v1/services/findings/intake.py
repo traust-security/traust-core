@@ -137,7 +137,7 @@ class FindingIntake:
         """
         with self._uow as uow:
             _, repo = self._inventory.resolve(self._log.get(assessment_id).repository_ref_id)
-            candidates = tuple(self._validate(c) for c in candidates)
+            candidates = tuple(_with_package(self._validate(c)) for c in candidates)
             catalog: dict[str, UUID] = {}
             pending: dict[UUID, dict[tuple[str, int | None], CodeSpan]] = {}
             baselines: dict[UUID, set[tuple[str, int | None]]] = {}
@@ -242,7 +242,7 @@ class FindingIntake:
     def check(self, repository_id: UUID, candidates: Sequence[FindingCandidate]) -> None:
         """Refuse, writing nothing, what `accept` would refuse: lets a caller check before it
         records the assessment the candidates belong to."""
-        candidates = tuple(self._validate(c) for c in candidates)
+        candidates = tuple(_with_package(self._validate(c)) for c in candidates)
         self._fingerprints(
             self._inventory.get_repository(repository_id), candidates, "the assessment"
         )
@@ -379,12 +379,6 @@ class FindingIntake:
         if candidate.kind is not None:
             contracts.validate_enum("finding_kind", candidate.kind)
         update: dict[str, object] = {"locations": locations, "exposure": exposure}
-        stated = candidate.package
-        if stated is not None and stated.purl is not None:
-            # the purl names the package the finding is filed against, or the filing is refused
-            update["package"] = stated.model_copy(
-                update={"purl": _package_purl(candidate.model_copy(update=update))}
-            )
         if candidate.cvss_vector is not None and candidate.cvss_score is None:
             # the data model's cvss_score: computed from cvss_vector at intake (plan D14); a
             # producer reports the vector, and a vector with no version prefix leaves it null
@@ -488,6 +482,7 @@ class FindingIntake:
                 cwes=candidate.cwes,
                 check_id=candidate.rule if candidate.policy else None,
                 locations=spots,
+                fork=candidate.package is not None and candidate.package.fork,
             ),
             strict=True,
         )
@@ -723,23 +718,30 @@ def _filed_package(candidate: FindingCandidate) -> tuple[str, str, bool] | None:
     return stated.ecosystem, exposures.stored_name(stated.ecosystem, stated.module), stated.fork
 
 
-def _package_purl(candidate: FindingCandidate) -> str:
-    """The filing's package URL as stored, version-less (the finding spans versions); one that
-    doesn't parse, or names another package than the filing's, is refused."""
-    assert candidate.package is not None and candidate.package.purl is not None
-    stated = Purl.try_parse(candidate.package.purl)
-    if stated is None:
+def _with_package(candidate: FindingCandidate) -> FindingCandidate:
+    """The candidate with its stated package checked, as recording takes it: a purl that
+    doesn't parse, or names another package than the filing's, is refused, and is kept
+    version-less (the finding spans versions). With no ecosystem stated or settled, the purl's
+    own names it. Reading a recorded report back (its identity, its bindings) never checks."""
+    stated = candidate.package
+    if stated is None or stated.purl is None:
+        return candidate
+    purl = Purl.try_parse(stated.purl)
+    if purl is None:
         raise ValidationError(f"{candidate.label}: dependency purl is not a package URL")
-    filed = _filed_package(candidate)
-    if filed is None:
-        raise ValidationError(f"{candidate.label}: a dependency purl needs its ecosystem")
-    # casefolded: a purl type that is case-insensitive (`github`) is spelled lower case
-    named = (stated.ecosystem.value, stated.package_id.casefold()) if stated.ecosystem else None
-    if named != (filed[0], filed[1].casefold()):
+    if candidate.exposure is None and stated.ecosystem is None and purl.ecosystem is not None:
+        stated = stated.model_copy(update={"ecosystem": purl.ecosystem.value})
+    checked = candidate.model_copy(
+        update={"package": stated.model_copy(update={"purl": purl.versionless})}
+    )
+    filed = _filed_package(checked)
+    if filed is not None and not (
+        purl.ecosystem is not None and purl.ecosystem.value == filed[0] and purl.names(filed[1])
+    ):
         raise ValidationError(
             f"{candidate.label}: dependency purl names another package than {filed[0]}/{filed[1]}"
         )
-    return stated.versionless
+    return checked
 
 
 def _scored_per_fingerprint(

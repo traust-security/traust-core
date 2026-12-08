@@ -38,6 +38,15 @@ _INFORMATIONAL_QUALIFIERS = frozenset(
 )
 # Distro PURLs carry the vendor as namespace (`pkg:deb/debian/openssl`); the package is `name`.
 _VENDOR_NAMESPACE = frozenset({Ecosystem.RPM, Ecosystem.DEB, Ecosystem.APK})
+# The types whose names compare case-insensitively: packageurl spells these in lower case, and
+# GitHub's owner and repository names ignore case. Every other type (maven) keeps its case.
+_CASE_INSENSITIVE = frozenset({"github", "githubactions", "npm", "pypi", "oci", "apk"})
+
+
+def package_key(purl_type: str, name: str) -> str:
+    """A package name as names of its purl type compare: casefolded only for a type that is
+    case-insensitive."""
+    return name.casefold() if purl_type.lower() in _CASE_INSENSITIVE else name
 
 
 def canonical_package_id(purl_type: str, namespace: str | None, name: str) -> str:
@@ -73,6 +82,10 @@ class Purl:
     @property
     def package_id(self) -> str:
         return canonical_package_id(self.type, self.namespace, self.name)
+
+    def names(self, name: str) -> bool:
+        """Whether `name`, a package's canonical name, is this purl's package."""
+        return package_key(self.type, self.package_id) == package_key(self.type, name)
 
     @property
     def versionless(self) -> str:

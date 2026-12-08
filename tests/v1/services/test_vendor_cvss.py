@@ -121,7 +121,15 @@ def test_a_finding_shows_the_vendors_score_for_its_own_package(
     selected = view.cvss.selected
     assert (selected.source, selected.score) == (CvssSource.VENDOR, Decimal("4.4"))
     assert selected.publisher == VENDOR.model_copy(update={"name": "Example Vendor PSIRT"})
-    assert selected.product_scope.scored == ("EXP-2:example-gadget",)
+    scope = selected.product_scope
+    assert (scope.matched, scope.scored_count) == (("EXP-2:example-gadget",), 1)
+    assert set(scope.products) == {"EXP-2:example-gadget", "example-gadget", "EXP-2"}
+    gadget = Decimal("4.4")
+    unmatched = [
+        s.product_scope for s in view.cvss.authority_scores if s.product_scope and s.score != gadget
+    ]
+    # the vendor's other scores are kept, but carry only their count: nothing of theirs matched
+    assert [(u.matched, dict(u.products), u.scored_count) for u in unmatched] == [((), {}, 1)] * 2
     assert selected.reason == "precedence"
     sources = [(s.source, s.score) for s in view.cvss.authority_scores]
     assert sources[0] == (CvssSource.NIST, Decimal("5.4"))  # every statement kept, NIST's too
@@ -303,28 +311,74 @@ def test_a_refused_vex_document_logs_none_of_its_own_strings(
     assert "CVE-2099-0999" not in caplog.text and "PLANTED" not in caplog.text
 
 
+OTHER = "CVE-2099-0102"
+OTHER_URL = "https://vex.test/2099/cve-2099-0102.json"
+VEX_URL = "https://vex.test/2099/cve-2099-0101.json"
+
+
+def _other_vex() -> bytes:
+    doc = json.loads(VEX.read_text())
+    doc["document"]["tracking"]["id"] = OTHER
+    doc["vulnerabilities"][0]["cve"] = OTHER
+    return json.dumps(doc).encode()
+
+
+def _answer(feeds: Feeds, url: str, status: int) -> None:
+    from traust_core.v1.errors import ServiceError
+
+    feeds.http.answers[url] = ServiceError(f"HTTP {status}", status=status)  # type: ignore[assignment]
+
+
 def test_a_withdrawn_vex_document_is_never_carried_forward(context: Any, ref: UUID) -> None:
+    feeds = Feeds(context, "nvd", "vex")
+    feeds.serve()
+    feeds.http.answers[OTHER_URL] = _other_vex()
+    _store_advisory(context, CVE)
+    exposure = context.services().exposure
+    (view,) = _views(context, ref, _dependency("W-1", "package.json", "example-widget"))
+    assert view.cvss.selected.source is CvssSource.VENDOR
+    assert exposure.refresh_documents("vex", [CVE, OTHER]).withdrawn == ()
+    _answer(feeds, VEX_URL, 404)
+    refreshed = exposure.refresh_documents("vex", [CVE, OTHER])
+    # the source served the other document, so its 404 is an answer: withdrawn, never failed
+    assert (refreshed.withdrawn, refreshed.failed, refreshed.fetched) == ((CVE,), (), (OTHER,))
+    exposure.refresh_advisory_cvss()
+    (gone,) = context.services().findings.list_by_ids([view.finding.id])
+    assert gone.cvss.selected.source is CvssSource.NIST  # the vendor's withdrawn score is gone
+
+
+@pytest.mark.parametrize("other", [404, 503])
+def test_a_source_that_serves_no_document_withdraws_none(
+    context: Any, ref: UUID, other: int
+) -> None:
+    """Every answer a 404 (a moved URL template), or a 404 beside an outage: the source served
+    nothing, so the last manifest stands and the vendor's scores with it."""
     from traust_core.v1.errors import ServiceError
 
     feeds = Feeds(context, "nvd", "vex")
     feeds.serve()
+    feeds.http.answers[OTHER_URL] = _other_vex()
+    _store_advisory(context, CVE)
+    exposure = context.services().exposure
+    (view,) = _views(context, ref, _dependency("W-1", "package.json", "example-widget"))
+    exposure.refresh_documents("vex", [CVE, OTHER])
+    before = exposure.document_manifest("vex")
+    _answer(feeds, VEX_URL, 404)
+    _answer(feeds, OTHER_URL, other)
+    with pytest.raises(ServiceError, match="no document fetched"):
+        exposure.refresh_documents("vex", [CVE, OTHER])
+    assert exposure.document_manifest("vex") == before
+    exposure.refresh_advisory_cvss()
+    (kept,) = context.services().findings.list_by_ids([view.finding.id])
+    assert kept.cvss.selected.source is CvssSource.VENDOR
+
+
+def test_an_outage_keeps_the_last_vex_document(context: Any, ref: UUID) -> None:
+    feeds = Feeds(context, "nvd", "vex")
+    feeds.serve()
     _store_advisory(context, CVE)
     (view,) = _views(context, ref, _dependency("W-1", "package.json", "example-widget"))
-    assert view.cvss.selected.source is CvssSource.VENDOR
-    feeds.http.answers["https://vex.test/2099/cve-2099-0101.json"] = ServiceError(  # type: ignore[assignment]
-        "HTTP 404", status=404
-    )
-    context.services().exposure.refresh_advisory_documents()
-    (gone,) = context.services().findings.list_by_ids([view.finding.id])
-    assert gone.cvss.selected.source is CvssSource.NIST  # the vendor's withdrawn score is gone
-    feeds.http.answers["https://vex.test/2099/cve-2099-0101.json"] = ServiceError(  # type: ignore[assignment]
-        "HTTP 503", status=503
-    )
-    feeds.serve()
-    context.services().exposure.refresh_advisory_documents()
-    feeds.http.answers["https://vex.test/2099/cve-2099-0101.json"] = ServiceError(  # type: ignore[assignment]
-        "HTTP 503", status=503
-    )
+    _answer(feeds, VEX_URL, 503)
     context.services().exposure.refresh_advisory_documents()
     (kept,) = context.services().findings.list_by_ids([view.finding.id])
     assert kept.cvss.selected.source is CvssSource.VENDOR  # an outage keeps the last document
@@ -355,3 +409,55 @@ def test_an_older_build_reads_its_vendor_statements_once_the_feed_is_registered(
     assert after is not None and after.unreadable == ()
     (stated,) = after.scores[UUID(advisory)]
     assert (stated.source, stated.publisher) == (CvssSource.VENDOR, VENDOR)
+
+
+def _wide_vex(count: int) -> bytes:
+    """One score for `count` products, the gadget among them: a widely shipped package."""
+    doc = json.loads(VEX.read_text())
+    tree = doc["product_tree"]
+    tree["full_product_names"] = [
+        {
+            "name": f"example-part-{n}",
+            "product_id": f"part-{n}",
+            "product_identification_helper": {"purl": f"pkg:npm/example-part-{n}"},
+        }
+        for n in range(count)
+    ]
+    tree["relationships"] += [
+        {
+            "category": "default_component_of",
+            "full_product_name": {"name": "a part of Example Platform 2", "product_id": f"P:{n}"},
+            "product_reference": f"part-{n}",
+            "relates_to_product_reference": "EXP-2",
+        }
+        for n in range(count)
+    ]
+    gadget = doc["vulnerabilities"][0]["scores"][2]
+    gadget["products"] += [f"P:{n}" for n in range(count)]
+    return json.dumps(doc).encode()
+
+
+def test_a_finding_page_carries_only_what_matched_of_a_wide_vendor_scope(
+    context: Any, ref: UUID
+) -> None:
+    """A page of findings sharing one score of thousands of products stays the size of what
+    each matched: the whole scope stays in the stored build."""
+    feeds = Feeds(context, "nvd", "vex")
+    feeds.serve(vex=_wide_vex(3000))
+    _store_advisory(context, CVE)
+    views = _views(
+        context,
+        ref,
+        *(
+            _dependency(
+                f"G-{n}", f"app-{n}/package.json", "example-gadget", purl="pkg:npm/example-gadget"
+            )
+            for n in range(5)
+        ),
+    )
+    for view in views:
+        _within_contract(view)
+        scope = view.cvss.selected.product_scope
+        assert (scope.matched, scope.scored_count) == (("EXP-2:example-gadget",), 3001)
+    page = json.dumps([v.model_dump(mode="json") for v in views])
+    assert len(page) < 40_000  # the 3,001-product scope, once per finding, is over a megabyte

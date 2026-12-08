@@ -39,7 +39,7 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings.claims import ApprovedClaim, approved_claims_for, claim_fold
 from traust_core.v1.services.findings.cvss import selection
-from traust_core.v1.services.findings.facts import decision_lines
+from traust_core.v1.services.findings.facts import decision_lines, packages_filed
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.portfolio import Inventory
 
@@ -354,13 +354,7 @@ class FindingCensus:
 def _packages_of(
     uow: TraustUnitOfWork, findings: Sequence[CensusFinding]
 ) -> dict[UUID, FindingPackage]:
-    """Each advisory finding's package, as the views' facts read it (`finding_packages`)."""
-    named = {row[0]: (row[6], row[7]) for row in findings if row[5] is not None and row[6]}
-    if not named:
-        return {}
-    stored = {p.id: p for p in uow.packages.list_by_ids({p for p, _ in named.values()})}
-    return {
-        finding_id: FindingPackage(ecosystem=package.ecosystem, name=package.name, purl=purl)
-        for finding_id, (package_id, purl) in named.items()
-        if (package := stored.get(package_id)) is not None
-    }
+    """Each advisory finding's package, as the views' facts read it (`packages_filed`)."""
+    return packages_filed(
+        uow, {row[0]: (row[6], row[7]) for row in findings if row[5] is not None and row[6]}
+    )

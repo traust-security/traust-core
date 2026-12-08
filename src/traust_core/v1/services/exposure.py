@@ -3155,8 +3155,9 @@ class ExposureService:
         self, source: str, identifiers: Sequence[str], run_order_id: UUID | None = None
     ) -> DocumentRefresh:
         """Snapshot a manifest of exactly these identifiers' documents, a failed fetch keeping the
-        last one, except a vendor's withdrawn one (a `vex` 404, dropped); nothing fetched or
-        withdrawn (or nothing asked) raises and writes nothing."""
+        last one, except a vendor's withdrawn one (a `vex` 404, dropped while the source serves
+        another document in the same refresh); nothing fetched (or nothing asked) raises and
+        writes nothing, so a source answering 404 to every document withdraws none."""
         provider = self._feed_source(source)
         wanted = list(dict.fromkeys(map(_canonical, identifiers)))
         if not wanted:
@@ -3167,18 +3168,18 @@ class ExposureService:
         fetched: list[str] = []
         failed: list[DocumentFailure] = []
         carried: list[str] = []
-        withdrawn: list[str] = []
+        gone: list[DocumentFailure] = []
         for identifier in wanted:
             last = held.get(identifier)
             try:
                 entry = self._fetch_document(source, provider, identifier)
             except (ServiceError, ValidationError) as e:
                 error = _redacted(str(e))
+                if source in _WITHDRAWN_WHEN_GONE and getattr(e, "status", None) == 404:
+                    gone.append(DocumentFailure(identifier=identifier, error=error))
+                    continue
                 log.warning("%s: %s not fetched: %s", source, identifier, error)
                 failed.append(DocumentFailure(identifier=identifier, error=error))
-                if source in _WITHDRAWN_WHEN_GONE and getattr(e, "status", None) == 404:
-                    withdrawn.append(identifier)  # an answer, never an outage: nothing carried
-                    continue
                 if last is not None and self._still_held(source, last):
                     documents[identifier] = last
                     carried.append(identifier)
@@ -3188,16 +3189,26 @@ class ExposureService:
             unchanged = last is not None and last.digest == entry.digest
             documents[identifier] = last if unchanged and last is not None else entry
             fetched.append(identifier)
-        if not fetched and not withdrawn:
+        if not fetched:
+            unserved = [*failed, *gone]
+            for missing in gone:
+                log.warning("%s: %s not fetched: %s", source, missing.identifier, missing.error)
             raise ServiceError(
-                f"{source}: no document fetched ({len(failed)} failed, each logged; "
-                f"first: {failed[0].error})"
+                f"{source}: no document fetched ({len(unserved)} failed, each logged; "
+                f"first: {unserved[0].error})"
             )
+        withdrawn = [missing.identifier for missing in gone]
+        if withdrawn:
+            log.info("%s: %d document(s) withdrawn (404), dropped", source, len(withdrawn))
         raw = FeedDocumentManifest(source=source, documents=documents).to_bytes()
         key = ObjectKey.parse(f"feeds/{source}/manifests/{sha256_hex(raw)}.json")
         self._snapshot(_documents_feed(source), key, raw, run_order_id)
         return DocumentRefresh(
-            source=source, fetched=tuple(fetched), failed=tuple(failed), carried=tuple(carried)
+            source=source,
+            fetched=tuple(fetched),
+            failed=tuple(failed),
+            carried=tuple(carried),
+            withdrawn=tuple(withdrawn),
         )
 
     def document_manifest(self, source: str) -> FeedDocumentManifest | None:

@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 
 from traust_core.v1.models.cvss import (
     CvssProductScope,
@@ -345,6 +346,72 @@ def test_a_case_insensitive_purl_type_matches_its_packages_spelling() -> None:
 def test_a_package_outside_the_ecosystem_vocabulary_never_matches() -> None:
     """A stored package's ecosystem is free text (an SBOM's); one no purl type names can't
     match, so the normal order applies rather than a guessed vendor score."""
-    stray = FindingPackage(ecosystem="NPM", name="example-widget")
+    stray = FindingPackage.of("NPM", "example-widget", None)
+    assert stray is None
     assert not covers(_scope(("w", "pkg:npm/example-widget", None)), stray)
     assert effective(_vex(), stray).chosen is None
+    with pytest.raises(PydanticValidationError):
+        FindingPackage(ecosystem="NPM", name="example-widget")  # type: ignore[arg-type]
+
+
+MAVEN = "pkg:maven/org.example/Widget"
+
+
+@pytest.mark.parametrize(
+    ("package", "matches"),
+    [
+        (FindingPackage(ecosystem="maven", name="org.example:Widget"), True),
+        (FindingPackage(ecosystem="maven", name="org.example:widget"), False),
+        (FindingPackage(ecosystem="maven", name="org.example:widget", purl=MAVEN.lower()), False),
+        (FindingPackage(ecosystem="maven", name="org.example:Widget", purl=MAVEN), True),
+    ],
+)
+def test_a_case_sensitive_purl_type_never_matches_another_case(
+    package: FindingPackage, matches: bool
+) -> None:
+    """Maven keeps its artifacts' case: `Widget` and `widget` are two artifacts."""
+    assert covers(_scope(("m", MAVEN, None)), package) is matches
+
+
+V21_VEX = EXAMPLE_VEX.with_name("csaf-2.1-example-vendor-CVE-2099-0101.json")
+LIB = "pkg:rpm/example/example-lib"
+
+
+@pytest.mark.parametrize(
+    ("package", "selected"),
+    [
+        (FindingPackage(ecosystem="rpm", name="example-lib", purl=f"{LIB}?arch=x86_64"), "7.5"),
+        (FindingPackage(ecosystem="rpm", name="example-lib", purl=LIB), "7.5"),
+        (FindingPackage(ecosystem="rpm", name="example-lib", purl=f"{LIB}?arch=aarch64"), None),
+        (WIDGET, "9.8"),  # through two paths: the highest
+        (GADGET, None),  # its only score is another party's, quoted
+        (
+            FindingPackage(ecosystem="docker", name="example-image", purl="pkg:oci/example-image"),
+            None,
+        ),
+    ],
+)
+def test_a_csaf_21_documents_scores_select_for_their_own_packages(
+    package: FindingPackage, selected: str | None
+) -> None:
+    """The image is a path's platform node, never its component, so its score isn't the
+    image's; the library's alternative purls name one package, never another architecture."""
+    chosen = effective(csaf_scores(V21_VEX.read_bytes(), "CVE-2099-0101"), package).chosen
+    assert (chosen.score if chosen is not None else None) == (
+        Decimal(selected) if selected is not None else None
+    )
+
+
+def test_a_scope_is_walked_once_however_many_findings_it_is_selected_for() -> None:
+    from unittest import mock
+
+    scores = _vex()
+    walks = mock.patch.object(
+        CvssProductScope, "components", autospec=True, side_effect=CvssProductScope.components
+    )
+    with walks as walked:
+        for _ in range(50):
+            effective(scores, WIDGET)
+            effective(scores, UNSCORED)
+    scored = sum(len(s.product_scope.scored) for s in scores if s.product_scope is not None)
+    assert walked.call_count <= scored

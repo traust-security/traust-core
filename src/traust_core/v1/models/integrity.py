@@ -50,17 +50,21 @@ class FingerprintInput(Model):
     cwe: str | None = None
     check_id: str | None = None
     locations: tuple[FingerprintLocation, ...] = ()
+    # the finding's dependency is a fork (`dependency.fork`), never an import of the package
+    fork: bool = False
 
     @classmethod
     def from_report(cls, finding: Mapping[str, Any], repo: str | None) -> FingerprintInput:
         def text(value: object) -> str | None:
             return value if isinstance(value, str) else None
 
+        dependency = finding.get("dependency")
         return cls(
             repo=repo or "",
             cwes=tuple(c for c in finding.get("cwes") or () if isinstance(c, str)),
             cwe=text(finding.get("cwe")),
             check_id=text(finding.get("check_id")),
+            fork=isinstance(dependency, Mapping) and dependency.get("fork") is True,
             locations=tuple(
                 FingerprintLocation(path=text(loc.get("path")), resource=text(loc.get("resource")))
                 for loc in finding.get("locations") or ()

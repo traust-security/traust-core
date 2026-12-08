@@ -1138,6 +1138,8 @@ class ContainerFindingsView:
         )
         categories = set(filter.categories)
         packages = self._findings.packages([v.finding for v in views if v.finding.advisory_id])
+        # the stored build's statements: a view's vendor scopes show only what matched
+        authority = self._findings.authority({a for v in views if (a := v.finding.advisory_id)})
         rows = []
         for view in views:
             finding_id = view.finding.id
@@ -1150,9 +1152,9 @@ class ContainerFindingsView:
             latest = held[-1]
             assert latest.id is not None
             # the same authority statements, selected against this image's report
-            authority = [s.stated() for s in view.cvss.authority_scores] if view.cvss else []
+            advisory_id = view.finding.advisory_id
             picked = selection(
-                authority,
+                authority.get(advisory_id, ()) if advisory_id is not None else (),
                 latest.cvss_vector,
                 latest.cvss_score,
                 reported=True,

@@ -3,7 +3,7 @@ package first (D2), then independent sources first, 3.x before 4.0."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from functools import lru_cache
 
@@ -18,7 +18,7 @@ from traust_core.v1.models.cvss import (
     score_of,
     severity_of,
 )
-from traust_core.v1.models.purl import Purl
+from traust_core.v1.models.purl import PURL_ECOSYSTEMS, Purl, package_key
 from traust_core.v1.models.values import canonical_decimal
 from traust_core.v1.models.vocabulary import Ecosystem
 
@@ -55,6 +55,7 @@ def effective(scores: Sequence[CvssScore], package: FindingPackage | None = None
         v4=_v4(eligible),
         scores=tuple(sorted(kept, key=_rank)),
         eligible=tuple(sorted(eligible, key=_rank)),
+        package=package,
     )
 
 
@@ -80,16 +81,54 @@ def selection(
 
 
 def covers(scope: CvssProductScope, package: FindingPackage | None) -> bool:
-    """Whether a scored product is the finding's package: its own package URL, or one it is a
-    component of through its relationships, names the package. A CPE names a platform, so it
-    never matches a package; the platform end of a relationship never does either."""
+    """Whether a scored product is the finding's package (`matched`)."""
+    return bool(matched(scope, package))
+
+
+def matched(scope: CvssProductScope, package: FindingPackage | None) -> frozenset[str]:
+    """The scored products that are the finding's package: their own package URL, or one they
+    are a component of through their relationships, names it. With the finding's own purl,
+    the same type, namespace, name and the identity qualifiers both state; without one, the
+    same ecosystem and name, except where a namespace names the distribution. A CPE names a
+    platform, so it never matches a package; the platform end of a relationship never does."""
     if package is None:
-        return False
-    return any(
-        product.purl is not None and _same_package(product.purl, package)
-        for scored in scope.scored
-        for product in scope.components(scored)
+        return frozenset()
+    named = _packages(scope.component_purls)
+    if package.purl is not None:
+        if (own := _purl(package.purl)) is None:
+            return frozenset()
+        return frozenset(
+            scored
+            for product, scored in named.get((own.type, package_key(own.type, own.package_id)), ())
+            if product.namespace == own.namespace and _agree(own, product)
+        )
+    if package.ecosystem in _NAMESPACED:
+        return frozenset()
+    return frozenset(
+        scored
+        for kind, ecosystem in PURL_ECOSYSTEMS.items()
+        if ecosystem is package.ecosystem
+        for _, scored in named.get((kind, package_key(kind, package.name)), ())
     )
+
+
+def _agree(own: Purl, product: Purl) -> bool:
+    stated = dict(own.qualifiers)
+    return all(stated[key] == value for key, value in product.qualifiers if key in stated)
+
+
+# a vendor's scope can name tens of thousands of packages, read for every finding it scores:
+# indexed once per scope by type and name (the build is cached, so its scopes are too)
+@lru_cache(maxsize=1024)
+def _packages(
+    components: frozenset[tuple[str, str]],
+) -> Mapping[tuple[str, str], tuple[tuple[Purl, str], ...]]:
+    index: dict[tuple[str, str], list[tuple[Purl, str]]] = {}
+    for scored, text in components:
+        if (purl := _purl(text)) is not None:
+            key = (purl.type, package_key(purl.type, purl.package_id))
+            index.setdefault(key, []).append((purl, scored))
+    return {key: tuple(found) for key, found in index.items()}
 
 
 def conflicting(scores: Sequence[CvssScore]) -> bool:
@@ -115,33 +154,6 @@ def _authority(score: CvssScore) -> tuple[CvssSource, str | None]:
     return score.source, score.publisher.namespace if score.publisher is not None else None
 
 
-def _same_package(purl: str, package: FindingPackage) -> bool:
-    """A product's package URL names the finding's package: with the finding's own purl, the
-    same type, namespace, name and identity qualifiers both state; without one, the same
-    ecosystem and canonical name, except where a namespace names the distribution."""
-    product = _purl(purl)
-    if product is None:
-        return False
-    if package.purl is not None:
-        own = _purl(package.purl)
-        if own is None or (product.type, product.namespace) != (own.type, own.namespace):
-            return False
-        agreed = dict(own.qualifiers)
-        stated = dict(product.qualifiers)
-        return product.package_id.casefold() == own.package_id.casefold() and all(
-            agreed[key] == value for key, value in stated.items() if key in agreed
-        )
-    ecosystem = product.ecosystem
-    # casefolded: a purl type that is case-insensitive (`github`) is spelled lower case
-    return (
-        ecosystem is not None
-        and ecosystem not in _NAMESPACED
-        and ecosystem.value == package.ecosystem
-        and product.package_id.casefold() == package.name.casefold()
-    )
-
-
-# a vendor's scope can list tens of thousands of products, read for every finding it scores
 @lru_cache(maxsize=1 << 16)
 def _purl(text: str) -> Purl | None:
     return Purl.try_parse(text)

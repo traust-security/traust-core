@@ -394,14 +394,23 @@ either way):
    has a package URL naming the finding's package (`FindingPackage`, from `finding.package_id`
    and `finding.purl`): with the finding's purl, the same type, namespace, canonical name and the
    identity qualifiers both state; without it, the same ecosystem and canonical name, except for
-   distribution packages (rpm, deb, apk), whose namespace names the distribution. Unversioned
-   purls match. With several matches, the highest matching vendor score, 3.x before 4.0. A CPE
+   distribution packages (rpm, deb, apk), whose namespace names the distribution. Names compare
+   casefolded only for case-insensitive purl types (`github`, `npm`, `pypi`, `oci`, `apk`); a
+   Maven artifact keeps its case (`Purl.names`, the one comparison intake uses too). Unversioned
+   purls match. A scope's packages are indexed once per stored build, not per finding. With several matches, the highest matching vendor score, 3.x before 4.0. A CPE
    names a platform and never matches a package; choosing among matches by the finding's
    platform waits for Core to record one (`NEED(cvss-platform)`).
 2. **Otherwise the normal order,** among the statements scoped to no product: the first source
    in this order with a usable CVSS 3.x score wins. A score scoped only to other products is kept
    (`EffectiveCvss.scores`) but never selected; `EffectiveCvss.eligible` holds the statements
    that could be.
+
+A finding's view shows a vendor score's scope narrowed to what bears on it (traust-contracts#214,
+`CvssMatchedScope`): the scored products that matched its package (`matched`), every product
+they name, and how many products the score covers (`scored_count`). A score that matched nothing
+carries its count alone. The whole scope stays in the stored `advisory-cvss` build; a reader that
+re-selects (the container findings view) reads that build (`FindingService.authority`), never a
+view's statements.
 
 | Rank | Source (`CvssSource`) | Read from (`models.cvss`) | How it is recognised |
 |---|---|---|---|
@@ -420,11 +429,18 @@ either way):
 - **Conflict.** `conflicting` compares the eligible statements only, and tells vendors apart by
   their publisher's namespace: one vendor's two scores for two products are no conflict.
 - **CSAF documents.** `csaf_scores` reads CSAF 2.0 `scores` (3.x) and CSAF 2.1 `metrics`
-  (3.x and 4.0). A score listing no product, a malformed publisher (its namespace must be an
-  absolute URI) or relationship, an undefined reference, a cycle, or an in-scope purl or CPE
-  outside the contract's patterns makes the document unreadable; refusals name the CVE asked
-  for, never the document's own strings. An id defined twice keeps what its definitions agree
-  on (the purl's common identity), whatever their order. Each product is resolved once.
+  (3.x and 4.0), 2.0 `purl` and 2.1 `purls`, 2.0 `relationships` and 2.1 `product_paths` (a
+  path is shown by its first step; its component is the beginning product). A 2.1 metric whose
+  `source` names another party than the document (one of its `self` references) is that party's
+  score, not the vendor's, and is left out. A score listing no product, a malformed publisher
+  (its namespace must be an absolute URI) or relationship, an undefined reference, a cycle, or
+  an in-scope purl or CPE outside the contract's patterns makes the document unreadable;
+  refusals name the CVE asked for, never the document's own strings. Every definition of an id
+  (CSAF forbids two, vendor documents have them) and every alternative purl is checked before
+  they are merged. They name one package only when one of them is covered by every other (the
+  least qualified, versions dropped); alternatives no one purl covers, such as two
+  architectures, name none, so the product never matches rather than matching wider. Each
+  product is resolved once.
 - **A stored build from before `vendor`.** The `advisory-cvss` build reads a statement's old
   `red-hat` source as `vendor`, named by the publisher its document source declares; with none
   declared it is left out and the build reads stale (`unreadable`) until the next rebuild. Data
@@ -460,11 +476,15 @@ scan's `finding.dependency` block (contracts `0009`): `finding.package_id` (the 
 for its ecosystem and canonical name, added when none exists), `finding.purl` (the stated purl,
 canonical and version-less; one that doesn't parse or names another package is refused) and
 `finding.fork` (`dependency.fork`; absent means an import). The package is recorded whether or not
-the advisory is stored, when the block names its ecosystem (or the stored advisory settles it). A
-later filing of the finding fills in a package or purl the first didn't state, never replacing
-one. An impact analysis files the import; a report's fork of the package stays its own finding. The exposure identity includes the marker, so a fork and an
-import of one package hit by one advisory are two findings; an import keeps the identity it had
-before. The finding views and the REST `Finding` leave the three columns out (the contracts views
+the advisory is stored, when the block names its ecosystem, the stored advisory settles it, or
+the purl's own type names it. Recording checks the purl; reading a recorded report back (its
+identity, its bindings) never does. A later filing of the finding fills in a package or purl the
+first didn't state, never replacing one. A finding filed before `0009` gains its package only
+when a report files it again: there is no backfill. An impact analysis files the import; a
+report's fork of the package stays its own finding. Both identities include the marker, only for
+a fork (the exposure key, and the path recipe when the advisory isn't stored), so a fork and an
+import of one package hit by one advisory are two findings, an import keeps the identity it had
+before, and the rebaseline ladder never proposes one as the other's move. The finding views and the REST `Finding` leave the three columns out (the contracts views
 don't carry them); a prepared triage item carries the marker as `TriageItem.fork`.
 
 A finding's own audit-authored vector (a code finding) is not ranked against feeds; only

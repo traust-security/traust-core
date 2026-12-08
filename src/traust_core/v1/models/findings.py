@@ -496,22 +496,33 @@ class StatedPackage(Model):
     """The package a filing's `finding.dependency` block names (contracts 0009): what intake
     records the finding against, whether or not its advisory is stored."""
 
-    ecosystem: str | None = None
-    module: str
-    purl: str | None = None
-    fork: bool = False
+    ecosystem: pydantic.StrictStr | None = None
+    module: pydantic.StrictStr
+    purl: pydantic.StrictStr | None = None
+    fork: pydantic.StrictBool = False
 
     @classmethod
-    def of(cls, dependency: Any) -> StatedPackage | None:
-        if dependency is None or not getattr(dependency, "module", None):
+    def of(cls, dependency: SchemaView | None) -> StatedPackage | None:
+        """The block's package; None when it names no module. A block of another shape is
+        refused, never read as no package."""
+        if dependency is None:
             return None
-        ecosystem = getattr(dependency, "ecosystem", None)
-        return cls(
-            ecosystem=str(ecosystem) if ecosystem else None,
-            module=dependency.module,
-            purl=getattr(dependency, "purl", None),
-            fork=getattr(dependency, "fork", None) is True,
-        )
+        if not isinstance(dependency, SchemaView):
+            raise ValidationError("a finding's dependency is not an object")
+        if not dependency.module:
+            return None
+        try:
+            return cls(
+                ecosystem=dependency.ecosystem or None,
+                module=dependency.module,
+                purl=dependency.purl,
+                fork=False if dependency.fork is None else dependency.fork,
+            )
+        except pydantic.ValidationError as e:
+            problems = e.error_count()
+            raise ValidationError(
+                f"a finding's dependency is malformed ({problems} problem(s))"
+            ) from e
 
 
 def _owasp_llm(entry: SchemaView) -> tuple[OwaspLlmCategory, ...]:

@@ -47,13 +47,15 @@ class DocumentFailure(Model):
 
 
 class DocumentRefresh(Model):
-    """A refresh's outcome per identifier: fetched now, or failed; `carried` names the failed
-    ones whose last manifest's document was kept instead."""
+    """A refresh's outcome per identifier: fetched now, failed, or withdrawn by its source (a
+    vendor's VEX document answered 404, dropped); `carried` names the failed ones whose last
+    manifest's document was kept instead."""
 
     source: str
     fetched: tuple[str, ...]
     failed: tuple[DocumentFailure, ...]
     carried: tuple[str, ...]
+    withdrawn: tuple[str, ...] = ()
 
 
 class AdvisoryDocumentsRefresh(Model):

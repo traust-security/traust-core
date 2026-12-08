@@ -73,6 +73,8 @@ def with_exposures(
         if canonical is None or ecosystem is None:
             out.append(candidate)
             continue
-        key = exposure_key(canonical, ecosystem, dependency.module, fork=dependency.fork is True)
+        # the candidate's own row says whether it is a fork: another row may share its label
+        fork = candidate.package is not None and candidate.package.fork
+        key = exposure_key(canonical, ecosystem, dependency.module, fork=fork)
         out.append(candidate.model_copy(update={"exposure": key}))
     return out

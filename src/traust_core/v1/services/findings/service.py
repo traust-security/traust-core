@@ -43,7 +43,7 @@ from traust_core.v1.models.common import (
     TimeBucket,
     TimeWindow,
 )
-from traust_core.v1.models.cvss import FindingPackage
+from traust_core.v1.models.cvss import CvssScore, FindingPackage
 from traust_core.v1.models.finding_claims import FindingClaim
 from traust_core.v1.models.findings import (
     Decision,
@@ -643,6 +643,14 @@ class FindingService:
         """The package each finding is filed against, which a vendor's CVSS scope matches."""
         with self._uow as uow:
             return finding_packages(uow, findings)
+
+    def authority(self, advisory_ids: Collection[UUID]) -> Mapping[UUID, Sequence[CvssScore]]:
+        """Every authority's statements for these advisories, as the views' stored build has
+        them: a vendor score's whole product scope, which a view shows only as matched."""
+        if self._views.cvss is None or not advisory_ids:
+            return {}
+        with self._uow as uow:
+            return self._views.cvss.read(uow, set(advisory_ids)).scores
 
     def rule_hits(self) -> list[Occurrence]:
         """Every occurrence a scanner rule reported."""

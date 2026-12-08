@@ -36,7 +36,7 @@ from traust_core.v1.models.vocabulary import (
     Severity,
 )
 from traust_core.v1.services.findings import challenge as challenged
-from traust_core.v1.services.findings.cvss import conflicting
+from traust_core.v1.services.findings.cvss import conflicting, matched
 
 _DEFAULT_RESOLVE_DAYS: Mapping[Severity, int | None] = {
     Severity.CRITICAL: 30,
@@ -167,14 +167,20 @@ def finding_cvss(
         return None
     authority = [s for s in picked.scores if s.source is not CvssSource.SCANNER] if picked else []
     chosen = picked.chosen if picked is not None else None
+    package = picked.package if picked is not None else None
+
+    def shown(stated: CvssScore) -> CvssStatement:
+        scope = stated.product_scope
+        return CvssStatement.of(stated, () if scope is None else matched(scope, package))
+
     return FindingCvss(
         counted=RatingPolicy.counted_score(occurrence, chosen, challenge),
         score=occurrence.cvss_score,
         vector=occurrence.cvss_vector,
         severity=severity_of(occurrence.cvss_vector),
         basis=label.basis,
-        authority_scores=tuple(CvssStatement.of(s) for s in authority),
-        selected=None if chosen is None else SelectedCvss(**CvssStatement.of(chosen).model_dump()),
+        authority_scores=tuple(shown(s) for s in authority),
+        selected=None if chosen is None else SelectedCvss(**dict(shown(chosen))),
         conflict=conflicting(picked.eligible if picked is not None else ()),
         challenge=None
         if challenge is None

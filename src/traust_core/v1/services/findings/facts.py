@@ -34,16 +34,26 @@ if TYPE_CHECKING:
 def finding_packages(
     uow: TraustUnitOfWork, findings: Sequence[Finding]
 ) -> dict[UUID, FindingPackage]:
-    """The package each finding is filed against, by finding id: one read of the packages the
-    findings name; a finding filed against none is absent."""
-    named = [f for f in findings if f.id is not None and f.package_id is not None]
-    if not named:
+    """The package each finding is filed against, by finding id; a finding filed against none
+    is absent."""
+    return packages_filed(
+        uow, {f.id: (f.package_id, f.purl) for f in findings if f.id and f.package_id}
+    )
+
+
+def packages_filed(
+    uow: TraustUnitOfWork, filed: Mapping[UUID, tuple[UUID, str | None]]
+) -> dict[UUID, FindingPackage]:
+    """Each finding's package, from its stored (package id, purl), with one read of the
+    packages named; one whose ecosystem no vendor's product can name is absent."""
+    if not filed:
         return {}
-    stored = {p.id: p for p in uow.packages.list_by_ids({f.package_id for f in named})}
+    stored = {p.id: p for p in uow.packages.list_by_ids({p for p, _ in filed.values()})}
     return {
-        f.id: FindingPackage(ecosystem=package.ecosystem, name=package.name, purl=f.purl)
-        for f in named
-        if f.id is not None and (package := stored.get(f.package_id)) is not None
+        finding_id: found
+        for finding_id, (package_id, purl) in filed.items()
+        if (package := stored.get(package_id)) is not None
+        and (found := FindingPackage.of(package.ecosystem, package.name, purl)) is not None
     }
 
 

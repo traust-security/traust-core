@@ -204,11 +204,101 @@ def test_an_unstored_advisorys_dependency_still_records_its_stated_package(
         _filed(context, ref, _widget("W-2", "package.json", purl="pkg:npm/example-gadget"))
 
 
-def test_a_purl_without_any_ecosystem_is_refused(context: Any, ref: UUID) -> None:
-    entry = _widget("W-1", "package.json", purl="pkg:npm/example-widget")
+def test_a_purl_with_no_ecosystem_names_it_before_the_advisory_is_stored(
+    context: Any, ref: UUID
+) -> None:
+    """The block may leave its ecosystem out (the stored advisory settles it once stored): with
+    no advisory yet, the purl's own type names it, and the filing is recorded, never refused."""
+    entry = _widget("W-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
     entry["dependency"].pop("ecosystem")
-    with pytest.raises(ValidationError, match="needs its ecosystem"):
-        _filed(context, ref, entry)
+    (found,) = _filed(context, ref, entry)
+    assert found.advisory_id is None
+    assert _package(context, found.package_id) == ("npm", "example-widget")
+    assert found.purl == "pkg:npm/example-widget"
+    other = _widget("W-2", "package.json", purl="pkg:npm/example-gadget")
+    other["dependency"].pop("ecosystem")
+    with pytest.raises(ValidationError, match="names another package"):
+        _filed(context, ref, other)
+
+
+def test_a_purl_naming_no_known_ecosystem_with_none_stated_records_no_package(
+    context: Any, ref: UUID
+) -> None:
+    entry = _widget("W-1", "package.json", purl="pkg:generic/example-widget")
+    entry["dependency"].pop("ecosystem")
+    (found,) = _filed(context, ref, entry)
+    assert (found.package_id, found.purl) == (None, None)
+
+
+def _path_fingerprint(context: Any, found: Any, path: str, *, fork: bool) -> str:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        url = uow.repositories.get(found.repository_id).url
+    parts = [canon_repo(url), path, "CWE-1395"]
+    return hashlib.sha256("|".join([*parts, "fork"] if fork else parts).encode()).hexdigest()
+
+
+@pytest.mark.parametrize("fork_first", [False, True])
+def test_a_fork_and_an_import_at_one_path_are_two_findings_without_a_stored_advisory(
+    context: Any, ref: UUID, fork_first: bool
+) -> None:
+    """No stored advisory, so each is identified by its path and weakness: the fork's marker
+    keeps it apart from the import there, and the import keeps the fingerprint it had."""
+    imported = _widget("W-1", "vendor/widget.js")
+    forked = _widget("W-2", "vendor/widget.js", fork=True)
+    first, second = (forked, imported) if fork_first else (imported, forked)
+    (one,) = _filed(context, ref, first)
+    (other,) = _filed(context, ref, second)
+    by_fork = {f.fork: f for f in (one, other)}
+    assert set(by_fork) == {False, True} and one.id != other.id
+    for fork, found in by_fork.items():
+        assert found.fingerprint == _path_fingerprint(context, found, "vendor/widget.js", fork=fork)
+
+
+def test_a_fork_filed_where_a_package_less_import_was_is_its_own_fork_finding(
+    context: Any, ref: UUID
+) -> None:
+    """The import named no ecosystem, so it has no package; the fork filed later at its path is
+    another finding, and its prepared triage item says it is a fork."""
+    imported = _widget("W-1", "vendor/widget.js")
+    imported["dependency"].pop("ecosystem")
+    (first,) = _filed(context, ref, imported)
+    assert (first.package_id, first.fork) == (None, False)
+    assessment = record(
+        context,
+        report(_widget("W-2", "vendor/widget.js", fork=True)),
+        ref,
+        AssessmentKind.CONTAINER,
+    )
+    assert assessment.id is not None
+    (item,) = context.services().findings.decisions.prepare(assessment.id).items
+    assert item.finding.id != first.id
+    assert (item.fork, item.finding.fork) == (True, True)
+
+
+@pytest.mark.parametrize("fork_first", [False, True])
+def test_two_rows_sharing_a_label_are_a_fork_and_an_import(
+    context: Any, ref: UUID, fork_first: bool
+) -> None:
+    _store_advisory(context, ADVISORY)
+    rows = [_widget("W-1", "package.json"), _widget("W-1", "vendor/widget.js", fork=True)]
+    found = _filed(context, ref, *(reversed(rows) if fork_first else rows))
+    assert len({f.id for f in found}) == 2
+    assert sorted(f.fork for f in found) == [False, True]
+
+
+def test_a_retained_report_binds_its_rows_whatever_its_purls_say(context: Any, ref: UUID) -> None:
+    """Binding reads a recorded report's identities back: a report recorded before the purl
+    rules (here, one naming another package) still binds its row, never refuses."""
+    assessment = record(
+        context,
+        report(_widget("W-1", "package.json", purl="pkg:npm/example-widget")),
+        ref,
+        AssessmentKind.CONTAINER,
+    )
+    (found,) = _filed(context, ref, _widget("W-1", "package.json"))
+    retained = report(_widget("W-1", "package.json", purl="pkg:npm/example-gadget"))
+    rows = context.services().findings.intake.row_findings(assessment, retained)
+    assert rows == [found.id]
 
 
 def _distro(label: str, path: str, **more: Any) -> dict[str, Any]:
@@ -276,3 +366,28 @@ def test_a_mixed_case_action_and_its_lower_case_purl_are_one_package(
     (found,) = _filed(context, ref, entry)
     assert found.purl == "pkg:github/example-org/setup-widget"
     assert _package(context, found.package_id) == ("actions", "Example-Org/setup-widget")
+
+
+@pytest.mark.parametrize("purl", ["pkg:maven/org.example/widget", "pkg:maven/org.example/WIDGET"])
+def test_a_maven_purl_naming_another_case_is_another_artifact(
+    context: Any, ref: UUID, purl: str
+) -> None:
+    entry = _widget("M-1", "pom.xml", purl=purl)
+    entry["dependency"] |= {"module": "org.example:Widget", "ecosystem": "maven"}
+    with pytest.raises(ValidationError, match="names another package"):
+        _filed(context, ref, entry)
+    entry["dependency"]["purl"] = "pkg:maven/org.example/Widget@1.0"
+    (found,) = _filed(context, ref, entry)
+    assert found.purl == "pkg:maven/org.example/Widget"
+
+
+def test_a_dependency_of_another_shape_is_refused_never_read_as_no_package() -> None:
+    from traust_core.v1.models.findings import StatedPackage
+
+    with pytest.raises(ValidationError, match="not an object"):
+        StatedPackage.of({"module": "example-widget", "fork": True})  # type: ignore[arg-type]
+    (row,) = report(_widget("W-1", "vendor/widget.js", fork=True)).findings
+    assert StatedPackage.of(row.dependency) == StatedPackage(
+        ecosystem="npm", module="example-widget", fork=True
+    )
+    assert StatedPackage.of(None) is None

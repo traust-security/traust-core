@@ -303,3 +303,18 @@ def test_an_exposure_fingerprint_is_the_repository_advisory_and_package() -> Non
     assert IdentityPolicy().exposure_key("https://github.com/org/repo", key) == fp
     other = key.model_copy(update={"package": "underscore"})
     assert IdentityPolicy().exposure_key("https://github.com/org/repo", other) != fp
+
+
+@pytest.mark.parametrize("stated", [None, {"advisory": "CVE-2099-0101", "module": "x"}, False])
+def test_an_import_keeps_its_path_identity_whatever_its_dependency_says(stated: Any) -> None:
+    finding = code(["vendor/x.js"])
+    if stated is not None:
+        finding["dependency"] = stated if stated else {"module": "x", "fork": False}
+    assert fp(finding) == digest(REPO, ["vendor/x.js"], "CWE-79")
+
+
+def test_a_forks_path_identity_adds_its_marker() -> None:
+    forked = code(["vendor/x.js"]) | {"dependency": {"module": "x", "fork": True}}
+    payload = "|".join([canon_repo(REPO), "vendor/x.js", "CWE-79", "fork"])
+    assert fp(forked) == hashlib.sha256(payload.encode()).hexdigest()
+    assert fp(forked) != fp(code(["vendor/x.js"]))

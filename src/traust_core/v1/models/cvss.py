@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from functools import cached_property
 from typing import Annotated, Literal, Self, TypeVar
 from uuid import UUID
 
@@ -20,7 +22,7 @@ from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.base import Dto, Model
 from traust_core.v1.models.values import canonical_decimal
-from traust_core.v1.models.vocabulary import Severity
+from traust_core.v1.models.vocabulary import Ecosystem, Severity
 
 
 class CvssSource(StrEnum):
@@ -120,6 +122,45 @@ class CvssProductScope(Model):
             raise ValueError(f"a scope names products it doesn't define: {sorted(missing)}")
         return self
 
+    def model_copy(self, *, update: Mapping[str, object] | None = None, deep: bool = False) -> Self:
+        # a copy with other products is another scope: what was read of this one isn't kept
+        copied = super().model_copy(update=update, deep=deep)
+        for read in ("key", "component_purls"):
+            copied.__dict__.pop(read, None)
+        return copied
+
+    @cached_property
+    def key(self) -> tuple[frozenset[str], frozenset[tuple[str, CvssProduct]]]:
+        """The scope as sets: the same products in another order are the same scope."""
+        return frozenset(self.scored), frozenset(self.products.items())
+
+    @cached_property
+    def component_purls(self) -> frozenset[tuple[str, str]]:
+        """Each scored product's id with every package URL it is, or is made of through its
+        relationships."""
+        return frozenset(
+            (scored, product.purl)
+            for scored in self.scored
+            for product in self.components(scored)
+            if product.purl is not None
+        )
+
+    def narrowed(self, matched: Collection[str]) -> CvssMatchedScope:
+        """The scope as a finding's view shows it: the `matched` scored products, every product
+        they name, and how many the score covers."""
+        kept = [product_id for product_id in self.scored if product_id in matched]
+        products: dict[str, CvssProduct] = {}
+        pending = list(reversed(kept))
+        while pending:
+            if (product_id := pending.pop()) in products:
+                continue
+            products[product_id] = product = self.products[product_id]
+            if (link := product.relationship) is not None:
+                pending += [link.relates_to_product_reference, link.product_reference]
+        return CvssMatchedScope(
+            matched=tuple(kept), products=products, scored_count=len(self.scored)
+        )
+
     def components(self, product_id: str) -> Iterator[CvssProduct]:
         """The product and, through each relationship's component end, what it is made of:
         never the platform end it relates to."""
@@ -131,6 +172,32 @@ class CvssProductScope(Model):
             if product.relationship is None:
                 return
             product_id = product.relationship.product_reference
+
+
+class CvssMatchedScope(Model):
+    """A vendor score's scope as a finding's view shows it (traust-contracts#214): the scored
+    products that matched the finding's package, every product they name, and how many the
+    score covers. The whole scope stays in the stored build."""
+
+    matched: tuple[str, ...]
+    products: Mapping[str, CvssProduct]
+    scored_count: int = Field(ge=1)
+
+    @pydantic.model_validator(mode="after")
+    def _resolved(self) -> Self:
+        if len(set(self.matched)) != len(self.matched) or len(self.matched) > self.scored_count:
+            raise ValueError("a view's scope lists each matched product once, at most its count")
+        if bool(self.matched) != bool(self.products):
+            raise ValueError("a view's scope names products exactly when one matched")
+        named = {
+            end
+            for product in self.products.values()
+            if (link := product.relationship) is not None
+            for end in (link.product_reference, link.relates_to_product_reference)
+        }
+        if missing := (set(self.matched) | named) - set(self.products):
+            raise ValueError(f"a scope names products it doesn't define: {sorted(missing)}")
+        return self
 
 
 class CvssScore(Model):
@@ -168,15 +235,19 @@ class CvssStatement(Model):
     document: str
     acquired_at: datetime | None
     publisher: CvssPublisher | None
-    product_scope: CvssProductScope | None
+    product_scope: CvssMatchedScope | None
 
     @classmethod
-    def of(cls, stated: CvssScore) -> Self:
+    def of(cls, stated: CvssScore, matched: Collection[str] = ()) -> Self:
+        """The statement as a finding's view shows it: a vendor's scope narrowed to the
+        products that `matched` the finding's package."""
         band = severity_of(stated.vector) if stated.score is not None else None
-        return cls(**stated.model_dump(), band=band)
-
-    def stated(self) -> CvssScore:
-        return CvssScore(**self.model_dump(exclude={"band"}))
+        scope = stated.product_scope
+        return cls(
+            **stated.model_dump(exclude={"product_scope"}),
+            band=band,
+            product_scope=None if scope is None else scope.narrowed(matched),
+        )
 
     @pydantic.field_serializer("score", when_used="json")
     def _score(self, value: Decimal | None) -> str | None:
@@ -259,20 +330,30 @@ class FindingPackage(Model):
     """The package a finding is filed against (its stored package and version-less purl): what
     a vendor's product scope is matched with."""
 
-    ecosystem: str
+    ecosystem: Ecosystem
     name: str
     purl: str | None = None
+
+    @classmethod
+    def of(cls, ecosystem: str, name: str, purl: str | None) -> FindingPackage | None:
+        """A stored package's; None for an ecosystem outside the vocabulary (SBOM intake stores
+        any), which no vendor's product names."""
+        try:
+            return cls(ecosystem=Ecosystem(ecosystem), name=name, purl=purl)
+        except ValueError:
+            return None
 
 
 class EffectiveCvss(Model):
     """A finding's chosen score (3.x; 4.0 only when no source has 3.x), the highest-ranked 4.0
     beside it, every source's, and those eligible for the finding (scoped to no product, or to
-    its package)."""
+    its `package`, the one they were selected for)."""
 
     chosen: CvssScore | None
     v4: CvssScore | None
     scores: tuple[CvssScore, ...]
     eligible: tuple[CvssScore, ...] = ()
+    package: FindingPackage | None = None
 
     @property
     def score(self) -> Decimal | None:
@@ -484,6 +565,8 @@ class _CsafScore(Dto):
 class _CsafMetric(Dto):
     content: _CsafScore
     products: tuple[_CsafId, ...] = ()
+    # CSAF 2.1: the party that originally determined the metric; absent, the document's author
+    source: StrictStr | None = None
 
 
 class _CsafVulnerability(Dto):
@@ -491,11 +574,14 @@ class _CsafVulnerability(Dto):
     scores: tuple[_CsafScore, ...] = ()
     metrics: tuple[_CsafMetric, ...] = ()
 
-    def stated(self) -> list[tuple[_CsafCvssV3, tuple[str, ...]]]:
-        """Each CVSS statement and the products it lists: 2.0's 3.x `scores`, 2.1's 3.x and
-        4.0 `metrics`."""
+    def stated(self, own: frozenset[str]) -> list[tuple[_CsafCvssV3, tuple[str, ...]]]:
+        """Each CVSS statement the document's publisher made and the products it lists: 2.0's
+        3.x `scores`, 2.1's 3.x and 4.0 `metrics`. A metric another party determined (its
+        `source` not one of the document's `own` URLs) is that party's, never the publisher's."""
         found = [(e.cvss_v3, e.products) for e in self.scores if e.cvss_v3 is not None]
         for metric in self.metrics:
+            if metric.source is not None and metric.source not in own:
+                continue
             found += [
                 (cvss, metric.products)
                 for cvss in (metric.content.cvss_v3, metric.content.cvss_v4)
@@ -513,13 +599,25 @@ class _CsafPublisher(Dto):
     namespace: StrictStr
 
 
+class _CsafReference(Dto):
+    category: StrictStr | None = None
+    url: StrictStr | None = None
+
+
 class _CsafMeta(Dto):
     tracking: _CsafTracking = Field(default_factory=_CsafTracking)
     publisher: _CsafPublisher | None = None
+    references: tuple[_CsafReference, ...] = ()
+
+    @property
+    def own(self) -> frozenset[str]:
+        """The document's own URLs (its `self` references)."""
+        return frozenset(r.url for r in self.references if r.category == "self" and r.url)
 
 
 class _CsafHelper(Dto):
-    purl: StrictStr | None = None
+    purl: StrictStr | None = None  # CSAF 2.0
+    purls: tuple[StrictStr, ...] = ()  # CSAF 2.1: one package's alternative spellings
     cpe: StrictStr | None = None
 
 
@@ -540,10 +638,24 @@ class _CsafRelationship(Dto):
     full_product_name: _CsafProductName
 
 
+class _CsafSubpath(Dto):
+    category: CsafRelationshipCategory
+    next_product_reference: _CsafId
+
+
+class _CsafProductPath(Dto):
+    """A CSAF 2.1 product path: the beginning product, then each node it relates to in turn."""
+
+    beginning_product_reference: _CsafId
+    full_product_name: _CsafProductName
+    subpaths: tuple[_CsafSubpath, ...] = Field(min_length=1)
+
+
 class _CsafProductTree(Dto):
     branches: tuple[_CsafBranch, ...] = ()
     full_product_names: tuple[_CsafProductName, ...] = ()
     relationships: tuple[_CsafRelationship, ...] = ()
+    product_paths: tuple[_CsafProductPath, ...] = ()
 
 
 class _CsafDocument(Dto):
@@ -716,14 +828,15 @@ def csaf_scores(
     raw: bytes, cve_id: str, *, acquired_at: datetime | None = None
 ) -> tuple[CvssScore, ...]:
     """A CSAF VEX document's distinct CVSS scores for `cve_id` (2.0's 3.x `scores`, 2.1's 3.x
-    and 4.0 `metrics`), each named by the document's own publisher and scoped to the products
-    it lists. A score listing no product, which CSAF forbids, is refused, never CVE-wide."""
+    and 4.0 `metrics` its author determined), each named by the document's own publisher and
+    scoped to the products it lists. A score listing no product, which CSAF forbids, is
+    refused, never CVE-wide."""
     document = _parsed(_CsafDocument, raw, "a CSAF VEX document")
     stated = [
         entry
         for vulnerability in document.vulnerabilities
         if (vulnerability.cve_id or "").upper() == cve_id.upper()
-        for entry in vulnerability.stated()
+        for entry in vulnerability.stated(document.meta.own)
     ]
     if not stated:
         return ()
@@ -761,85 +874,108 @@ def _csaf_publisher(document: _CsafDocument, where: str) -> CvssPublisher:
         raise ValidationError(f"{where}: the document's publisher is malformed") from e
 
 
-def _csaf_products(tree: _CsafProductTree) -> dict[str, CvssProduct]:
-    """Every product the tree defines, by id: branch leaves, full product names and
-    relationships. An id defined twice (CSAF forbids it, but vendor documents do it: one module
-    build's purl per stream) keeps what every definition agrees on, whatever their order."""
-    named: list[tuple[str, CvssProduct]] = []
+@dataclass(frozen=True, slots=True)
+class _Definition:
+    """One definition of a product id: its package URLs, CPE, the relationship that defines it,
+    and every product id it names."""
+
+    purls: tuple[str, ...]
+    cpe: str | None
+    relationship: CvssProductRelationship | None = None
+    names: tuple[str, ...] = ()
+
+
+def _csaf_products(tree: _CsafProductTree) -> dict[str, list[_Definition]]:
+    """Every definition of each product id: branch leaves, full product names, 2.0
+    relationships and 2.1 product paths. CSAF forbids defining an id twice, but vendor
+    documents do it (one module build's purl per stream): every definition is kept."""
+    named: list[tuple[_CsafProductName, CvssProductRelationship | None, tuple[str, ...]]] = []
     pending = list(reversed(tree.branches))
     while pending:
         branch = pending.pop()
         pending.extend(reversed(branch.branches))
         if branch.product is not None:
-            named.append(_csaf_product(branch.product, None))
-    named += [_csaf_product(p, None) for p in tree.full_product_names]
-    named += [
-        _csaf_product(
-            r.full_product_name,
-            CvssProductRelationship(
-                category=r.category,
-                product_reference=r.product_reference,
-                relates_to_product_reference=r.relates_to_product_reference,
-            ),
+            named.append((branch.product, None, ()))
+    named += [(p, None, ()) for p in tree.full_product_names]
+    for r in tree.relationships:
+        ends = (r.relates_to_product_reference, r.product_reference)
+        link = CvssProductRelationship(
+            category=r.category,
+            product_reference=r.product_reference,
+            relates_to_product_reference=r.relates_to_product_reference,
         )
-        for r in tree.relationships
-    ]
-    products: dict[str, CvssProduct] = {}
-    for product_id, product in named:
-        known = products.get(product_id)
-        products[product_id] = product if known is None else _agreed(known, product)
+        named.append((r.full_product_name, link, ends))
+    for path in tree.product_paths:
+        first = path.subpaths[0]
+        # the view states a path by its first step; the later nodes are listed, never matched
+        link = CvssProductRelationship(
+            category=first.category,
+            product_reference=path.beginning_product_reference,
+            relates_to_product_reference=first.next_product_reference,
+        )
+        nodes = (
+            *(s.next_product_reference for s in path.subpaths),
+            path.beginning_product_reference,
+        )
+        named.append((path.full_product_name, link, nodes))
+    products: dict[str, list[_Definition]] = {}
+    for product, link, ends in named:
+        helper = product.helper or _CsafHelper()
+        purls = (*((helper.purl,) if helper.purl is not None else ()), *helper.purls)
+        definition = _Definition(purls=purls, cpe=helper.cpe, relationship=link, names=ends)
+        products.setdefault(product.product_id, []).append(definition)
     return products
 
 
-def _agreed(one: CvssProduct, other: CvssProduct) -> CvssProduct:
-    """What two definitions of one product id both state: the package URL's common identity
-    (its version and qualifiers only where they agree), each other field only when equal."""
-    from traust_core.v1.models.purl import Purl  # models.purl imports this module's importers
-
-    purl = one.purl if one.purl == other.purl else None
-    if purl is None and one.purl is not None and other.purl is not None:
-        a, b = Purl.try_parse(one.purl), Purl.try_parse(other.purl)
-        if (
-            a is not None
-            and b is not None
-            and (a.type, a.namespace, a.name)
-            == (
-                b.type,
-                b.namespace,
-                b.name,
-            )
-        ):
-            purl = Purl(
-                raw="",
-                type=a.type,
-                namespace=a.namespace,
-                name=a.name,
-                version=a.version if a.version == b.version else None,
-                subpath=a.subpath if a.subpath == b.subpath else None,
-                canonical="",
-                qualifiers=tuple(sorted(set(a.qualifiers) & set(b.qualifiers))),
-            ).spelled
+def _merged(definitions: Sequence[_Definition]) -> CvssProduct:
+    """What every definition of one product id states, whatever their order: the one package
+    their URLs name (`_one_package`), and the CPE and relationship only when all agree."""
+    cpes = {d.cpe for d in definitions}
+    links = {d.relationship for d in definitions}
     return CvssProduct(
-        purl=purl,
-        cpe=one.cpe if one.cpe == other.cpe else None,
-        relationship=one.relationship if one.relationship == other.relationship else None,
+        purl=_one_package([purl for d in definitions for purl in d.purls]),
+        cpe=next(iter(cpes)) if len(cpes) == 1 else None,
+        relationship=next(iter(links)) if len(links) == 1 else None,
     )
 
 
-def _csaf_product(
-    named: _CsafProductName, relationship: CvssProductRelationship | None
-) -> tuple[str, CvssProduct]:
-    helper = named.helper or _CsafHelper()
-    product = CvssProduct(purl=helper.purl, cpe=helper.cpe, relationship=relationship)
-    return named.product_id, product
+def _one_package(purls: Sequence[str]) -> str | None:
+    """The package URL that matches exactly what any of `purls` matches: the least qualified
+    one, when every other states its identity qualifiers and more (versions are never matched,
+    so differing ones are dropped). Alternatives that no one URL covers, such as two
+    architectures, name no package: the product is never matched rather than matched wider."""
+    from traust_core.v1.models.purl import Purl  # models.purl imports this module's importers
+
+    stated = list(dict.fromkeys(purls))
+    if len(stated) <= 1:
+        return stated[0] if stated else None
+    parsed = [Purl.try_parse(p) for p in stated]
+    known = [p for p in parsed if p is not None]
+    if len(known) != len(parsed) or len({(p.type, p.namespace, p.name) for p in known}) != 1:
+        return None
+    least = min(known, key=lambda p: len(p.qualifiers))
+    if not all(set(least.qualifiers) <= set(p.qualifiers) for p in known):
+        return None
+    versions, subpaths = {p.version for p in known}, {p.subpath for p in known}
+    return Purl(
+        raw="",
+        type=least.type,
+        namespace=least.namespace,
+        name=least.name,
+        version=next(iter(versions)) if len(versions) == 1 else None,
+        subpath=next(iter(subpaths)) if len(subpaths) == 1 else None,
+        canonical="",
+        qualifiers=least.qualifiers,
+    ).spelled
 
 
 def _csaf_scope(
-    tree: Mapping[str, CvssProduct], scored: Sequence[str], where: str
+    tree: Mapping[str, Sequence[_Definition]], scored: Sequence[str], where: str
 ) -> CvssProductScope:
-    """The scored products and every product their relationships reach, each resolved and
-    checked once (a depth-first walk); a reference the tree doesn't define, a relationship that
-    reaches itself, or an identifier CSAF would refuse is an error."""
+    """The scored products and every product their definitions name, each resolved once (a
+    depth-first walk). Every definition is checked before they are merged: a reference the
+    tree doesn't define, a relationship that reaches itself, or an identifier CSAF would
+    refuse is an error, whichever definition states it."""
     products: dict[str, CvssProduct] = {}
     walking: set[str] = set()
     pending = [(product_id, False) for product_id in reversed(dict.fromkeys(scored))]
@@ -852,17 +988,19 @@ def _csaf_scope(
             raise ValidationError(f"{where}: a product relationship reaches itself")
         if product_id in products:
             continue
-        if (product := tree.get(product_id)) is None:
+        if (definitions := tree.get(product_id)) is None:
             raise ValidationError(f"{where}: a scored product isn't in its product tree")
-        for kind, value in (("cvss_purl", product.purl), ("cvss_cpe", product.cpe)):
-            if value is not None and not contracts.is_view_value("finding-records", kind, value):
-                raise ValidationError(f"{where}: a product's {kind} is malformed")
-        products[product_id] = product
+        for definition in definitions:
+            stated = [("cvss_purl", p) for p in definition.purls]
+            for kind, value in [*stated, ("cvss_cpe", definition.cpe)]:
+                if value is not None and not contracts.is_view_value(
+                    "finding-records", kind, value
+                ):
+                    raise ValidationError(f"{where}: a product's {kind} is malformed")
+        products[product_id] = _merged(definitions)
         walking.add(product_id)
         pending.append((product_id, True))
-        if (link := product.relationship) is not None:
-            ends = (link.relates_to_product_reference, link.product_reference)
-            pending += [(end, False) for end in ends]
+        pending += [(end, False) for d in definitions for end in d.names]
     return CvssProductScope(scored=tuple(dict.fromkeys(scored)), products=products)
 
 
@@ -908,15 +1046,9 @@ def distinct(scores: Iterable[CvssScore | None]) -> tuple[CvssScore, ...]:
         if score is not None:
             key = (score.source, score.version, score.vector, score.document, score.scored_by)
             named = score.publisher.namespace if score.publisher is not None else None
-            seen.setdefault((*key, score.score, named, _scope_key(score.product_scope)), score)
+            scope = score.product_scope.key if score.product_scope is not None else None
+            seen.setdefault((*key, score.score, named, scope), score)
     return tuple(seen.values())
-
-
-def _scope_key(scope: CvssProductScope | None) -> tuple[object, ...] | None:
-    if scope is None:
-        return None
-    products = tuple((i, p.purl, p.cpe, p.relationship) for i, p in scope.products.items())
-    return scope.scored, products
 
 
 class _CsafCve(Dto):
