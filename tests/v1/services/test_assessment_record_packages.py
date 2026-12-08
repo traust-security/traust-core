@@ -509,6 +509,28 @@ def test_a_path_row_never_binds_the_exposure_another_row_was_filed_under(
     assert _row_ids(context, assessment) == [found["v3"], found["exposure-v1"]]
 
 
+def test_rows_sharing_a_path_bind_the_path_finding_and_the_exposure_each(
+    context: Any, ref: UUID
+) -> None:
+    """At one manifest path and CWE, a row naming an advisory core doesn't keep is filed by its
+    path and a row naming a stored one as its exposure: each binds its own finding, and the
+    strict door (a retry's) covers both."""
+    _store_advisory(context, ADVISORY)
+    unknown = _widget("U-1", "package.json")
+    unknown["dependency"]["advisory"] = "CVE-2099-0999"
+    known = _widget("K-1", "package.json")
+    assessment = record(context, report(unknown, known), ref, AssessmentKind.SECURE_CODE_CANONICAL)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(assessment.id)
+        }
+    assert set(found) == {"v3", "exposure-v1"}
+    assert _row_ids(context, assessment) == [found["v3"], found["exposure-v1"]]
+    bound = context.services().assessment.intake_bindings(assessment.id).findings
+    assert bound == {"U-1": found["v3"], "K-1": found["exposure-v1"]}
+
+
 def test_a_purl_contradicting_the_ecosystem_the_advisory_settles_is_refused(
     context: Any, ref: UUID
 ) -> None:

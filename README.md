@@ -486,10 +486,11 @@ for its ecosystem and canonical name, added when none exists), `finding.purl` (t
 canonical and version-less; one that doesn't parse or names another package is refused) and
 `finding.fork` (`dependency.fork`; absent means an import). The package is recorded whether or not
 the advisory is stored, when the block names its ecosystem, the stored advisory settles it, or
-(when it doesn't) the purl's own type names it. A report row binds by its reported
-fingerprint, else the identity its filing gave it (`with_exposures`), else the one admitted
-exposure finding whose stored advisory, package and fork are the row's, so a later feed never
-unbinds it. Recording checks the purl; reading a recorded report back (its
+(when it doesn't) the purl's own type names it. A report's rows bind together: a row binds the
+exposure its filing gave it (`with_exposures`), else its reported fingerprint's finding, else
+the one admitted exposure finding whose stored advisory, package and fork are the row's, so a
+later feed never unbinds it; a path finding only an exposure row's fingerprint also names goes
+to its one claimant, and an ambiguous one to none. Recording checks the purl; reading a recorded report back (its
 identity, its bindings) never does. A later filing of the finding fills in a package or purl the
 first didn't state, never replacing one. A fork whose block names no ecosystem and no purl of a
 known one is refused, whatever the stored advisory settles (contracts `0009` records a fork

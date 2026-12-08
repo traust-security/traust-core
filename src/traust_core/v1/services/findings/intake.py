@@ -310,12 +310,14 @@ class FindingIntake:
     ) -> list[UUID | None]:
         """Each report row's admitted finding, in row order (None for a row that identifies
         none): the per-row binding a reader uses to pick a finding's own row even when two
-        rows share a label. A row binds by its reported fingerprint, else by the identity
-        recording gave it (`with_exposures`, through `advisories`), else (a feed has since
-        changed what that resolves to) by the one admitted exposure finding whose stored
-        advisory, package and fork are the row's. `strict` refuses an admitted finding no row
-        covers. The repository and its retained claim identities are read once for the whole
-        report, not once per row."""
+        rows share a label. Rows resolve together: a row binds the exposure recording filed
+        it under (`with_exposures`, through `advisories`), else its reported fingerprint's
+        finding, else (a feed has since changed what it resolves to) the one admitted exposure
+        finding whose stored advisory, package and fork are the row's. A path finding no row
+        binds goes to the one row reporting it whose exposure another row also binds; more
+        than one such row is ambiguous and binds none. `strict` refuses an admitted finding
+        no row covers. The repository and its retained claim identities are read once for the
+        whole report, not once per row."""
         assert assessment.id is not None
         with self._uow as uow:
             _, repository = self._inventory.resolve(assessment.repository_ref_id)
@@ -323,22 +325,36 @@ class FindingIntake:
             repository_id = repository.id
             admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)}
             identities, _ = self._claimed_identities(uow, repository_id)
-            rows: list[UUID | None] = []
+
+            def admitted_by(candidate: FindingCandidate) -> UUID | None:
+                key = self._fingerprint(repository, self._validate(candidate), "intake binding")
+                match = self._match(uow, repository_id, (key.algo, key.value), identities)
+                return match.id if match is not None and match.id in admitted else None
+
             reported = FindingCandidate.of_report(doc.findings, repository_id)
             filed = exposures.with_exposures(doc, reported, advisories)
             exposed = self._exposed(uow, admitted) if advisories is not None else {}
-            for entry, plain, candidate in zip(doc.findings, reported, filed, strict=True):
-                found = None
-                # the reported identity first: a path row never binds another row's exposure
-                for each in (plain,) if candidate is plain else (plain, candidate):
-                    key = self._fingerprint(repository, self._validate(each), "intake binding")
-                    match = self._match(uow, repository_id, (key.algo, key.value), identities)
-                    if match is not None and match.id in admitted:
-                        found = match.id
-                        break
+            paths = [admitted_by(plain) for plain in reported]
+            rows: list[UUID | None] = []
+            for entry, plain, candidate, path in zip(
+                doc.findings, reported, filed, paths, strict=True
+            ):
+                found = admitted_by(candidate) if candidate is not plain else None
+                if found is None:
+                    found = path
                 if found is None and entry.dependency is not None and advisories is not None:
                     found = _stated_exposure(entry.dependency.advisory, plain, exposed, advisories)
                 rows.append(found)
+            for path in {p for p in paths if p is not None} - set(rows):
+                # a path finding only an exposure row's fingerprint also names: its own row is
+                # the one whose exposure is covered by another row too; several are a guess
+                claim = [
+                    n
+                    for n, (found, own) in enumerate(zip(rows, paths, strict=True))
+                    if own == path and found != path and rows.count(found) > 1
+                ]
+                if len(claim) == 1:
+                    rows[claim[0]] = path
         if strict and {f for f in rows if f is not None} != admitted:
             raise IntegrityError(
                 f"assessment {assessment.id}: report labels do not cover its admitted findings"
