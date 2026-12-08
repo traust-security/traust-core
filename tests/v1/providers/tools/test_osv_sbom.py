@@ -128,6 +128,12 @@ def test_a_published_maven_release_without_a_leading_digit_is_looked_up_exactly(
         "pkg:maven/org.example/lib@%24%7Bproject.version%7D",
         "pkg:maven/org.example/lib@RELEASE",
         "pkg:maven/org.example/lib@LATEST",
+        "pkg:maven/org.example/lib@unspecified",
+        "pkg:maven/org.example/lib@none",
+        "pkg:maven/org.example/lib@null",
+        "pkg:maven/org.example/lib@%5B1%2C2%29",
+        "pkg:maven/org.example/lib@%28%2C1.0%5D",
+        "pkg:maven/org.example/lib@1.0%2C2.0",
         "pkg:maven/org.example/lib",
         "pkg:pypi/examplepkg@UNKNOWN",
         "pkg:golang/example.test/m@(devel)",
@@ -137,6 +143,14 @@ def test_a_published_maven_release_without_a_leading_digit_is_looked_up_exactly(
 def test_a_missing_or_placeholder_version_is_unversioned_in_every_ecosystem(purl: str) -> None:
     packages, stats = m.collect_sbom_packages(_only(purl))
     assert packages == {} and stats["skipped_unversioned"] == 1
+
+
+def test_an_sbom_holding_only_a_maven_range_looks_nothing_up_and_is_not_covered() -> None:
+    lookup = FakeLookup()
+    out = m.scan_sbom(_only("pkg:maven/org.example/lib@%5B1%2C2%29"), lookup, CLOCK)
+    assert lookup.asked == [] and out["candidates"] == []
+    assert out["provenance"]["status"] == "failed"
+    assert out["provenance"]["failure"]["status"] == "coverage_unknown"
 
 
 @pytest.mark.parametrize(

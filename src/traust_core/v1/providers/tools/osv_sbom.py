@@ -33,8 +33,10 @@ PURL_ECOSYSTEM = {
 OS_PACKAGE_TYPES = frozenset({"rpm", "deb", "apk", "alpm", "portage"})
 OWNERSHIP = "ownership-by-file-overlap"
 _VERSIONED = re.compile(r"^v?[0-9]")
-# what an SBOM writes for a version it doesn't know, or a Maven keyword that names none
-_NOT_A_VERSION = frozenset({"unknown", "(devel)", "release", "latest"})
+# what an SBOM writes for a version it doesn't know (Gradle's `unspecified`), or a Maven keyword
+_NOT_A_VERSION = frozenset(
+    {"unknown", "(devel)", "unspecified", "none", "null", "release", "latest"}
+)
 _PURL_TYPE = {v: k for k, v in PURL_ECOSYSTEM.items()}
 
 
@@ -60,8 +62,11 @@ def parse_purl(purl: str) -> Key | None:
 
 
 def _usable_version(ecosystem: str, version: str) -> bool:
-    """An installed version to look up: Maven releases need no leading digit (Guava `r03`)."""
+    """An installed version to look up: Maven releases need no leading digit (Guava `r03`), but a
+    placeholder or a range (`[1,2)`) names no installed version."""
     if not version or version.lower() in _NOT_A_VERSION or "${" in version:
+        return False
+    if version[0] in "[(" or "," in version:
         return False
     return ecosystem == "Maven" or bool(_VERSIONED.match(version))
 
