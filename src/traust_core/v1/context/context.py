@@ -4,6 +4,7 @@ import csv
 import hashlib
 import logging
 import shutil
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -401,6 +402,7 @@ class Context:
         # The ATT&CK coverage view raises without its catalog; threat-model lint requires both
         self.attack_catalog: AttackCatalog | None = None
         self.atlas_catalog: AtlasCatalog | None = None
+        self._opening = threading.Lock()
 
     def preflight(self, requirements: Iterable[Requirement]) -> None:
         """Refuse before any work when an enabled asset's requirement is unmet, listing every
@@ -855,6 +857,14 @@ class Context:
 
     @cached_property
     def database(self) -> Engine:
+        # cached_property no longer serializes its first call (3.12): threadpool routes race it
+        with self._opening:
+            engine: Engine | None = self.__dict__.get("database")
+            if engine is None:
+                engine = self.__dict__["database"] = self._open_store()
+            return engine
+
+    def _open_store(self) -> Engine:
         engine = self._store_engine
         local = self.config.database.url is None
         populated = _store_populated(engine)

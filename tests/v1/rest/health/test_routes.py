@@ -148,7 +148,7 @@ def test_readyz_reports_ready_with_s3_configured(tmp_path, monkeypatch) -> None:
 
 def test_readyz_names_the_data_channel_when_migrations_are_pending(
     client: TestClient,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from traust_core.v1.context import Context
     from traust_core.v1.data_migrations import DataMigration
@@ -168,3 +168,44 @@ def test_readyz_runs_in_the_threadpool_not_on_the_event_loop() -> None:
 
     assert not inspect.iscoroutinefunction(routes.readyz)
     assert inspect.iscoroutinefunction(routes.healthz)
+
+
+def test_readyz_logs_a_pending_migration_once_without_a_traceback(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from traust_core.v1.data_migrations import DataMigration
+
+    entry = DataMigration("0099_future_backfill", lambda engine, cvss: None)
+    monkeypatch.setattr(Context, "pending_data_migrations", lambda self: [entry])
+
+    with caplog.at_level("WARNING", logger="traust_core.v1.rest.health.routes"):
+        assert client.get("/v1/readyz").status_code == 503
+
+    warnings = [r for r in caplog.records if r.name == "traust_core.v1.rest.health.routes"]
+    assert [r.getMessage() for r in warnings] == [
+        "readyz: 1 pending data migration(s): 0099_future_backfill"
+    ]
+    assert all(r.exc_info is None for r in warnings)
+
+
+def test_readyz_tells_a_failed_migration_read_from_a_store_behind(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import sqlalchemy as sa
+
+    def unreadable(self: Context) -> list[object]:
+        raise sa.exc.OperationalError("SELECT name, sha256 FROM core_upgrade", {}, Exception())
+
+    monkeypatch.setattr(Context, "pending_data_migrations", unreadable)
+
+    with caplog.at_level("WARNING", logger="traust_core.v1.rest.health.routes"):
+        response = client.get("/v1/readyz")
+
+    assert response.status_code == 503
+    assert response.json()["checks"]["migrations"] == "failed"
+    warnings = [r for r in caplog.records if r.name == "traust_core.v1.rest.health.routes"]
+    assert [r.getMessage() for r in warnings] == [
+        "readyz: could not read the migration channels (OperationalError)"
+    ]
+    assert all(r.exc_info is None for r in warnings)
+    assert "core_upgrade" not in caplog.text
