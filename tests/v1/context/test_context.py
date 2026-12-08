@@ -225,8 +225,8 @@ def test_a_store_from_before_the_channel_is_brought_on_by_a_local_open(tmp_path:
     with engine.begin() as connection:
         connection.exec_driver_sql("DROP TABLE db_upgrade")  # the shape before the channel
     engine.dispose()
-    # A local store from before the channel is presumed current: the open brings it
-    # on at the head - stamped, nothing re-run - and the store serves.
+    # A local store from before the channel is brought on by the open: what it
+    # carries is stamped (verified), nothing re-runs - and the store serves.
     _ = Context(Config(home=tmp_path)).services()
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
@@ -489,3 +489,117 @@ def test_the_arsenal_names_are_the_analyzers_context_builds() -> None:
     from traust_core.v1.providers.impact import GovulncheckAnalyzer, SourceScanAnalyzer
 
     assert {GovulncheckAnalyzer.name, SourceScanAnalyzer.name} == IMPACT_ARSENAL
+
+
+def test_an_interrupted_enrollment_leaves_no_stamp_table(tmp_path: Path) -> None:
+    """A crash between creating the stamp table and committing the verified
+    prefix must persist nothing: the next open re-enrolls from scratch instead
+    of replaying DDL against objects the store already carries."""
+    from tests.v1.repositories.tables.conftest import Seed, apart
+    from traust_core.v1 import data_migrations
+    from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        ref = seed.repository_ref(seed.repository(url="https://github.com/example/interrupted"))
+        audit = seed.assessment(ref)
+        seed.artifact(audit, kind="report", digest="sha256:int-a", uri="file:///int-a")
+        apart()
+        seed.artifact(audit, kind="report", digest="sha256:int-b", uri="file:///int-b")
+        uow.commit()
+    with engine.begin() as connection:  # the shape before 0009
+        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+        connection.exec_driver_sql("DELETE FROM core_upgrade")
+    engine.dispose()
+
+    real_statements = data_migrations.contracts.stamp_table_statements
+
+    def boom(dialect: object) -> list[str]:
+        return [*real_statements(dialect), "NOT VALID SQL ON PURPOSE"]
+
+    data_migrations.contracts.stamp_table_statements = boom  # type: ignore[method-assign]
+    import sqlite3
+
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            _ = Context(Config(home=tmp_path)).database
+    finally:
+        data_migrations.contracts.stamp_table_statements = real_statements  # type: ignore[method-assign]
+
+    inspector_probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
+    assert not inspector_probe.has_table("db_upgrade")  # nothing persisted, no empty table
+
+    _ = Context(Config(home=tmp_path)).services()  # the retry enrolls from scratch
+    status = Context(Config(home=tmp_path)).store_status()
+    assert status.state is StoreState.CURRENT and status.pending == ()
+    with Context(Config(home=tmp_path)).database.connect() as connection:
+        columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(artifact)")}
+        assert "role" in columns
+
+
+def test_an_empty_stamp_table_left_by_a_crash_is_not_read_as_enrolled(
+    tmp_path: Path,
+) -> None:
+    """The wreck the pre-fix code could leave: db_upgrade exists but is empty.
+    The open treats it as nothing-on-the-channel and enrolls normally."""
+    from tests.v1.repositories.tables.conftest import Seed, apart
+    from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        ref = seed.repository_ref(seed.repository(url="https://github.com/example/crashed"))
+        audit = seed.assessment(ref)
+        seed.artifact(audit, kind="report", digest="sha256:crash-a", uri="file:///crash-a")
+        apart()
+        seed.artifact(audit, kind="report", digest="sha256:crash-b", uri="file:///crash-b")
+        uow.commit()
+    with engine.begin() as connection:  # the wreck: no 0009, empty bookkeeping, nothing stamped
+        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        connection.exec_driver_sql("DELETE FROM core_upgrade")
+        connection.exec_driver_sql("DELETE FROM db_upgrade")
+    engine.dispose()
+    _ = Context(Config(home=tmp_path)).services()
+    status = Context(Config(home=tmp_path)).store_status()
+    assert status.state is StoreState.CURRENT and status.pending == ()
+    with Context(Config(home=tmp_path)).database.connect() as connection:
+        columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(artifact)")}
+        assert "role" in columns
+
+
+def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
+    tmp_path: Path,
+) -> None:
+    """0009 declares destructive work; a pre-channel store's remainder is refused
+    without acknowledgement — and nothing is stamped. With the acknowledgement,
+    the remainder applies."""
+    from tests.v1.repositories.tables.conftest import Seed, apart
+    from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        ref = seed.repository_ref(seed.repository(url="https://github.com/example/destructive"))
+        audit = seed.assessment(ref)
+        seed.artifact(audit, kind="report", digest="sha256:des-a", uri="file:///des-a")
+        apart()
+        seed.artifact(audit, kind="report", digest="sha256:des-b", uri="file:///des-b")
+        uow.commit()
+    with engine.begin() as connection:  # the store before 0009, not even the channel
+        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+        connection.exec_driver_sql("DELETE FROM core_upgrade")
+    engine.dispose()
+    context = Context(Config(home=tmp_path))
+    with pytest.raises(ConfigError, match="0009_artifact_role"):
+        context.apply_db_upgrades()
+    probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
+    assert not probe.has_table("db_upgrade")  # the refusal wrote nothing
+    assert "role" not in {c["name"] for c in probe.get_columns("artifact")}
+
+    applied = context.apply_db_upgrades(allow_destructive=True)
+    assert [upgrade.name for upgrade in applied][-1] == "0009_artifact_role"
+    status = Context(Config(home=tmp_path)).store_status()
+    assert status.state is StoreState.CURRENT and status.pending == ()
