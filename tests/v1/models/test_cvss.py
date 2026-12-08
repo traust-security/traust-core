@@ -1000,6 +1000,7 @@ def test_a_metric_sourced_under_the_publishers_namespace_is_the_vendors(
         "/relative/CVE-2099-0101",
         "https://[vendor.example/CVE-2099-0101",  # an authority urlsplit can't parse
         "https://vendor.example:port/CVE-2099-0101",
+        "https://vendor.example/advisories/%zz",  # not a percent escape
     ],
 )
 def test_a_malformed_metric_source_or_self_reference_is_refused(bad: str) -> None:
@@ -1013,7 +1014,9 @@ def test_a_malformed_metric_source_or_self_reference_is_refused(bad: str) -> Non
         _v21(bad_self)
 
 
-@pytest.mark.parametrize("url", [None, "", "https://[vendor.example/self"])
+@pytest.mark.parametrize(
+    "url", [None, "", "https://[vendor.example/self", "https://vendor.example/self/%zz"]
+)
 def test_a_bad_self_reference_refuses_the_document_whatever_its_metrics_name(
     url: str | None,
 ) -> None:

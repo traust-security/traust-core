@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -460,6 +460,55 @@ def test_a_purl_names_the_ecosystem_an_advisory_leaves_ambiguous(
         assert bound == {"W-1": found.id}
 
 
+def _row_ids(context: Any, assessment: Any) -> list[UUID | None]:
+    services = context.services()
+    report_doc = services.assessment.report(assessment.id)
+    return services.findings.intake.row_findings(
+        assessment, report_doc, advisories=services.findings._advisories
+    )
+
+
+def test_a_row_still_binds_once_a_feed_makes_its_advisory_ambiguous(
+    context: Any, ref: UUID
+) -> None:
+    """Filed when the advisory named the module in npm alone; a later feed adds PyPI, so the
+    row (no ecosystem, no purl) no longer resolves. It binds through the finding's stored
+    advisory, package and fork, and the strict door (a retry's) still covers the finding."""
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+    entry = _widget("W-1", "package.json")
+    entry["dependency"].pop("ecosystem")
+    assessment = record(context, report(entry), ref, AssessmentKind.SECURE_CODE_CANONICAL)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        (occurrence,) = uow.occurrences.list_for_assessment(assessment.id)
+    _link_packages(context, advisory_id, ("pypi", "example-widget"))
+    assert _row_ids(context, assessment) == [occurrence.finding_id]
+    bound = context.services().assessment.intake_bindings(assessment.id).findings
+    assert bound == {"W-1": occurrence.finding_id}
+
+
+def test_a_path_row_never_binds_the_exposure_another_row_was_filed_under(
+    context: Any, ref: UUID
+) -> None:
+    """Row P was filed under its path (no ecosystem, nothing linked yet) and row E under the
+    advisory's npm exposure. A later link would resolve P to E's exposure: P still binds its
+    own finding."""
+    _store_advisory(context, ADVISORY)
+    path_row = _widget("P-1", "tools/package.json")
+    path_row["dependency"].pop("ecosystem")
+    exposure_row = _widget("E-1", "package.json")
+    assessment = record(context, report(path_row, exposure_row), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(assessment.id)
+        }
+        advisory_id = uow.advisories.find_by_identifier(ADVISORY).id
+    assert set(found) == {"v3", "exposure-v1"}
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+    assert _row_ids(context, assessment) == [found["v3"], found["exposure-v1"]]
+
+
 def test_a_purl_contradicting_the_ecosystem_the_advisory_settles_is_refused(
     context: Any, ref: UUID
 ) -> None:
@@ -483,19 +532,50 @@ def test_a_nuget_purl_in_another_case_is_the_same_package(
     assert _package(context, found.package_id) == ("nuget", "Newtonsoft.Json")
 
 
-def test_one_nuget_package_stated_in_two_cases_is_one_finding(context: Any, ref: UUID) -> None:
-    """NuGet ids ignore case: two reports of the advisory's package, its id spelled in two
-    cases, file one finding against the advisory's own spelling."""
+def test_many_rows_of_one_advisory_ask_the_store_once_per_module(context: Any) -> None:
+    """Identifying a report's dependency rows asks the advisory store for an ecosystem only for
+    a row that states none, once per advisory and module however many rows name it."""
+    from traust_core.v1.models.findings import FindingCandidate
+    from traust_core.v1.services.exposure import StoredAdvisories
+    from traust_core.v1.services.findings.exposures import with_exposures
+
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"), ("npm", "example-gadget"))
+    rows = [_widget(f"S-{n}", f"app-{n}/package.json") for n in range(20)]
+    for n in range(20):
+        row = _widget(f"U-{n}", f"svc-{n}/package.json")
+        row["dependency"].pop("ecosystem")
+        rows.append(row)
+    doc = report(*rows)
+    asked: list[tuple[UUID, str]] = []
+
+    class Counted(StoredAdvisories):
+        def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
+            asked.append((advisory_id, module))
+            return super().ecosystem_of(advisory_id, module)
+
+    candidates = FindingCandidate.of_report(doc.findings, uuid4())
+    found = with_exposures(doc, candidates, Counted(SqlTraustUnitOfWork(context.database)))
+    assert all(c.exposure is not None for c in found)
+    assert asked == [(advisory_id, "example-widget")]
+
+
+def test_a_nuget_filing_keeps_the_identity_its_report_spelling_gave_it(
+    context: Any, ref: UUID
+) -> None:
+    """The exposure is spelled as the report states the package, even where the advisory spells
+    it in another case: a finding filed before stays the one an identical report files again."""
     advisory_id = _store_advisory(context, ADVISORY)
     _link_packages(context, advisory_id, ("nuget", "Newtonsoft.Json"))
-    filed = []
-    for module in ("Newtonsoft.Json", "newtonsoft.json"):
-        entry = _widget("N-1", "packages.config", purl="pkg:nuget/newtonsoft.json")
-        entry["dependency"] |= {"module": module, "ecosystem": "nuget"}
-        (found,) = _filed(context, ref, entry)
-        filed.append(found)
-    assert len({f.id for f in filed}) == 1
-    assert _package(context, filed[0].package_id) == ("nuget", "Newtonsoft.Json")
+    entry = _widget("N-1", "packages.config", purl="pkg:nuget/newtonsoft.json")
+    entry["dependency"] |= {"module": "newtonsoft.json", "ecosystem": "nuget"}
+    (first,) = _filed(context, ref, entry)
+    (again,) = _filed(context, ref, entry)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        url = uow.repositories.get(first.repository_id).url
+    stated = "|".join([canon_repo(url), ADVISORY, "nuget", "newtonsoft.json"])
+    assert first.fingerprint == hashlib.sha256(stated.encode()).hexdigest()
+    assert again.id == first.id
 
 
 def test_an_unstated_fork_marker_is_an_import_but_stays_unstated(context: Any, ref: UUID) -> None:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -19,7 +19,7 @@ from traust_core.v1.errors import (
 from traust_core.v1.models.artifacts import ReportArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentIntakeBindings
 from traust_core.v1.models.common import CodeHash, CodeSpan
-from traust_core.v1.models.cvss import cvss_computed_score
+from traust_core.v1.models.cvss import FindingPackage, cvss_computed_score
 from traust_core.v1.models.dependencies import AdvisoryMatch, Package
 from traust_core.v1.models.findings import (
     Cwe,
@@ -53,7 +53,12 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import exposures, state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
-from traust_core.v1.services.findings.identity import IdentityPolicy, MoveKey, move_key
+from traust_core.v1.services.findings.identity import (
+    EXPOSURE_ALGO,
+    IdentityPolicy,
+    MoveKey,
+    move_key,
+)
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 from traust_core.v1.services.findings.review import request
 from traust_core.v1.services.findings.taxonomy import TaxonomyPolicy
@@ -305,10 +310,12 @@ class FindingIntake:
     ) -> list[UUID | None]:
         """Each report row's admitted finding, in row order (None for a row that identifies
         none): the per-row binding a reader uses to pick a finding's own row even when two
-        rows share a label. A dependency row is identified as recording identified it
-        (`with_exposures`, through `advisories`), else by its reported fingerprint. `strict`
-        refuses an admitted finding no row covers. The repository and its retained claim
-        identities are read once for the whole report, not once per row."""
+        rows share a label. A row binds by its reported fingerprint, else by the identity
+        recording gave it (`with_exposures`, through `advisories`), else (a feed has since
+        changed what that resolves to) by the one admitted exposure finding whose stored
+        advisory, package and fork are the row's. `strict` refuses an admitted finding no row
+        covers. The repository and its retained claim identities are read once for the whole
+        report, not once per row."""
         assert assessment.id is not None
         with self._uow as uow:
             _, repository = self._inventory.resolve(assessment.repository_ref_id)
@@ -319,19 +326,39 @@ class FindingIntake:
             rows: list[UUID | None] = []
             reported = FindingCandidate.of_report(doc.findings, repository_id)
             filed = exposures.with_exposures(doc, reported, advisories)
-            for plain, candidate in zip(reported, filed, strict=True):
-                ids = []
-                # the filed identity first, then the reported one (a report filed before it)
-                for each in (candidate,) if candidate is plain else (candidate, plain):
+            exposed = self._exposed(uow, admitted) if advisories is not None else {}
+            for entry, plain, candidate in zip(doc.findings, reported, filed, strict=True):
+                found = None
+                # the reported identity first: a path row never binds another row's exposure
+                for each in (plain,) if candidate is plain else (plain, candidate):
                     key = self._fingerprint(repository, self._validate(each), "intake binding")
-                    found = self._match(uow, repository_id, (key.algo, key.value), identities)
-                    ids.append(found.id if found is not None else None)
-                rows.append(next((i for i in ids if i in admitted), None))
+                    match = self._match(uow, repository_id, (key.algo, key.value), identities)
+                    if match is not None and match.id in admitted:
+                        found = match.id
+                        break
+                if found is None and entry.dependency is not None and advisories is not None:
+                    found = _stated_exposure(entry.dependency.advisory, plain, exposed, advisories)
+                rows.append(found)
         if strict and {f for f in rows if f is not None} != admitted:
             raise IntegrityError(
                 f"assessment {assessment.id}: report labels do not cover its admitted findings"
             )
         return rows
+
+    def _exposed(
+        self, uow: TraustUnitOfWork, admitted: Collection[UUID]
+    ) -> dict[UUID, tuple[Finding, FindingPackage]]:
+        """The admitted exposure findings, each with its stored package: what a row's own
+        advisory, package and fork are matched with when its filed identity no longer resolves."""
+        findings = [
+            f
+            for f in uow.findings.list_by_ids(admitted)
+            if f.fingerprint_algo == EXPOSURE_ALGO and f.id is not None and f.package_id
+        ]
+        if not findings or self._packages is None:
+            return {}
+        packages = self._packages.filed(uow, {f.id: (f.package_id, f.purl) for f in findings})
+        return {f.id: (f, packages[f.id]) for f in findings if f.id in packages}
 
     def _claimed_identities(
         self, uow: TraustUnitOfWork, repository_id: UUID
@@ -790,6 +817,31 @@ def _with_package(candidate: FindingCandidate) -> FindingCandidate:
             f"{candidate.label}: dependency purl names another package than {filed[0]}/{filed[1]}"
         )
     return checked
+
+
+def _stated_exposure(
+    advisory: str,
+    row: FindingCandidate,
+    exposed: Mapping[UUID, tuple[Finding, FindingPackage]],
+    advisories: StoredAdvisories,
+) -> UUID | None:
+    """The one admitted exposure finding that is this row's advisory, package and fork, as
+    stored; None when none is, or several are (a row is never bound to a guess)."""
+    stated = row.package
+    canonical = advisories.canonical(advisory) if stated is not None and exposed else None
+    if stated is None or canonical is None:
+        return None
+    purl = Purl.try_parse(stated.purl) if stated.purl else None
+    ecosystem = stated.ecosystem or (purl.ecosystem.value if purl and purl.ecosystem else None)
+    found = [
+        finding_id
+        for finding_id, (finding, package) in exposed.items()
+        if finding.advisory_id == canonical.id
+        and bool(finding.fork) == row.fork
+        and ecosystem in (None, package.ecosystem.value)
+        and package.name == exposures.stored_name(package.ecosystem.value, stated.module)
+    ]
+    return found[0] if len(found) == 1 else None
 
 
 def _names_its_package(stated: StatedPackage | None) -> bool:

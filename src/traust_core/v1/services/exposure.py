@@ -199,7 +199,7 @@ from traust_core.v1.services.artifact_publishing import (
     stored_bytes,
 )
 from traust_core.v1.services.findings.cvss import effective
-from traust_core.v1.services.findings.exposures import exposure_key, same_package
+from traust_core.v1.services.findings.exposures import exposure_key, stored_name
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.records import FindingRecords
 from traust_core.v1.services.operations import OpsService, PolicyDenied
@@ -3172,7 +3172,7 @@ class ExposureService:
         failed: list[DocumentFailure] = []
         carried: list[str] = []
         gone: list[DocumentFailure] = []
-        served = False  # a document the source served states the record it was asked for
+        served: list[tuple[str, FeedDocument]] = []  # what may corroborate a withdrawal
         for identifier in wanted:
             last = held.get(identifier)
             try:
@@ -3189,14 +3189,15 @@ class ExposureService:
                     documents[identifier] = last
                     carried.append(identifier)
                 continue
-            if source in _WITHDRAWN_WHEN_GONE and not served:
-                served = self._states_record(source, identifier, entry)
+            if source in _WITHDRAWN_WHEN_GONE:
+                served.append((identifier, entry))
             # unchanged content keeps its first fetch time, so an unchanged refresh is the same
             # manifest bytes (one artifact, and a retry the snapshot check recognizes)
             unchanged = last is not None and last.digest == entry.digest
             documents[identifier] = last if unchanged and last is not None else entry
             fetched.append(identifier)
-        if not served:
+        # read only when a held document may be withdrawn, and only until one is readable
+        if gone and not any(self._states_record(source, *each) for each in served):
             # nothing the source served corroborates its 404s: an outage keeps the last ones
             for missing in gone:
                 log.warning("%s: %s not fetched: %s", source, missing.identifier, missing.error)
@@ -3706,24 +3707,15 @@ class StoredAdvisories:
     def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
         """The one ecosystem in which the stored advisory names `module`; None when it names
         the module in none or in more than one, so an ecosystem is never guessed."""
-        ecosystems = {p.ecosystem for p in self._naming(advisory_id, module)}
-        return ecosystems.pop() if len(ecosystems) == 1 else None
-
-    def spelling_of(self, advisory_id: UUID, ecosystem: str, module: str) -> str | None:
-        """The name the stored advisory gives `module` in `ecosystem`, which may spell it in
-        another case its package URLs ignore; None when it names it under no one name."""
-        names = {p.name for p in self._naming(advisory_id, module) if p.ecosystem == ecosystem}
-        return names.pop() if len(names) == 1 else None
-
-    def _naming(self, advisory_id: UUID, module: str) -> list[Package]:
         with self._uow as uow:
-            packages = (
-                uow.packages.get(link.package_id)
-                for link in uow.advisory_packages.list_for_advisory(advisory_id)
-            )
-            return [
-                p for p in packages if p is not None and same_package(p.ecosystem, p.name, module)
-            ]
+            links = uow.advisory_packages.list_for_advisory(advisory_id)
+            packages = uow.packages.list_by_ids({link.package_id for link in links})
+        ecosystems = {
+            p.ecosystem
+            for p in packages
+            if stored_name(p.ecosystem, p.name) == stored_name(p.ecosystem, module)
+        }
+        return ecosystems.pop() if len(ecosystems) == 1 else None
 
 
 def _exposure_candidate(

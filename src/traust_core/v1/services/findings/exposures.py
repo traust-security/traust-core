@@ -6,11 +6,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from traust_core.v1.models.artifacts import AssessmentArtifact, ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.dependencies import Advisory, Ecosystem, package_name
 from traust_core.v1.models.findings import ExposureKey, FindingCandidate
-from traust_core.v1.models.purl import PURL_ECOSYSTEMS, Purl, package_key
+from traust_core.v1.models.purl import Purl
 
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import StoredAdvisories
@@ -23,14 +24,6 @@ def stored_name(ecosystem: str, module: str) -> str:
         return package_name(Ecosystem(ecosystem), module)
     except ValueError:
         return module
-
-
-def same_package(ecosystem: str, a: str, b: str) -> bool:
-    """Whether two names are one package in `ecosystem`: as core stores them (`stored_name`),
-    or as its package URLs compare them (a NuGet id in any case)."""
-    one, other = stored_name(ecosystem, a), stored_name(ecosystem, b)
-    kinds = [kind for kind, named in PURL_ECOSYSTEMS.items() if named.value == ecosystem]
-    return one == other or any(package_key(k, one) == package_key(k, other) for k in kinds)
 
 
 def exposure_key(
@@ -77,6 +70,7 @@ def with_exposures(
     if all(e.dependency is None for e in rows):
         return list(candidates)
     out = []
+    settled: dict[tuple[UUID, str], str | None] = {}  # one read per advisory and module
     for entry, candidate in zip(rows, candidates, strict=True):
         if str(entry.id) != str(candidate.label):
             raise ValueError(f"candidate {candidate.label} is not row {entry.id}'s")
@@ -85,23 +79,16 @@ def with_exposures(
             out.append(candidate)
             continue
         canonical = advisories.canonical(dependency.advisory)
-        settled = (
-            advisories.ecosystem_of(canonical.id, dependency.module)
-            if canonical is not None and canonical.id is not None
-            else None
-        )
-        # the advisory's ecosystem stands, so intake refuses a purl contradicting it
-        ecosystem = (
-            str(dependency.ecosystem)
-            if dependency.ecosystem
-            else settled or purl_ecosystem(candidate)
-        )
+        ecosystem = str(dependency.ecosystem) if dependency.ecosystem else None
+        if ecosystem is None and canonical is not None and canonical.id is not None:
+            # the advisory's ecosystem stands, so intake refuses a purl contradicting it
+            asked = (canonical.id, dependency.module)
+            if asked not in settled:
+                settled[asked] = advisories.ecosystem_of(*asked)
+            ecosystem = settled[asked] or purl_ecosystem(candidate)
         if canonical is None or ecosystem is None:
             out.append(candidate)
             continue
-        assert canonical.id is not None
-        # the advisory's own spelling, so a NuGet id stated in another case is one finding
-        module = advisories.spelling_of(canonical.id, ecosystem, dependency.module)
-        key = exposure_key(canonical, ecosystem, module or dependency.module, fork=candidate.fork)
+        key = exposure_key(canonical, ecosystem, dependency.module, fork=candidate.fork)
         out.append(candidate.model_copy(update={"exposure": key}))
     return out

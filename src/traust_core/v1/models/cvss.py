@@ -952,10 +952,11 @@ def _self_references(document: _CsafDocument, where: str) -> frozenset[str]:
 
 
 def _uri(url: str | None, where: str) -> SplitResult:
-    """`url` split as an absolute URI; anything else (an unparsable authority included) is
-    refused naming only `where`, never the document's string."""
+    """`url` split as an absolute URI, checked as the contract checks a publisher's namespace
+    (RFC 3986: a bad percent escape or authority is refused); anything else is refused naming
+    only `where`, never the document's string."""
     malformed = ValidationError(f"{where}: a metric's source or self reference is malformed")
-    if not url or not _ABSOLUTE_URI.fullmatch(url):
+    if not url or not _ABSOLUTE_URI.fullmatch(url) or not _rfc3986(url):
         raise malformed
     try:
         split = urlsplit(url)
@@ -963,6 +964,12 @@ def _uri(url: str | None, where: str) -> SplitResult:
     except ValueError as e:
         raise malformed from e
     return split
+
+
+def _rfc3986(url: str) -> bool:
+    return contracts.is_view_value(
+        "finding-records", "cvss_publisher", {"name": "uri", "namespace": url}
+    )
 
 
 def _segments(path: str) -> tuple[str, ...] | None:

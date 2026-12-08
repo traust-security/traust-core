@@ -554,6 +554,27 @@ def test_a_reply_the_build_cant_read_never_corroborates_a_withdrawal(context: An
     assert CVE in refreshed.carried and CVE in exposure.document_manifest("vex").documents
 
 
+def test_a_refresh_with_nothing_withdrawn_reads_no_served_document(
+    context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Served documents are read for their scores only to corroborate a withdrawal: a refresh
+    where every held document came back reads none (the build reads them once, later)."""
+    from traust_core.v1.services.exposure import ExposureService
+
+    _feeds, exposure = _held_vex(context)
+    read: list[str] = []
+    real = ExposureService._document_scores
+
+    def counted(self: Any, source: str, identifier: str, entry: Any) -> Any:
+        read.append(identifier)
+        return real(self, source, identifier, entry)
+
+    monkeypatch.setattr(ExposureService, "_document_scores", counted)
+    refreshed = exposure.refresh_documents("vex", [CVE, OTHER])
+    assert refreshed.failed == () and refreshed.withdrawn == ()
+    assert read == []
+
+
 def test_a_snapshot_says_what_it_did_as_an_outcome(
     context: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

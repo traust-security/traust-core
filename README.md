@@ -440,7 +440,8 @@ view's statements.
   when it names no `source`, or one of the document's `self` references, the publisher's
   namespace, or a URL under it (same scheme and host, the namespace's path segments a prefix;
   a dot segment, plain or encoded, is never under it); another party's is quoted and left out,
-  logged by count. Every `self` reference is checked before any metric is attributed. A score listing no
+  logged by count. Every `self` reference is checked before any metric is attributed, each URL
+as the contract checks a publisher's namespace (RFC 3986). A score listing no
   product, a malformed publisher (its namespace must be an absolute URI), metric source or
   `self` reference, a malformed relationship, an undefined reference, a cycle, or an in-scope
   purl or CPE outside the contract's patterns makes the document unreadable; refusals name the
@@ -485,9 +486,10 @@ for its ecosystem and canonical name, added when none exists), `finding.purl` (t
 canonical and version-less; one that doesn't parse or names another package is refused) and
 `finding.fork` (`dependency.fork`; absent means an import). The package is recorded whether or not
 the advisory is stored, when the block names its ecosystem, the stored advisory settles it, or
-(when it doesn't) the purl's own type names it; the exposure spells the package as the
-advisory does (a NuGet id in another case is one finding). A report row binds to the identity
-its filing gave it (`with_exposures`), else its reported fingerprint. Recording checks the purl; reading a recorded report back (its
+(when it doesn't) the purl's own type names it. A report row binds by its reported
+fingerprint, else the identity its filing gave it (`with_exposures`), else the one admitted
+exposure finding whose stored advisory, package and fork are the row's, so a later feed never
+unbinds it. Recording checks the purl; reading a recorded report back (its
 identity, its bindings) never does. A later filing of the finding fills in a package or purl the
 first didn't state, never replacing one. A fork whose block names no ecosystem and no purl of a
 known one is refused, whatever the stored advisory settles (contracts `0009` records a fork
@@ -528,7 +530,7 @@ in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per di
   document the last manifest held and the source now answers 404 for is withdrawn, never
   carried: it drops out (`DocumentRefresh.withdrawn`, logged once its manifest is recorded).
   That needs another document the source served in the same refresh to be one the build reads
-  (it states its own record and its scores parse);
+  (it states its own record and its scores parse; read only when a held document is gone);
   otherwise the 404s may be a fault, and are failures that keep the last documents. A 404 for
   a document never held is a failure, never a withdrawal.
 - **An outage writes nothing.** When no document was fetched at all, the refresh raises
