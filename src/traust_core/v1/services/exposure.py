@@ -1929,19 +1929,14 @@ class ExposureService:
         osv: ScanOutput | None = None,
         grype: ScanOutput | None = None,
         govulncheck: ScanOutput | None = None,
-    ) -> tuple[list[ScannerMatch], list[MatchLead], list[ScannerGap]]:
+    ) -> tuple[list[ScannerMatch], list[MatchLead]]:
         """The scanners' advisory matches and the leads that aren't matches yet, each read by
         the module that already reads that output: the OSV pre-scan's candidates
         (`osv.candidate_matches`), grype's JSON (`grype.scanner_matches`) and
         govulncheck's candidates (`govulncheck.candidate_matches`). An OSV run that didn't scan
-        is a `coverage_unknown` gap beside the others' matches, never zero matches. The input
-        to `adjudicate`."""
+        is refused; `scanner_inputs` reads it as a gap beside the others' matches instead."""
         matches: list[ScannerMatch] = []
         leads: list[MatchLead] = []
-        gaps: list[ScannerGap] = []
-        if osv is not None and (failure := osv_tool.scan_failure(osv)) is not None:
-            gaps.append(ScannerGap(scanner=MatchScanner.OSV, failure=failure))
-            osv = None
         readers = (
             (osv, osv_tool.candidate_matches),
             (grype, grype_tool.scanner_matches),
@@ -1952,6 +1947,21 @@ class ExposureService:
                 found, held = reader(doc)
                 matches += found
                 leads += held
+        return matches, leads
+
+    @staticmethod
+    def scanner_inputs(
+        osv: ScanOutput | None = None,
+        grype: ScanOutput | None = None,
+        govulncheck: ScanOutput | None = None,
+    ) -> tuple[list[ScannerMatch], list[MatchLead], list[ScannerGap]]:
+        """`scanner_matches`, with an OSV run that didn't scan read as a `coverage_unknown` gap
+        beside the other scanners' matches, never zero matches. The input to `adjudicate`."""
+        gaps: list[ScannerGap] = []
+        if osv is not None and (failure := osv_tool.scan_failure(osv)) is not None:
+            gaps.append(ScannerGap(scanner=MatchScanner.OSV, failure=failure))
+            osv = None
+        matches, leads = ExposureService.scanner_matches(osv, grype, govulncheck)
         return matches, leads, gaps
 
     def adjudicate(

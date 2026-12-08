@@ -21,6 +21,7 @@ from traust_core.v1.providers.tools.osv import candidate_matches as from_osv
 from traust_core.v1.services.exposure import ExposureService
 
 read_matches = ExposureService.scanner_matches
+read_inputs = ExposureService.scanner_inputs
 
 
 def test_osv_locked_and_sbom_versions_are_matches_floors_and_resolutions_are_leads() -> None:
@@ -157,9 +158,9 @@ def test_read_matches_joins_every_given_output_and_refuses_a_malformed_one() -> 
             {"vulnerability": {"id": "GHSA-a"}, "artifact": {"purl": "pkg:npm/lodash@4.17.20"}}
         ]
     }
-    matches, leads, gaps = read_matches(osv=osv, grype=grype)
+    matches, leads = read_matches(osv=osv, grype=grype)
     assert [m.scanner for m in matches] == [MatchScanner.OSV, MatchScanner.GRYPE]
-    assert leads == [] and gaps == []
+    assert leads == [] and read_inputs(osv=osv, grype=grype) == (matches, leads, [])
     with pytest.raises(ValidationError, match="not a list"):
         read_matches(grype={"matches": {"oops": 1}})
 
@@ -200,14 +201,18 @@ GRYPE_MATCH = {
 
 
 @pytest.mark.parametrize("key", ["provenance", "metadata"])
-def test_an_osv_run_that_scanned_nothing_is_refused_by_its_own_reader(key: str) -> None:
+def test_an_osv_run_that_scanned_nothing_is_refused_by_its_reader_and_the_two_value_read(
+    key: str,
+) -> None:
     with pytest.raises(ValidationError, match=r"did not scan \(failed: coverage_unknown\)"):
         from_osv(failed_osv(key))
+    with pytest.raises(ValidationError, match=r"did not scan \(failed: coverage_unknown\)"):
+        read_matches(osv=failed_osv(key), grype=GRYPE_MATCH)
 
 
 @pytest.mark.parametrize("key", ["provenance", "metadata"])
 def test_a_failed_osv_run_is_a_coverage_gap_beside_the_other_scanners_matches(key: str) -> None:
-    matches, leads, gaps = read_matches(osv=failed_osv(key), grype=GRYPE_MATCH)
+    matches, leads, gaps = read_inputs(osv=failed_osv(key), grype=GRYPE_MATCH)
     assert [(m.scanner, m.module) for m in matches] == [(MatchScanner.GRYPE, "lodash")]
     assert leads == []
     assert gaps == [
@@ -220,7 +225,7 @@ def test_a_failed_osv_run_is_a_coverage_gap_beside_the_other_scanners_matches(ke
 
 
 def test_a_failed_osv_run_alone_is_its_gap_never_zero_matches() -> None:
-    matches, leads, [gap] = read_matches(osv=failed_osv("metadata", "unreachable"))
+    matches, leads, [gap] = read_inputs(osv=failed_osv("metadata", "unreachable"))
     assert matches == [] and leads == []
     assert (gap.gap, gap.failure) == (ImpactState.COVERAGE_UNKNOWN, FailureReason.UNREACHABLE)
 
@@ -239,8 +244,9 @@ def test_an_osv_run_that_scanned_keeps_its_candidates_whatever_its_coverage(stat
             }
         ],
     }
-    [match], leads, gaps = read_matches(osv=doc)
-    assert match.module == "lodash" and leads == [] and gaps == []
+    [match], leads = read_matches(osv=doc)
+    assert match.module == "lodash" and leads == []
+    assert read_inputs(osv=doc) == ([match], [], [])
 
 
 @pytest.mark.parametrize(
@@ -253,7 +259,7 @@ def test_an_unrecognised_failure_reason_is_read_as_unknown_without_being_echoed(
     with pytest.raises(ValidationError, match=r"did not scan \(failed: unknown\)") as raised:
         from_osv(failed)
     assert "private-detail-marker" not in str(raised.value)
-    _, _, [gap] = read_matches(osv=failed)
+    _, _, [gap] = read_inputs(osv=failed)
     assert gap.failure is FailureReason.UNKNOWN
     assert "private-detail-marker" not in gap.model_dump_json()
 
