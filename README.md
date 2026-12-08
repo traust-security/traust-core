@@ -456,7 +456,7 @@ canonical and version-less; one that doesn't parse or names another package is r
 `finding.fork` (`dependency.fork`). The exposure identity includes the marker, so a fork and an
 import of one package hit by one advisory are two findings; an import keeps the identity it had
 before. The finding views and the REST `Finding` leave the three columns out (the contracts views
-don't carry them); the triage item carries `fork`.
+don't carry them); a prepared triage item carries the marker as `TriageItem.fork`.
 
 A finding's own audit-authored vector (a code finding) is not ranked against feeds; only
 advisory-backed findings take the feed-ranked score. No view reads the ranking yet: the
@@ -1246,8 +1246,7 @@ Prepublishing a legacy artifact does not authorize a new deprecated write.
 ### Native triage REST records
 
 `GET /v1/assessments/{assessment_id}/triage-input` returns the existing
-`TriageInput`, including native finding and occurrence bindings. Each item's `fork` says the
-finding's dependency is forked or vendored code, not an imported package.
+`TriageInput`, including native finding and occurrence bindings.
 `POST /v1/assessments/{assessment_id}/triage-records` accepts strict
 `{"run_order_id": "<owned order UUID>", "lease_generation": 1, "payload": "<original UTF-8 JSON text>", "provenance": {...}}` and calls
 `FindingDecisions.record_triage`. Its `TriageRecordResult` always includes the
