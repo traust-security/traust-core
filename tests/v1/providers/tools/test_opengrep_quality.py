@@ -1559,3 +1559,27 @@ def test_offline_lint_text_is_charged_for_a_shared_top_level_pattern(tmp_path: P
     ):
         pytest.fail("a shared top-level pattern must be charged each time it is checked")
     assert runner.calls == []
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_the_skeleton_check_never_renders_a_non_string_pattern(
+    tmp_path: Path, offline: bool
+) -> None:
+    class Unrenderable(list[Any]):
+        def __repr__(self) -> str:
+            pytest.fail("a structured pattern must not be rendered to text")
+
+        __str__ = __repr__
+
+    def load(text: str) -> list[Any]:
+        documents = yaml_documents(text)
+        documents[0]["rules"][0]["pattern"] = Unrenderable(["dangerous($X)"])
+        return documents
+
+    config = write_rule(tmp_path / "pack")
+    with checked_rules([config], NativeRunner(), load=load, offline=offline) as checked:
+        assert "unauthored skeleton" not in checked.report.checks[0].detail
+    skeleton = write_rule(tmp_path / "skeleton")
+    skeleton.write_text(skeleton.read_text().replace("dangerous($X)", "'  TODO: author'"))
+    with checked_rules([skeleton], NativeRunner(), load=yaml_documents, offline=offline) as checked:
+        assert "example-rule is an unauthored skeleton" in checked.report.checks[0].detail

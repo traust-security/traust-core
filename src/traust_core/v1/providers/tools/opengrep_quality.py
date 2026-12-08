@@ -474,7 +474,7 @@ def _snapshot(
                 pattern = rule.get("pattern", "")
                 if offline and isinstance(pattern, str):
                     budget.charge("lint_text", len(pattern))
-                if str(pattern).strip().startswith("TODO"):
+                if isinstance(pattern, str) and pattern.lstrip().startswith("TODO"):
                     problems.append(f"{label} is an unauthored skeleton")
                 if offline:
                     problems.extend(_lint_rule(rule, label, budget))
