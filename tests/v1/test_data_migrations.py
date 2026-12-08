@@ -100,7 +100,7 @@ def test_an_existing_store_gets_every_findings_score_from_the_fold(
         assert again == rows
 
 
-VENDOR_ENTRY = "0005_finding_current_vendor_cvss_backfill"
+VENDOR_ENTRY = "0006_finding_current_vendor_cvss_backfill"
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)

@@ -42,6 +42,7 @@ from traust_core.v1.models.findings import (
     Location,
     LocationHash,
     Occurrence,
+    ReportRowBinding,
     ReviewItem,
 )
 from traust_core.v1.models.inventory import (
@@ -415,6 +416,20 @@ class Seed:
 
     def review_item(self, finding: Finding | None = None, **kw: Any) -> ReviewItem:
         return self._add("review_item", self.new_review_item(finding, **kw))
+
+    def new_report_row_binding(
+        self, artifact: Artifact | None = None, **kw: Any
+    ) -> ReportRowBinding:
+        values = {
+            "artifact_id": saved_id(artifact or self.artifact(kind="report")),
+            "ordinal": self._next(),
+        }
+        if "review_item_id" not in kw:
+            values["finding_id"] = saved_id(self.finding())
+        return ReportRowBinding(**{**values, **kw})
+
+    def report_row_binding(self, artifact: Artifact | None = None, **kw: Any) -> ReportRowBinding:
+        return self._add("report_row_binding", self.new_report_row_binding(artifact, **kw))
 
     # 4 · Operations
     def new_run_batch(self, **kw: Any) -> RunBatch:

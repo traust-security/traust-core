@@ -272,7 +272,7 @@ def test_a_failed_settle_leaves_the_review_pending_for_a_retry(
     [item] = mapping_reviews(services, old.id)
     intake = services.findings.intake
 
-    def fail(*_: Any) -> Any:
+    def fail(*_: Any, **__: Any) -> Any:
         raise RuntimeError("intake down")
 
     with monkeypatch.context() as patched:

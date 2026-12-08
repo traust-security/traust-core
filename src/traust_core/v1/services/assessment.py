@@ -33,6 +33,7 @@ from traust_core.v1.models.artifacts import (
     ReportArtifact,
     RepoStateArtifact,
     ThreatModelArtifact,
+    VulnFindingsArtifact,
 )
 from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
@@ -119,7 +120,7 @@ from traust_core.v1.services.cloud_config import CloudConfigCitations
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.identity import moved
-from traust_core.v1.services.findings.intake import FindingIntake
+from traust_core.v1.services.findings.intake import FindingIntake, ReportRows
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.service import FindingService
 from traust_core.v1.services.fuzz import FuzzHarnessReferences
@@ -134,6 +135,10 @@ if TYPE_CHECKING:
     from traust_core.v1.services.operations import OpsService
 
 log = logging.getLogger(__name__)
+
+# The documents whose findings rows intake admits one by one, so it records each row's finding
+# (contracts report_row_binding): a report and a vuln scan, the two a rebaseline review holds.
+_ROW_SCHEMAS = frozenset({ReportArtifact.schema, VulnFindingsArtifact.schema})
 
 AUDIT_LINT = Lint(
     {
@@ -798,7 +803,9 @@ class AssessmentService:
     ) -> tuple[Assessment, Artifact, IntakeResult]:
         """`_record` and the findings the document states, refused before anything is written.
         With `hold_moves`, a candidate that reports a recorded finding under another identity
-        waits for its rebaseline review (`FindingService.hold_moves`) instead of being admitted."""
+        waits for its rebaseline review (`FindingService.hold_moves`) instead of being admitted.
+        A report's or a vuln scan's candidates are its findings rows, in order: intake records
+        each row's finding, or the review holding it, with the findings it admits."""
         if self._intake is None:
             raise ConfigError(f"recording {assessment.kind} findings needs finding intake")
         if hold_moves and self._findings is None:
@@ -811,17 +818,29 @@ class AssessmentService:
         with self._uow as uow:
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
             self._intake.check(repository_id, candidates)
-            if hold_moves:
-                # Before the audit row: its review then predates it, which is how settling
-                # finds the audits it holds (`FindingService._held`).
-                assert self._findings is not None
-                held = {moved(m) for m in self._findings.hold_moves(repository_id, candidates)}
-                if held:  # the exact rows held: another row sharing a label is still admitted
-                    keys = self._intake.identities(candidates)
-                    candidates = [c for c, k in zip(candidates, keys, strict=True) if k not in held]
             recorded, report = self._record(doc, assessment, artifact)
-            assert recorded.id is not None
-            taken = self._intake.accept(recorded.id, candidates)
+            assert recorded.id is not None and report.id is not None
+            if doc.schema not in _ROW_SCHEMAS:
+                taken = self._intake.accept(recorded.id, candidates)
+                uow.commit()
+                return recorded, report, taken
+            ordinals = tuple(range(len(candidates)))
+            held: dict[int, UUID] = {}
+            if hold_moves and not self._intake.recorded_rows(report.id):
+                # a replay keeps the rows its recording held or admitted (`accept`)
+                assert self._findings is not None
+                reviews = {
+                    moved(m): item
+                    for m, item in self._findings.hold_moves(repository_id, candidates)
+                }
+                if reviews:  # the exact rows held: another row sharing a label is still admitted
+                    keys = self._intake.identities(candidates)
+                    held = {n: reviews[k] for n, k in enumerate(keys) if k in reviews}
+                    ordinals = tuple(n for n in ordinals if n not in held)
+                    candidates = [candidates[n] for n in ordinals]
+            taken = self._intake.accept(
+                recorded.id, candidates, rows=ReportRows(report.id, ordinals, held)
+            )
             uow.commit()
         return recorded, report, taken
 
@@ -1411,10 +1430,15 @@ class AssessmentService:
                 raise ConfigError(
                     "intake bindings need finding intake and reads (Context wires them)"
                 )
-            doc = self.report(assessment_id)
-            if doc is None:
+            if self._reports is None:
+                raise ConfigError("reading an audit's report needs the publisher")
+            held = self._reports.report_of(assessment_id)
+            if held is None:
                 raise NotFoundError(f"assessment {assessment_id} has no report artifact")
-            return self._intake.bindings(assessment, doc, strict=True, advisories=self._advisories)
+            artifact, doc = held
+            return self._intake.bindings(
+                assessment, doc, artifact_id=artifact.id, strict=True, advisories=self._advisories
+            )
 
     def observation_target(
         self, *, repository_id: UUID | None = None, repo_url: str | None = None

@@ -805,6 +805,23 @@ class LocationHash(AppendOnly):
     digest: str
 
 
+class ReportRowBinding(AppendOnly):
+    """The finding intake admitted a report row as (contracts 0011): the row is its report
+    artifact and its position in the report's findings array. A row a re-audit holds for its
+    rebaseline review names that review and no finding until settling binds it, once."""
+
+    artifact_id: UUID
+    ordinal: int = Field(ge=0)
+    finding_id: UUID | None = None
+    review_item_id: UUID | None = None
+
+    @pydantic.model_validator(mode="after")
+    def _bound_or_held(self) -> Self:
+        if self.finding_id is None and self.review_item_id is None:
+            raise ValueError("a report row binds a finding or is held by a review")
+        return self
+
+
 class Cwe(Entity):
     """MITRE CWE catalog entry - reference data, loaded read-only."""
 

@@ -107,9 +107,12 @@ def test_both_assessments_of_one_document_bind_the_same_findings_without_duplica
     assert recording.rows(context) == before
 
 
-def test_intake_read_does_not_match_a_moved_identity_by_unchanged_title(
+def test_intake_read_binds_the_row_intake_admitted_never_a_rebuilt_identity(
     context: Context, client: TestClient, ref: UUID
 ) -> None:
+    """The finding's identity moves after intake: a row's identity rebuilt from the report
+    no longer names it, and its unchanged title never stands in for it. The read binds each
+    row to the finding intake recorded it as (contracts 0011), the same finding by id."""
     result = recorded(context, client, ref)
     with SqlTraustUnitOfWork(context.database) as uow:
         finding = uow.findings.get(next(iter(result.intake.findings.values())))
@@ -117,7 +120,8 @@ def test_intake_read_does_not_match_a_moved_identity_by_unchanged_title(
         uow.commit()
     before = recording.rows(context)
     response = client.get(path(result.assessment_id), headers=bearer(context))
-    assert response.status_code == 409, response.text
+    assert response.status_code == 200, response.text
+    assert response.json()["findings"] == {k: str(v) for k, v in result.intake.findings.items()}
     assert recording.rows(context) == before
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -36,6 +37,7 @@ from traust_core.v1.models.findings import (
     Location,
     LocationHash,
     Occurrence,
+    ReportRowBinding,
     StatedPackage,
     normalize_finding,
 )
@@ -84,6 +86,18 @@ CWE_IDENTIFIER = re.compile(r"CWE-\d{1,5}")
 
 # findings stamped per short transaction after an assessment commits (~5 ms each)
 _RESTAMP_BATCH = 100
+
+
+@dataclass(frozen=True, slots=True)
+class ReportRows:
+    """Where an intake's candidates sit in their report: the report artifact and each
+    candidate's position in its findings array (`ordinals`, aligned with the candidates),
+    plus the rows a re-audit holds for a rebaseline review (`held`: position to review).
+    Intake records each row's finding as it admits it (contracts `report_row_binding`)."""
+
+    artifact_id: UUID
+    ordinals: tuple[int, ...]
+    held: Mapping[int, UUID] = field(default_factory=dict)
 
 
 class FindingIntake:
@@ -141,14 +155,46 @@ class FindingIntake:
             finding = uow.findings.get(finding_id)
             return normalize_finding(finding, uow.decisions.list_for_finding(finding_id))
 
-    def accept(self, assessment_id: UUID, candidates: Sequence[FindingCandidate]) -> IntakeResult:
+    def accept(
+        self,
+        assessment_id: UUID,
+        candidates: Sequence[FindingCandidate],
+        *,
+        rows: ReportRows | None = None,
+        settles: UUID | None = None,
+    ) -> IntakeResult:
         """Record what one assessment reported, in one transaction; accepting it again adds nothing.
 
         A finding is the one the candidate confirms, else matched by fingerprint, else created;
         the assessment's occurrence of it carries the reported severity, rule and locations.
+
+        With `rows`, each candidate's report row records the finding it is admitted as, and
+        each held row its review, in the same transaction. A row already recorded keeps its
+        finding (a replay takes nothing again, whatever a feed has changed since), and a held
+        row stays held, unless this intake `settles` the review holding it: then it is admitted
+        and bound, once.
         """
+        if rows is not None and len(rows.ordinals) != len(candidates):
+            raise ValidationError("every candidate needs its report row")
         with self._uow as uow:
             _, repo = self._inventory.resolve(self._log.get(assessment_id).repository_ref_id)
+            recorded: dict[int, ReportRowBinding] = {}
+            bound: list[tuple[FindingCandidate, UUID]] = []
+            ordinals: list[int] = []
+            if rows is not None:
+                recorded = {
+                    b.ordinal: b
+                    for b in uow.report_row_bindings.list_for_artifacts([rows.artifact_id])
+                }
+                admit: list[tuple[FindingCandidate, int]] = []
+                for c, ordinal in zip(candidates, rows.ordinals, strict=True):
+                    row = recorded.get(ordinal)
+                    if row is not None and row.finding_id is not None:
+                        bound.append((c, row.finding_id))
+                    elif row is None or (settles is not None and row.review_item_id == settles):
+                        admit.append((c, ordinal))
+                candidates = [c for c, _ in admit]
+                ordinals = [o for _, o in admit]
             candidates = tuple(_with_package(self._validate(c)) for c in candidates)
             catalog: dict[str, UUID] = {}
             pending: dict[UUID, dict[tuple[str, int | None], CodeSpan]] = {}
@@ -204,13 +250,58 @@ class FindingIntake:
                                 location_id=saved.id, algorithm=claim.algorithm, digest=claim.digest
                             )
                         )
+            if rows is not None:
+                self._record_rows(uow, rows, recorded, ordinals, [f for _, (f, _) in took])
             uow.commit()
         # every candidate's finding: two rows sharing a label may be two findings
         self._restamp(finding_id for _, (finding_id, _) in took)
+        findings = {c.label: finding_id for c, finding_id in bound}
+        findings |= {label: finding_id for label, (finding_id, _) in taken.items()}
         return IntakeResult(
-            findings={label: finding_id for label, (finding_id, _) in taken.items()},
+            findings=findings,
             created=tuple(dict.fromkeys(f for _, (f, new) in took if new)),
         )
+
+    @staticmethod
+    def _record_rows(
+        uow: TraustUnitOfWork,
+        rows: ReportRows,
+        recorded: Mapping[int, ReportRowBinding],
+        ordinals: Sequence[int],
+        admitted: Sequence[UUID],
+    ) -> None:
+        """Each admitted row's finding, and each newly held row's review: a held row this
+        intake settles is bound, any other row is recorded once."""
+        for ordinal, finding_id in zip(ordinals, admitted, strict=True):
+            row = recorded.get(ordinal)
+            if row is None:
+                uow.report_row_bindings.add(
+                    ReportRowBinding(
+                        artifact_id=rows.artifact_id, ordinal=ordinal, finding_id=finding_id
+                    )
+                )
+            else:
+                uow.report_row_bindings.bind(row, finding_id)
+        for ordinal, review_item_id in rows.held.items():
+            if ordinal not in recorded:
+                uow.report_row_bindings.add(
+                    ReportRowBinding(
+                        artifact_id=rows.artifact_id,
+                        ordinal=ordinal,
+                        review_item_id=review_item_id,
+                    )
+                )
+
+    def recorded_rows(self, artifact_id: UUID) -> list[ReportRowBinding]:
+        """The rows intake recorded for this report artifact; none for a report recorded
+        before contracts 0011."""
+        with self._uow as uow:
+            return uow.report_row_bindings.list_for_artifacts([artifact_id])
+
+    def held_rows(self, review_item_id: UUID) -> list[ReportRowBinding]:
+        """The report rows this rebaseline review still holds."""
+        with self._uow as uow:
+            return uow.report_row_bindings.list_held(review_item_id)
 
     def restamp_advisories(self, advisory_ids: Collection[UUID]) -> None:
         """Restamp the findings naming these advisories: a new authority build moves their
@@ -284,6 +375,7 @@ class FindingIntake:
         assessment: Assessment,
         doc: ReportArtifact,
         *,
+        artifact_id: UUID | None = None,
         strict: bool = False,
         advisories: StoredAdvisories | None = None,
     ) -> AssessmentIntakeBindings:
@@ -292,7 +384,9 @@ class FindingIntake:
         out; a view read just carries no prose for it. `strict` (the doors) refuses an
         admitted finding no row covers. Coverage counts every row, not the label map: a
         report may repeat a label across rows naming different findings."""
-        rows = self.row_findings(assessment, doc, strict=strict, advisories=advisories)
+        rows = self.row_findings(
+            assessment, doc, artifact_id=artifact_id, strict=strict, advisories=advisories
+        )
         bound = {
             Label(row.id): finding_id
             for row, finding_id in zip(doc.findings, rows, strict=True)
@@ -305,12 +399,20 @@ class FindingIntake:
         assessment: Assessment,
         doc: ReportArtifact,
         *,
+        artifact_id: UUID | None = None,
         strict: bool = False,
         advisories: StoredAdvisories | None = None,
     ) -> list[UUID | None]:
         """Each report row's admitted finding, in row order (None for a row that identifies
         none): the per-row binding a reader uses to pick a finding's own row even when two
-        rows share a label. Rows resolve together: a row binds the exposure recording filed
+        rows share a label.
+
+        A report artifact (`artifact_id`) whose rows intake recorded binds each row to the
+        finding it was admitted as, read and never rebuilt, so no later feed moves a row onto
+        another row's finding; a row still held for its rebaseline review binds none.
+
+        A report recorded before contracts 0011 has no recorded rows, and is read as before.
+        Rows resolve together: a row binds the exposure recording filed
         it under (`with_exposures`, through `advisories`), else its reported fingerprint's
         finding, else (a feed has since changed what it resolves to) the one admitted exposure
         finding whose stored advisory, package and fork are the row's. A path finding no row
@@ -319,6 +421,10 @@ class FindingIntake:
         no row covers. The repository and its retained claim identities are read once for the
         whole report, not once per row."""
         assert assessment.id is not None
+        if artifact_id is not None:
+            recorded = self._recorded_row_findings(assessment.id, artifact_id, doc, strict=strict)
+            if recorded is not None:
+                return recorded
         with self._uow as uow:
             _, repository = self._inventory.resolve(assessment.repository_ref_id)
             assert repository.id is not None
@@ -359,6 +465,34 @@ class FindingIntake:
             raise IntegrityError(
                 f"assessment {assessment.id}: report labels do not cover its admitted findings"
             )
+        return rows
+
+    def _recorded_row_findings(
+        self, assessment_id: UUID, artifact_id: UUID, doc: ReportArtifact, *, strict: bool
+    ) -> list[UUID | None] | None:
+        """The findings intake recorded for the report's rows, or None when it recorded none
+        (a report recorded before contracts 0011)."""
+        with self._uow as uow:
+            recorded = uow.report_row_bindings.list_for_artifacts([artifact_id])
+            if not recorded:
+                return None
+            rows: list[UUID | None] = [None] * len(doc.findings)
+            for row in recorded:
+                if row.ordinal >= len(rows):
+                    raise IntegrityError(
+                        f"report artifact {artifact_id}: row {row.ordinal} is recorded, but "
+                        f"the report has {len(rows)}"
+                    )
+                rows[row.ordinal] = row.finding_id
+            if strict:
+                admitted = {
+                    o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)
+                }
+                if {f for f in rows if f is not None} != admitted:
+                    raise IntegrityError(
+                        f"assessment {assessment_id}: report labels do not cover its admitted "
+                        "findings"
+                    )
         return rows
 
     def _exposed(
