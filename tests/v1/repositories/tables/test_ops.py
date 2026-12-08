@@ -67,6 +67,20 @@ def test_claim_stamps_when_work_started(seed: Seed) -> None:
     assert claimed is not None and claimed.started_at == T0
 
 
+def test_latest_with_input_is_the_newest_order_and_filters_by_state(seed: Seed) -> None:
+    orders = seed.uow.run_orders
+    document = seed.artifact(kind="report-input")
+    built = seed.run_order(asset="report", state="succeeded", input_artifact_id=document.id)
+    seed.uow.commit()
+    apart()
+    queued = seed.run_order(asset="report", state="queued", input_artifact_id=document.id)
+    seed.run_order(asset="report", state="queued", input_artifact_id=seed.artifact().id)
+    assert saved_id(orders.latest_with_input("report", saved_id(document))) == queued.id
+    assert orders.latest_with_input("report", saved_id(document), ("succeeded",)).id == built.id
+    assert orders.latest_with_input("report", saved_id(document), ("failed",)) is None
+    assert orders.latest_with_input("repo_state", saved_id(document)) is None
+
+
 def test_get_for_update_reads_the_order_and_refuses_unknown_ids(seed: Seed) -> None:
     order = seed.run_order(asset="feeds_cache", lane=None)
     assert seed.uow.run_orders.get_for_update(order.id) == order

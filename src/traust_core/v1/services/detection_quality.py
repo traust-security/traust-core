@@ -789,11 +789,11 @@ class DetectionQualityService:
     ) -> None:
         if not snapshots:
             return
-        prepared: list[tuple[CveReplaySnapshot, PublishResult, str]] = []
+        prepared: list[tuple[CveReplayArtifact, PublishResult, str]] = []
         for snapshot in snapshots:
             doc = CveReplayArtifact.from_document(snapshot.model_dump(mode="json"))
             published = self._publisher.publish_artifact(doc)
-            prepared.append((snapshot, published, sha256_hex(doc.payload)))
+            prepared.append((doc, published, sha256_hex(doc.payload)))
         audit_ids = {snapshot.audit.audit_id for snapshot in snapshots}
         expected = {
             (assessment.id, artifact.id)
@@ -813,11 +813,11 @@ class DetectionQualityService:
                 raise ConflictError(
                     "CVE replay audits changed; read their latest snapshots and retry"
                 )
-            for snapshot, published, digest in prepared:
+            for doc, published, digest in prepared:
                 self._log.add(
                     Assessment(
-                        repository_ref_id=snapshot.audit.repository_ref_id,
-                        baseline_assessment_id=snapshot.audit.audit_id,
+                        repository_ref_id=doc.audit.repository_ref_id,
+                        baseline_assessment_id=doc.audit.audit_id,
                         kind=AssessmentKind.CVE_REPLAY,
                         status=ASSESSMENT_COMPLETED,
                         assessor="cve-replay",
@@ -826,6 +826,7 @@ class DetectionQualityService:
                     ),
                     published.artifact_id,
                     digest,
+                    document=doc,
                 )
             uow.commit()
 

@@ -279,9 +279,10 @@ class FindingFilter(Model):
 
 
 class FindingSetFilter(Model):
-    """Several repositories' findings in one listing (the `repository_ids` batch shape
-    `OrderFilter` set: a page's worth of repositories, not a whole estate), as of a point in
-    time, narrowed by the worklist's own cut: the census exposure classification and the
+    """Several repositories' findings in one listing (a named set is the `repository_ids`
+    batch shape `OrderFilter` set: a page's worth of repositories; `None` is the whole
+    estate, served only as `list_in`'s stamped SQL window), as of a point in time,
+    narrowed by the worklist's own cut: the census exposure classification and the
     effective-severity set. `list_in`'s folded-disposition narrows are still absent — the
     single-repository `FindingFilter`'s own rule — but the row rules a cross-repository
     worklist pages by belong here, so the listing and its count keep them server-side
@@ -295,7 +296,7 @@ class FindingSetFilter(Model):
     severity cut, exactly as a consumer mapping the view onto a row with no effective
     severity kept it out."""
 
-    repository_ids: tuple[UUID, ...]
+    repository_ids: tuple[UUID, ...] | None
     as_of: datetime | None = None
     exposure: str | None = None
     severity: tuple[str, ...] = ()

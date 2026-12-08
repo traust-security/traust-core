@@ -741,13 +741,14 @@ only when acknowledged: `--allow-destructive` on the command,
 `ctx.apply_db_upgrades(allow_destructive=True)` in Python, after the refusal has named
 what would run and why.
 
-A database created before the upgrade channel is presumed current and starts on it at
-the head: the first `db upgrade --apply` stamps every shipped script as applied — nothing
-runs, nothing re-runs — and from then on the store is on the routine. A local store is
-brought on by its first open; a configured database refuses until its deployment brings it
-on. Nothing is verified about a database someone hand-changed — a later script refuses what
-does not fit, transactionally, and that refusal is the operator's to resolve with the
-contract's owners.
+A database created before the upgrade channel starts on it "verified": the first
+`db upgrade --apply` stamps only the shipped scripts whose objects the database verifiably
+carries, and applies the rest through the channel — nothing runs that already ran, nothing
+is stamped that never applied — and from then on the store is on the routine. A local store
+is brought on by its first open; a configured database refuses until its deployment brings
+it on. One sentinel object per script is a proof of presence, not of shape — a database
+someone hand-changed can still fail a later script's own guard, transactionally, and that
+refusal is the operator's to resolve with the contract's owners.
 
 ## Dashboards and reports
 

@@ -592,7 +592,10 @@ class AssessmentService:
                 published = self._publisher.publish_staged(staged)
                 assert published.artifact_id is not None
                 self._log.attach(
-                    assessment.id, published.artifact_id, sha256_hex(staged.artifact.payload)
+                    assessment.id,
+                    published.artifact_id,
+                    sha256_hex(staged.artifact.payload),
+                    document=staged.artifact,
                 )
             uow.commit()
         return assessment, result
@@ -971,7 +974,7 @@ class AssessmentService:
                 prepared, reference = self._prepare_record(doc, assessment, artifact)
                 assert isinstance(reference, ArtifactRef)
                 doc, artifact_id = prepared, reference.id
-            recorded, report = self._log.add(assessment, artifact_id, digest)
+            recorded, report = self._log.add(assessment, artifact_id, digest, document=doc)
             uow.commit()
         return self._read(recorded), report
 
@@ -999,6 +1002,7 @@ class AssessmentService:
             ),
             artifact_id,
             sha256_hex(doc.payload),
+            document=doc,
         )[0]
 
     def check_audit(self, doc: AssessmentArtifact) -> LintReport:

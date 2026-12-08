@@ -34,18 +34,17 @@ def _set_filter(
     exposure: FindingExposure | None,
     severity: list[str] | None,
 ) -> FindingSetFilter:
-    """The batch routes' shared refusal bounds and the set filter they serve: a named
-    repository set (a page's worth, never a firehose of every finding), narrowed by the
-    worklist's own cut — the census exposure classification and the effective-severity
-    set, lowercased so a caller's spelling of a severity matches the fold's."""
-    if not repository_ids:
-        raise ValidationError("list findings for named repositories; the set is required")
-    if len(repository_ids) > MAX_REPOSITORY_IDS:
+    """The batch route's shared refusal bounds and the set filter it serves: a named
+    repository set (a page's worth, never a firehose of every finding) or the whole estate
+    (`None`), narrowed by the worklist's own cut — the census exposure classification and
+    the effective-severity set, lowercased so a caller's spelling of a severity matches
+    the fold's."""
+    if repository_ids is not None and len(repository_ids) > MAX_REPOSITORY_IDS:
         raise ValidationError(
             f"list findings for at most {MAX_REPOSITORY_IDS} repositories per request"
         )
     return FindingSetFilter(
-        repository_ids=tuple(repository_ids),
+        repository_ids=None if repository_ids is None else tuple(repository_ids),
         as_of=as_of,
         exposure=exposure.value if exposure is not None else None,
         severity=tuple(value.strip().lower() for value in severity or () if value.strip()),
@@ -73,8 +72,9 @@ def list_findings_in(
     """Several repositories' findings in one listing — `all_in` (the folded views of a
     repository set) paged with `list`'s cursor discipline, so a consumer whose scope
     spans repositories reads one paged walk instead of one listing per repository. A
-    page's worth of repository ids per call, like the orders filter; no ids is a
-    refusal, never a firehose of every finding.
+    page's worth of repository ids per call, like the orders filter; no ids is the whole
+    estate, served only as a sorted window over the stamped columns — every other shape
+    refuses the missing set.
 
     The worklist's own cut — the census exposure classification and the
     effective-severity set — applies inside the listing, and a sorted window (any

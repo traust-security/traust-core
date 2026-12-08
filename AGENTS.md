@@ -69,8 +69,9 @@ Python 3.11+ library. The platform API lives in `traust_core.v1`. Overview: [REA
   operator path is `traust-server --config traust.yaml db upgrade` (plan; `--apply` to run,
   `--allow-destructive` to acknowledge declared destructive work); embedders use
   `Context.pending_db_upgrades()` / `apply_db_upgrades()` / `store_status()`. A database from
-  before the channel is presumed current: it starts on the channel at the head — the first
-  apply (or a local open) stamps every shipped script as applied, nothing re-runs. Never
+  before the channel starts on it verified: the scripts whose objects it carries are
+  stamped, the rest run through the channel — a local open or the first apply does it.
+  Never
   hand-apply DDL or edit an applied script; a shape change lands as a channel script in
   traust-contracts.
 - traust-contracts is a pinned dependency; read its data through `traust_core.v1.contracts` only, never import `traust_contracts`
