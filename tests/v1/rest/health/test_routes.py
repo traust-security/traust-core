@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+
 from fastapi.testclient import TestClient
 
 
@@ -118,3 +120,27 @@ def test_readyz_reports_ready_with_s3_configured(tmp_path, monkeypatch) -> None:
     assert response.status_code == 200
     assert response.json()["checks"]["object_store"] == "ok"
     assert head_calls == [".healthz-probe"]
+
+
+def test_readyz_names_the_data_channel_when_migrations_are_pending(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    from traust_core.v1.context import Context
+    from traust_core.v1.data_migrations import DataMigration
+
+    entry = DataMigration("0099_future_backfill", lambda engine, cvss: None)
+    monkeypatch.setattr(Context, "pending_data_migrations", lambda self: [entry])
+
+    response = client.get("/v1/readyz")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["checks"] == {"database": "ok", "migrations": "failed", "object_store": "ok"}
+    assert "0099_future_backfill" not in response.text
+
+
+def test_readyz_runs_in_the_threadpool_not_on_the_event_loop() -> None:
+    from traust_core.v1.rest.health import routes
+
+    assert not inspect.iscoroutinefunction(routes.readyz)
+    assert inspect.iscoroutinefunction(routes.healthz)

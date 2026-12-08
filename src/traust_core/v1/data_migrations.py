@@ -130,9 +130,11 @@ ENTRIES: tuple[DataMigration, ...] = (
 
 
 def pending(engine: Engine) -> list[DataMigration]:
-    """Entries the database has not run, in order; drift is refused either way."""
-    with engine.begin() as conn:
-        conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
+    """Entries the database has not run, in order, read without touching the schema; drift
+    is refused either way."""
+    with engine.connect() as conn:
+        if not sa.inspect(conn).has_table("core_upgrade"):
+            return list(ENTRIES)
         stamped = {
             str(name): str(sha)
             for name, sha in conn.exec_driver_sql(
@@ -159,6 +161,8 @@ def run(engine: Engine, *, cvss: AdvisoryCvssReader | None) -> list[DataMigratio
     """Apply pending entries; each commits its work, then its stamp. `cvss` reads the
     advisories' authority scores, so a restamped severity is the views' own."""
     applied: list[DataMigration] = []
+    with engine.begin() as conn:
+        conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
     for entry in pending(engine):
         entry.fn(engine, cvss)
         with engine.begin() as conn:
