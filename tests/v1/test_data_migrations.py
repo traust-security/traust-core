@@ -3,6 +3,7 @@ current_cvss_score and the report artifacts' roles."""
 
 from __future__ import annotations
 
+import logging
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
@@ -114,11 +115,13 @@ def test_pending_reads_a_store_without_touching_its_schema(backend: str, tmp_pat
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
-def test_an_existing_store_gets_the_report_artifacts_roles(backend: str, tmp_path: Path) -> None:
-    """0005 on a store whose report rows never kept which was which: per repository the
-    earliest report artifact becomes the baseline, the rest the cumulative; non-report
-    artifacts and imported (assessment-less) reports stay NULL; a row the deploy already
-    knows keeps its answer."""
+def test_an_existing_store_gets_the_report_artifacts_roles(
+    backend: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """0005 on a store whose report rows never kept which was which: per audit history
+    (repository and component target) the earliest report artifact becomes the baseline, the
+    rest the cumulative; non-report artifacts and imported (assessment-less) reports stay
+    NULL; a row the deploy already knows keeps its answer."""
     with contract_db(backend, tmp_path) as engine:
         artifact_table = "artifact" if engine.dialect.name == "sqlite" else "traust.artifact"
         with SqlTraustUnitOfWork(engine) as uow:
@@ -130,6 +133,8 @@ def test_an_existing_store_gets_the_report_artifacts_roles(backend: str, tmp_pat
                 seed.repository(url="https://github.com/example/role-b")
             )
             audit = seed.assessment(first_ref)
+            component_a = seed.assessment(first_ref, target_purl="pkg:rpm/widget-a@1.0.0")
+            component_b = seed.assessment(first_ref, target_purl="pkg:rpm/widget-b@2.0.0")
             first = seed.artifact(
                 audit, kind="report", digest="sha256:a-first", uri="file:///a-first"
             )
@@ -153,6 +158,18 @@ def test_an_existing_store_gets_the_report_artifacts_roles(backend: str, tmp_pat
             apart()
             late = seed.artifact(audit, kind="report", digest="sha256:a-late", uri="file:///a-late")
             apart()
+            comp_a_first = seed.artifact(
+                component_a, kind="report", digest="sha256:c-a1", uri="file:///c-a1"
+            )
+            apart()
+            comp_a_second = seed.artifact(
+                component_a, kind="report", digest="sha256:c-a2", uri="file:///c-a2"
+            )
+            apart()
+            comp_b_first = seed.artifact(
+                component_b, kind="report", digest="sha256:c-b1", uri="file:///c-b1"
+            )
+            apart()
             triage = seed.artifact(audit, kind="triage", digest="sha256:t", uri="file:///t")
             imported = seed.artifact(
                 kind="report", digest="sha256:i", uri="file:///i", assessment_id=None
@@ -162,10 +179,13 @@ def test_an_existing_store_gets_the_report_artifacts_roles(backend: str, tmp_pat
             conn.exec_driver_sql(f"DELETE FROM core_upgrade WHERE name = '{ROLE_ENTRY}'")
 
         assert [entry.name for entry in data_migrations.pending(engine)] == [ROLE_ENTRY]
-        applied = data_migrations.run(engine, cvss=None)
+        with caplog.at_level(logging.INFO, logger="traust_core.v1.data_migrations"):
+            applied = data_migrations.run(engine, cvss=None)
 
         assert [entry.name for entry in applied] == [ROLE_ENTRY]
         assert data_migrations.run(engine, cvss=None) == []  # applied once, a no-op after
+        stamped_log = next(r for r in caplog.records if "artifact role stamped=" in r.getMessage())
+        assert "stamped=7" in stamped_log.getMessage()
         with engine.connect() as conn:
             rows = {
                 UUID(str(row[0])): row[1]
@@ -177,13 +197,19 @@ def test_an_existing_store_gets_the_report_artifacts_roles(backend: str, tmp_pat
             other_repo.id: "baseline",
             stamped.id: "cumulative",
             late.id: "cumulative",
+            comp_a_first.id: "baseline",  # each component audits on its own history
+            comp_a_second.id: "cumulative",
+            comp_b_first.id: "baseline",  # a sibling component's first audit is a baseline
             triage.id: None,
             imported.id: None,
         }
 
         with engine.begin() as conn:  # a crash between work and stamp re-runs the entry
             conn.exec_driver_sql(f"DELETE FROM core_upgrade WHERE name = '{ROLE_ENTRY}'")
-        assert [entry.name for entry in data_migrations.run(engine, cvss=None)] == [ROLE_ENTRY]
+        with caplog.at_level(logging.INFO, logger="traust_core.v1.data_migrations"):
+            assert [entry.name for entry in data_migrations.run(engine, cvss=None)] == [ROLE_ENTRY]
+        replay_log = [r for r in caplog.records if "artifact role stamped=" in r.getMessage()]
+        assert replay_log and "stamped=0" in replay_log[-1].getMessage()
         with engine.connect() as conn:
             again = {
                 UUID(str(row[0])): row[1]

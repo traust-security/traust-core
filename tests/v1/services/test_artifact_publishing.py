@@ -733,8 +733,11 @@ def test_the_publisher_records_the_role_the_document_declares(engine: sa.Engine)
     assert roles == {"audit": "baseline", "current": "cumulative", "triage": None}
 
 
-def test_an_assessment_held_copy_carries_the_published_role(engine: sa.Engine) -> None:
-    """The row the assessment holds is a new record of the same bytes; it keeps the role."""
+def test_an_assessment_held_copy_carries_the_validated_documents_role(
+    engine: sa.Engine,
+) -> None:
+    """The row the assessment holds is a new record of the same bytes; it carries the role
+    of the document the assessment validated, not the referenced row's history."""
     from tests.v1.services.test_assessment_record import REPORT
 
     report = json.loads(REPORT.payload)
@@ -754,5 +757,77 @@ def test_an_assessment_held_copy_carries_the_published_role(engine: sa.Engine) -
     from traust_core.v1.services.artifact_publishing import AssessmentLog
 
     log = AssessmentLog(SqlTraustUnitOfWork(engine))
-    held = log.attach(assessment_id, published.artifact_id, sha256_hex(audit.payload))
+    held = log.attach(
+        assessment_id, published.artifact_id, sha256_hex(audit.payload), document=audit
+    )
     assert held.role == "baseline"
+
+
+def test_identical_report_bytes_share_the_row_and_the_attachment_derives_the_role(
+    engine: sa.Engine,
+) -> None:
+    """Both aliases validate identical bytes against report; one content-addressed row backs
+    them, keeping its first-arrival role. The assessment-held rows carry the role of the
+    validated document, per assessment — never the shared row's history."""
+    from tests.v1.services.test_assessment_record import REPORT
+
+    report = json.loads(REPORT.payload)
+    audit = SecurityAuditArtifact.from_document({**report, "title": "shared bytes audit"})
+    current = FindingsCurrentArtifact.from_document({**report, "title": "shared bytes audit"})
+    specs = PublishSpecs(
+        PublishSpec(SecurityAuditArtifact),
+        PublishSpec(FindingsCurrentArtifact),
+    )
+    publisher = ArtifactPublisher(specs, InMemoryObjectStore(), SqlTraustUnitOfWork(engine))
+
+    audit_id = publisher.publish("security-audit", audit.payload).artifact_id
+    current_id = publisher.publish("findings-current", current.payload).artifact_id
+    assert current_id == audit_id  # one content-addressed row, first arrival wins the role
+
+    from traust_core.v1.services.artifact_publishing import AssessmentLog
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repository = seed.repository(url="https://github.com/example/alias-conflict")
+        ref = seed.repository_ref(repository)
+        audit_run = seed.assessment(ref)
+        audit_id_local = audit_run.id
+        restate_run = seed.assessment(ref)
+        restate_id_local = restate_run.id
+        uow.commit()
+
+    log = AssessmentLog(SqlTraustUnitOfWork(engine))
+    audit_row = log.attach(audit_id_local, audit_id, sha256_hex(audit.payload), document=audit)
+    restated = log.attach(restate_id_local, audit_id, sha256_hex(current.payload), document=current)
+    assert (audit_row.role, restated.role) == ("baseline", "cumulative")
+
+
+def test_the_attachment_refuses_a_reference_published_under_another_kind(
+    engine: sa.Engine,
+) -> None:
+    """A reference to bytes published as triage cannot attach to a report-typed assessment:
+    the validated document's schema and the referenced row's kind must agree."""
+    from tests.v1.services.test_assessment_record import REPORT
+
+    report = json.loads(REPORT.payload)
+    audit = SecurityAuditArtifact.from_document({**report, "title": "kind-check audit"})
+    specs = PublishSpecs(PublishSpec(TriageArtifact))
+    publisher = ArtifactPublisher(specs, InMemoryObjectStore(), SqlTraustUnitOfWork(engine))
+    published = publisher.publish("triage", triage_with(FINDING))
+
+    from traust_core.v1.services.artifact_publishing import AssessmentLog
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        assessment = seed.assessment(seed.repository_ref())
+        assessment_id = assessment.id
+        uow.commit()
+
+    log = AssessmentLog(SqlTraustUnitOfWork(engine))
+    with pytest.raises(IntegrityError, match="document's schema"):
+        log.attach(
+            assessment_id,
+            published.artifact_id,
+            sha256_hex(triage_with(FINDING)),
+            document=audit,
+        )

@@ -522,6 +522,7 @@ class PqcService:
             ),
             published.artifact_id,
             sha256_hex(doc.payload),
+            document=doc,
         )
         recorded = self._existing(repository_ref_id, doc)
         assert recorded is not None

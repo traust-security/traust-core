@@ -253,15 +253,15 @@ def test_db_upgrade_brings_a_pre_channel_store_on(
     assert exit_code.value.code == 1  # plan only: the store is not on the channel yet
     out = capsys.readouterr().out
     assert "not on the channel yet" in out
-    assert "0001_repository_disposition" in out  # the manifest: what stamping presumes done
-    assert "nothing runs" in out
+    assert "0001_repository_disposition" in out  # the manifest: what the channel ships
+    assert "verifies what this database carries" in out
 
     with pytest.raises(SystemExit) as exit_code:
         server.main(["--config", str(config), "db", "upgrade", "--apply"])
     assert exit_code.value.code == 0
     out = capsys.readouterr().out
     assert "on the channel" in out
-    assert "0001_repository_disposition" in out  # presumed done, nothing ran
+    assert "0001_repository_disposition" in out  # verified done, nothing re-ran
 
 
 def test_db_upgrade_refuses_an_empty_configured_database(

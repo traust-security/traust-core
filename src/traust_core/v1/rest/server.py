@@ -195,8 +195,9 @@ def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
             return 1
         if status.state is StoreState.PRE_CHANNEL:
             if not args.apply:
-                print("not on the channel yet: the store predates it and is presumed current.")
-                print("bringing it on stamps every shipped script as done - nothing runs:")
+                print("not on the channel yet: the store predates it.")
+                print("bringing it on verifies what this database carries against the")
+                print("shipped channel, stamps what verifies, and applies the rest:")
                 for upgrade in context.shipped_db_upgrades():
                     mark = f"  [destructive: {upgrade.destructive}]" if upgrade.destructive else ""
                     print(f"  {upgrade.name}  sha256:{upgrade.sha256[:12]}{mark}")
@@ -204,7 +205,7 @@ def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
                 return 1
             stamped = context.apply_db_upgrades()
             names = ", ".join(upgrade.name for upgrade in stamped) or "nothing"
-            print(f"on the channel: {len(stamped)} script(s) presumed done ({names})")
+            print(f"on the channel: {len(stamped)} script(s) stamped ({names})")
             return 0
         if not status.pending:
             print("up to date")

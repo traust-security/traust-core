@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import logging
@@ -298,8 +299,8 @@ class StoreState(StrEnum):
     """A store's standing against the db contract, read without the open gate."""
 
     EMPTY = "empty"  # no store yet: an open (local) or a deployment bootstraps it
-    PRE_CHANNEL = "pre_channel"  # from before the channel: presumed current, the first
-    # apply stamps it on at the head - nothing runs, nothing re-runs
+    PRE_CHANNEL = "pre_channel"  # from before the channel: the first apply
+    # verifies what it carries, stamps it, and runs the rest
     BEHIND = "behind"  # stamped, with pending upgrades
     CURRENT = "current"  # stamped, up to date
 
@@ -869,18 +870,18 @@ class Context:
                 extra={"operation": "store.bootstrap", "outcome": "fresh"},
             )
         elif populated:
-            # A store from before the channel is presumed current and starts on it
-            # at the head: the stamping is the channel's first act, and the first
-            # script to run after it is the next one shipped. A local store is
-            # brought on by the open (opening the new version is the consent); a
-            # configured database's is its deployment's, never an open's.
+            # A store from before the channel starts on it: the verified
+            # prefix it carries is stamped, the rest is applied by the runner.
+            # A local store is brought on by the open (opening the new version
+            # is the consent); a configured database's is its deployment's,
+            # never an open's.
             if _channel_stamped(engine):
                 _run_channel(engine, local=local)
                 _run_data_channel(engine, local=local, cvss=self._advisory_cvss())
             elif local:
-                # brought on at the head (presumed current), then the data
-                # channel runs: its entries transform rows the stamp presumes
-                # shaped, so a local store applies them on the same open
+                # brought on, then the data channel runs: its entries transform
+                # rows the channel just stamped, so a local store applies them on
+                # the same open
                 _bring_store_on_channel(engine)
                 _run_data_channel(engine, local=True, cvss=self._advisory_cvss())
             else:
@@ -891,8 +892,9 @@ class Context:
                 )
                 raise ConfigError(
                     "the database predates the upgrade channel: bring it on with "
-                    "`traust-server db upgrade --apply` (it is presumed current and starts "
-                    "at the channel's head), or Context.apply_db_upgrades()"
+                    "`traust-server db upgrade --apply` (it is verified and brought "
+                    "on - what it carries stamped, the rest applied), or "
+                    "Context.apply_db_upgrades()"
                 )
         # else: a configured empty database is its deployment's, never bootstrapped
         return engine
@@ -923,8 +925,9 @@ class Context:
     def apply_db_upgrades(self, *, allow_destructive: bool = False) -> list[contracts.Upgrade]:
         """Apply the db-contract upgrade channel deliberately - the operator's
         call, never an open's. A store from before the channel is brought on
-        first: every shipped script stamped as applied, nothing run, presumed
-        current. A script that declares a destructive reason runs only when the
+        first: the scripts whose objects it verifiably carries are stamped as
+        applied, the rest run through the channel. A script that declares a
+        destructive reason runs only when the
         caller acknowledges it: the plan is read first, and a destructive
         pending script without ``allow_destructive`` is a refusal naming what
         would run and why. Each script runs whole with its stamp in one
@@ -1543,16 +1546,127 @@ def _channel_stamped(engine: Engine) -> bool:
     return sa.inspect(engine).has_table("db_upgrade", schema=schema)
 
 
-def _bring_store_on_channel(engine: Engine) -> list[contracts.Upgrade]:
-    """A store from before the channel, presumed current, starts on it at the
-    head: every shipped script stamped as applied, nothing run."""
+# One sentinel column per shipped channel script, in channel order: a store
+# carrying it is presumed to have applied that script whole. Verification walks
+# the channel in order and stops at the first missing one, so a store from
+# before the channel starts on it with everything it demonstrably carries
+# stamped and everything else applied by the runner - never stamped over.
+# A shipped script without a sentinel (a later core predates this map) is
+# never stamped here, only run. One column is a proof of presence, not of
+# shape: a store whose columns arrived by hand is its operator's to resolve.
+_CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, str, str, bool], ...] = (
+    ("0001_repository_disposition", "repository", "disposition", False),
+    ("0002_finding_state_columns", "decision", "folded_state", False),
+    ("0003_run_order_input", "run_order", "input_artifact_id", True),
+    ("0004_run_order_lease_generation", "run_order", "lease_generation", True),
+    ("0005_component_target_purl", "assessment", "target_purl", False),
+    ("0006_finding_current_validity", "finding", "current_validity", False),
+    ("0007_decision_challenged_cvss_vector", "decision", "challenged_cvss_vector", False),
+    ("0008_finding_current_cvss_score", "finding", "current_cvss_score", False),
+    ("0009_artifact_role", "artifact", "role", False),
+)
+
+
+def _verified_prefix(engine: Engine, shipped: list[contracts.Upgrade]) -> list[contracts.Upgrade]:
+    """The prefix of the shipped channel the store verifiably carries, in order."""
     dialect = Dialect.of(engine)
-    stamped = on_driver_connection(engine, lambda dbapi: contracts.stamp_db_channel(dbapi, dialect))
+    postgres = dialect == Dialect.POSTGRES
+    inspector = sa.inspect(engine)
+    by_name = {upgrade.name: upgrade for upgrade in shipped}
+    verified: list[contracts.Upgrade] = []
+    for name, table, column, ops in _CHANNEL_PREFIX_SENTINELS:
+        upgrade = by_name.get(name)
+        if upgrade is None:
+            break
+        schema = ("traust_ops" if ops else "traust") if postgres else None
+        qualified = table if postgres else (f"ops_{table}" if ops else table)
+        columns = (
+            inspector.get_columns(qualified, schema=schema)
+            if inspector.has_table(qualified, schema=schema)
+            else []
+        )
+        if not any(c["name"] == column for c in columns):
+            break
+        verified.append(upgrade)
+    return verified
+
+
+_STAMP_TABLE = {Dialect.POSTGRES: "traust.db_upgrade", Dialect.SQLITE: "db_upgrade"}
+_EXISTS = {
+    Dialect.POSTGRES: (
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema = 'traust' AND table_name = 'db_upgrade'"
+    ),
+    Dialect.SQLITE: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'db_upgrade'",
+}
+_BEGIN = {Dialect.POSTGRES: "BEGIN", Dialect.SQLITE: "BEGIN IMMEDIATE"}
+
+
+def _stamp_verified(
+    dbapi: object, dialect: Dialect, verified: list[contracts.Upgrade]
+) -> list[contracts.Upgrade]:
+    """Create the stamp table if absent, then stamp the verified prefix in one
+    transaction; a concurrent open that won the stamping makes this a no-op.
+    Nothing is stamped on trust - only scripts whose objects the store carries."""
+    if not dbapi.execute(_EXISTS[dialect]).fetchall():  # type: ignore[attr-defined]
+        try:
+            for statement in contracts.stamp_table_statements(dialect):
+                dbapi.execute(statement)  # type: ignore[attr-defined]
+        except Exception:
+            if not dbapi.execute(_EXISTS[dialect]).fetchall():  # type: ignore[attr-defined]
+                raise  # a concurrent open created it first
+    stamp_table = _STAMP_TABLE[dialect]
+    try:
+        dbapi.execute(_BEGIN[dialect])  # type: ignore[attr-defined]
+        for upgrade in verified:
+            dbapi.execute(  # type: ignore[attr-defined]
+                f"INSERT INTO {stamp_table} (name, sha256) "
+                f"VALUES ('{upgrade.name}', '{upgrade.sha256}')"
+            )
+        dbapi.execute("COMMIT")  # type: ignore[attr-defined]
+    except Exception:
+        with contextlib.suppress(Exception):
+            dbapi.execute("ROLLBACK")  # type: ignore[attr-defined]
+        stamped = {
+            str(name): str(sha)
+            for name, sha in dbapi.execute(  # type: ignore[attr-defined]
+                f"SELECT name, sha256 FROM {stamp_table}"
+            ).fetchall()
+        }
+        if all(stamped.get(upgrade.name) == upgrade.sha256 for upgrade in verified):
+            return []  # a concurrent open stamped the store first
+        if not stamped:
+            # nothing committed: drop the empty bookkeeping this attempt made,
+            # restoring the state a retry expects - never an empty enrolled table
+            dbapi.execute(f"DROP TABLE {stamp_table}")  # type: ignore[attr-defined]
+        raise
+    return verified
+
+
+def _bring_store_on_channel(engine: Engine) -> list[contracts.Upgrade]:
+    """A store from before the channel starts on it, verified: the scripts whose
+    objects it carries are stamped as applied, the rest are applied by the
+    numbered runner. A store carrying none of it is brought on by running the
+    channel from its first script - never by stamping DDL that never ran."""
+    dialect = Dialect.of(engine)
+    shipped = contracts.shipped_db_upgrades(dialect)
+    verified = _verified_prefix(engine, shipped)
+
+    def stamp(dbapi: object) -> list[contracts.Upgrade]:
+        return _stamp_verified(dbapi, dialect, verified)
+
+    stamped = on_driver_connection(engine, stamp)
+    if len(stamped) != len(shipped):
+        # the remainder runs through the runner, each script whole with its
+        # stamp; a store stamped wholesale here would brick on the first
+        # object it never had
+        on_driver_connection(engine, lambda dbapi: contracts.run_db_upgrades(dbapi, dialect))
     if stamped:
         log.info(
-            "store on the channel dialect=%s scripts=%d names=%s - presumed current, at the head",
+            "store on the channel dialect=%s prefix=%d of %d names=%s - verified, remainder run",
             dialect,
             len(stamped),
+            len(shipped),
             [upgrade.name for upgrade in stamped],
             extra={"operation": "store.channel", "outcome": "on", "count": len(stamped)},
         )

@@ -124,12 +124,13 @@ def _artifact_role_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -> 
     """Stamp the report artifacts' roles: the baseline audit and the cumulative restatement
     share kind = schema = 'report', and the row never kept which was which (the parse-time
     knowledge died with the publishing call). The one signal that survived is the arrival
-    order per repository, so it is applied here once, at the data level: the earliest report
-    artifact a repository holds is the baseline, every later one is the cumulative
-    restatement — the same approximation consumers make per request, with its known failure
-    (a corpus holding only a restatement labels it baseline) now a stored fact, and a failed
-    heuristic a visible one. Imported report artifacts belong to no repository and keep
-    NULL. Replay is safe: the stamp fills NULLs only."""
+    order, applied here once at the data level, partitioned per audit history: each
+    (repository, component target) pair — whole-repository audits in their own NULL-target
+    partition — ranks its own earliest report as the baseline, the rest cumulative. The
+    same approximation consumers make per request, with its known failure (a corpus holding
+    only a restatement labels it baseline) now a stored fact, and a failed heuristic a
+    visible one. Imported report artifacts belong to no repository and keep NULL. Replay is
+    safe: the stamp fills NULLs only."""
     with engine.begin() as connection:
         result = connection.execute(
             sa.text(
@@ -137,7 +138,7 @@ def _artifact_role_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -> 
                 WITH ranked AS (
                     SELECT a.id AS id,
                            ROW_NUMBER() OVER (
-                               PARTITION BY ref.repository_id
+                               PARTITION BY ref.repository_id, s.target_purl
                                ORDER BY a.created_at, a.id
                            ) AS arrival
                     FROM artifact AS a
@@ -152,7 +153,11 @@ def _artifact_role_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -> 
                 """
             )
         )
-        stamped = result.rowcount
+        stamped = (
+            connection.exec_driver_sql("SELECT changes()").scalar_one()
+            if engine.dialect.name == "sqlite"
+            else result.rowcount
+        )
     log.info(
         "data channel: artifact role stamped=%d",
         stamped,

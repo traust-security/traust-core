@@ -232,6 +232,45 @@ def test_a_store_from_before_the_channel_is_brought_on_by_a_local_open(tmp_path:
     assert status.state is StoreState.CURRENT and status.pending == ()
 
 
+def test_a_populated_pre_role_store_is_brought_on_by_a_local_open(tmp_path: Path) -> None:
+    """Direct onboarding of a populated pre-role store (not a current store with only
+    the stamp removed): the verified scripts are stamped, the missing 0009 is applied
+    by the runner, and the data channel stamps the historical rows — nothing stamped
+    on blind trust, and the store serves."""
+    from tests.v1.repositories.tables.conftest import Seed, apart
+    from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        ref = seed.repository_ref(seed.repository(url="https://github.com/example/pre-role"))
+        audit = seed.assessment(ref)
+        first = seed.artifact(audit, kind="report", digest="sha256:pre-a", uri="file:///pre-a")
+        apart()
+        late = seed.artifact(audit, kind="report", digest="sha256:pre-b", uri="file:///pre-b")
+        uow.commit()
+    with engine.begin() as connection:  # the shape before 0009: no role, no channel stamps
+        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+        connection.exec_driver_sql("DELETE FROM core_upgrade")
+    engine.dispose()
+    context = Context(Config(home=tmp_path))
+    _ = context.services()
+    with context.database.connect() as connection:
+        columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(artifact)")}
+        assert "role" in columns
+        stamps = {row[0] for row in connection.exec_driver_sql("SELECT name FROM db_upgrade")}
+        assert {f"000{n}" for n in range(1, 10)} <= {name[:4] for name in stamps}
+        rows = {
+            str(row[0]): row[1]
+            for row in connection.exec_driver_sql("SELECT id, role FROM artifact")
+        }
+    assert rows[str(first.id)] == "baseline"
+    assert rows[str(late.id)] == "cumulative"
+    status = Context(Config(home=tmp_path)).store_status()
+    assert status.state is StoreState.CURRENT and status.pending == ()
+
+
 def test_a_local_store_applies_pending_upgrades_and_a_configured_one_refuses_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
