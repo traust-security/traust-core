@@ -98,6 +98,47 @@ def test_what_is_sent() -> None:
     assert stats["unsupported_types"] == {"binary": 1}  # grype's CPE matching covers it
 
 
+def _only(purl: str) -> dict[str, Any]:
+    return {
+        "source": {"name": "img"},
+        "artifacts": [{"id": "a1", "type": "java-archive", "purl": purl}],
+        "artifactRelationships": [],
+    }
+
+
+def test_a_published_maven_release_without_a_leading_digit_is_looked_up_exactly() -> None:
+    guava = ("Maven", "com.google.guava:guava", "r03")
+    packages, stats = m.collect_sbom_packages(_only("pkg:maven/com.google.guava/guava@r03"))
+    assert set(packages) == {guava} and stats["skipped_unversioned"] == 0
+    lookup = FakeLookup()
+    out = m.scan_sbom(_only("pkg:maven/com.google.guava/guava@r03"), lookup, CLOCK)
+    assert out["provenance"]["status"] == "complete" and lookup.asked == [guava]
+    [component] = json.loads(m.cyclonedx(packages))["components"]
+    assert (component["version"], component["purl"]) == (
+        "r03",
+        "pkg:maven/com.google.guava/guava@r03",
+    )
+
+
+@pytest.mark.parametrize(
+    "purl",
+    [
+        "pkg:maven/org.example/lib@UNKNOWN",
+        "pkg:maven/org.example/lib@unknown",
+        "pkg:maven/org.example/lib@%24%7Bproject.version%7D",
+        "pkg:maven/org.example/lib@RELEASE",
+        "pkg:maven/org.example/lib@LATEST",
+        "pkg:maven/org.example/lib",
+        "pkg:pypi/examplepkg@UNKNOWN",
+        "pkg:golang/example.test/m@(devel)",
+        "pkg:npm/left-pad@latest",
+    ],
+)
+def test_a_missing_or_placeholder_version_is_unversioned_in_every_ecosystem(purl: str) -> None:
+    packages, stats = m.collect_sbom_packages(_only(purl))
+    assert packages == {} and stats["skipped_unversioned"] == 1
+
+
 @pytest.mark.parametrize(
     ("looked_up", "unversioned", "gap"),
     [

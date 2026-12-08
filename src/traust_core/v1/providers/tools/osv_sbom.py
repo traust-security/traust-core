@@ -33,6 +33,8 @@ PURL_ECOSYSTEM = {
 OS_PACKAGE_TYPES = frozenset({"rpm", "deb", "apk", "alpm", "portage"})
 OWNERSHIP = "ownership-by-file-overlap"
 _VERSIONED = re.compile(r"^v?[0-9]")
+# what an SBOM writes for a version it doesn't know, or a Maven keyword that names none
+_NOT_A_VERSION = frozenset({"unknown", "(devel)", "release", "latest"})
 _PURL_TYPE = {v: k for k, v in PURL_ECOSYSTEM.items()}
 
 
@@ -55,6 +57,13 @@ def parse_purl(purl: str) -> Key | None:
         if name == "stdlib":
             version = version.removeprefix("go")
     return eco, name, version
+
+
+def _usable_version(ecosystem: str, version: str) -> bool:
+    """An installed version to look up: Maven releases need no leading digit (Guava `r03`)."""
+    if not version or version.lower() in _NOT_A_VERSION or "${" in version:
+        return False
+    return ecosystem == "Maven" or bool(_VERSIONED.match(version))
 
 
 def _require_syft(doc: object, source: str) -> Doc:
@@ -110,7 +119,7 @@ def collect_sbom_packages(doc: Doc) -> tuple[dict[Key, Doc], Doc]:
             stats["skipped_os_installed"] += 1
             by_type[atype] += 1
             continue
-        if not _VERSIONED.match(parsed[2]):  # UNKNOWN, (devel): nothing to look up
+        if not _usable_version(parsed[0], parsed[2]):
             stats["skipped_unversioned"] += 1
             continue
         entry = packages.setdefault(parsed, {"sources": [], "version_basis": "sbom"})
