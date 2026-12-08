@@ -1530,3 +1530,32 @@ def test_offline_lint_text_is_charged_for_scalars_shared_across_rules(tmp_path: 
     ):
         pytest.fail("a shared scalar must be charged each time it is normalized")
     assert runner.calls == []
+
+
+def test_offline_lint_text_is_charged_for_a_shared_top_level_pattern(tmp_path: Path) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    long = "dangerous(" + "x" * 10_000 + ")"
+    rules = "".join(
+        f"  - id: top-{i}\n    languages: [python]\n    severity: ERROR\n"
+        "    message: Unsafe call\n"
+        + ("    pattern: &long " + long + "\n" if i == 0 else "    pattern: *long\n")
+        for i in range(40)
+    )
+    rule = source / "top.yaml"
+    rule.write_text("rules:\n" + rules, encoding="utf-8")
+    limits = replace(SourceLimits(), lint_text=100_000)
+    single = tmp_path / "single" / "top.yaml"
+    single.parent.mkdir()
+    single.write_text("rules:\n" + rules.split("  - id: top-1\n")[0], encoding="utf-8")
+    with checked_rules(
+        [single], NativeRunner(), load=yaml_documents, limits=limits, offline=True
+    ) as checked:
+        assert checked.report.checks[0].passed
+    runner = NativeRunner()
+    with (
+        pytest.raises(SourceBudgetError, match="lint_text budget"),
+        checked_rules([rule], runner, load=yaml_documents, limits=limits, offline=True),
+    ):
+        pytest.fail("a shared top-level pattern must be charged each time it is checked")
+    assert runner.calls == []

@@ -471,7 +471,10 @@ def _snapshot(
                 if rule_id in rules:
                     problems.append(f"duplicate rule id: {label}")
                 rules.append(rule_id)
-                if str(rule.get("pattern", "")).strip().startswith("TODO"):
+                pattern = rule.get("pattern", "")
+                if offline and isinstance(pattern, str):
+                    budget.charge("lint_text", len(pattern))
+                if str(pattern).strip().startswith("TODO"):
                     problems.append(f"{label} is an unauthored skeleton")
                 if offline:
                     problems.extend(_lint_rule(rule, label, budget))
