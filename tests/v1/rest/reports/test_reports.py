@@ -308,3 +308,88 @@ def test_a_late_report_losing_its_lease_does_not_stop_the_worker(
     assert "lost its lease before completion" in caplog.text
     assert report["order_id"] in caplog.text
     assert worker.run_once() is None  # nothing else queued: the worker idles, it doesn't stop
+
+
+def _file_key(context: Context, client: TestClient, order_id: str) -> str:
+    report = client.get(f"/v1/reports/{order_id}", headers=bearer(context)).json()
+    with SqlTraustUnitOfWork(context.database) as uow:
+        return uow.artifacts.get(report["artifact_id"]).uri
+
+
+def test_a_byte_identical_rebuild_of_a_pruned_build_downloads(
+    context: Context, client: TestClient
+) -> None:
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    seed_critical(context)
+    summary = {"report": "executive-summary", "scope": {"as_of": AS_OF}}  # renders the same bytes
+    first = request(client, context, **summary).json()
+    build_next(context)
+    context.object_store.delete(ObjectKey.parse(_file_key(context, client, first["order_id"])))
+    rebuild = request(client, context, **summary).json()
+    build_next(context)
+
+    file = client.get(f"/v1/reports/{rebuild['order_id']}/file", headers=bearer(context))
+    assert file.status_code == 200
+    again = request(client, context, **summary)
+    assert again.status_code == 200 and again.json()["order_id"] == rebuild["order_id"]
+
+
+def test_an_older_build_with_its_file_answers_when_the_newer_lost_its_file(
+    context: Context, client: TestClient
+) -> None:
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    seed_critical(context)
+    older = request(client, context, report="findings-rollup").json()
+    build_next(context)
+    newer = request(client, context, report="findings-rollup", refresh=True).json()
+    build_next(context)
+    newer_key = _file_key(context, client, newer["order_id"])
+    assert newer_key != _file_key(context, client, older["order_id"])
+    context.object_store.delete(ObjectKey.parse(newer_key))
+
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 200 and again.json()["order_id"] == older["order_id"]
+
+
+def test_a_request_restores_an_input_whose_bytes_were_pruned(
+    context: Context, client: TestClient
+) -> None:
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    seed_critical(context)
+    queued = request(client, context, report="findings-rollup").json()
+    inputs = list(context.object_store.list("reports/inputs/"))
+    assert len(inputs) == 1
+    context.object_store.delete(inputs[0])
+
+    joined = request(client, context, report="findings-rollup")
+    assert joined.status_code == 202 and joined.json()["order_id"] == queued["order_id"]
+    assert context.object_store.exists(ObjectKey.parse(str(inputs[0])))
+    build_next(context)
+    ready = client.get(f"/v1/reports/{queued['order_id']}", headers=bearer(context)).json()
+    assert ready["status"] == "ready"
+
+
+def test_a_ready_build_answers_without_taking_the_inputs_lock(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.services.artifact_publishing import AssessmentLog
+
+    seed_critical(context)
+    first = request(client, context, report="findings-rollup").json()
+    build_next(context)
+    locked: list[str] = []
+    monkeypatch.setattr(AssessmentLog, "serialize_imported", lambda _, s: locked.append(s))
+
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 200 and again.json()["order_id"] == first["order_id"]
+    assert locked == []  # store reads never hold the other callers of this input back
+    request(client, context, report="findings-rollup", refresh=True)
+    assert len(locked) == 1  # a build to queue still takes it
+
+
+def test_the_request_door_answers_200_or_202_never_409(client: TestClient) -> None:
+    responses = client.get("/openapi.json").json()["paths"]["/v1/reports"]["post"]["responses"]
+    assert "409" not in responses and {"200", "202"} <= set(responses)
