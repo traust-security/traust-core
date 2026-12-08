@@ -1940,8 +1940,7 @@ class ExposureService:
         leads: list[MatchLead] = []
         gaps: list[ScannerGap] = []
         if osv is not None and (failure := osv_tool.scan_failure(osv)) is not None:
-            gap = ImpactState.COVERAGE_UNKNOWN
-            gaps.append(ScannerGap(scanner=MatchScanner.OSV, gap=gap, failure=failure))
+            gaps.append(ScannerGap(scanner=MatchScanner.OSV, failure=failure))
             osv = None
         readers = (
             (osv, osv_tool.candidate_matches),

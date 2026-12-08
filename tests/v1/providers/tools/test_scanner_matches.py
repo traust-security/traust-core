@@ -4,6 +4,7 @@ copied, never inferred, and a candidate with no installed version is a lead (CVS
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.dependencies import (
@@ -255,3 +256,13 @@ def test_an_unrecognised_failure_reason_is_read_as_unknown_without_being_echoed(
     _, _, [gap] = read_matches(osv=failed)
     assert gap.failure is FailureReason.UNKNOWN
     assert "private-detail-marker" not in gap.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "verdict", [ImpactState.NOT_IMPORTED, ImpactState.AFFECTED, "undetermined"]
+)
+def test_a_scanner_gap_carries_only_the_coverage_gap_never_a_verdict(verdict: object) -> None:
+    with pytest.raises(PydanticValidationError):
+        ScannerGap(scanner=MatchScanner.OSV, gap=verdict, failure=FailureReason.ERROR)
+    gap = ScannerGap(scanner=MatchScanner.OSV, failure=FailureReason.ERROR)
+    assert gap.model_dump(mode="json")["gap"] == "coverage_unknown"

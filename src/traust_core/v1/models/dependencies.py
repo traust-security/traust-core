@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from enum import StrEnum
-from typing import Any, NamedTuple, NewType, Self
+from typing import Any, Literal, NamedTuple, NewType, Self
 from uuid import UUID
 
 from pydantic import Field, JsonValue, computed_field
@@ -1181,10 +1181,11 @@ def scanner_candidate(
 
 class ScannerGap(Model):
     """A scanner input whose run didn't scan (its document says `failed`): what it would have
-    matched is unknown, never none (D7). `gap` is D11's name; `failure` the run's own reason."""
+    matched is unknown, never none (D7). `gap` is D11's name, never a verdict; `failure` the
+    run's own reason."""
 
     scanner: MatchScanner
-    gap: ImpactState
+    gap: Literal[ImpactState.COVERAGE_UNKNOWN] = ImpactState.COVERAGE_UNKNOWN
     failure: FailureReason
 
 
