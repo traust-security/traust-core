@@ -808,8 +808,13 @@ def cache_env(
 ) -> dict[str, str]:
     for name in reports.OSV_CACHE_ENV:
         monkeypatch.delenv(name, raising=False)
+    # "/x" is a directory under tmp_path; a bare word is a private one, kept verbatim for XDG
     values = {
-        name: value if name == "XDG_CACHE_HOME" else str(tmp_path / f"private-{value}-marker")
+        name: str(tmp_path / value[1:])
+        if value.startswith("/")
+        else value
+        if name == "XDG_CACHE_HOME"
+        else str(tmp_path / f"private-{value}-marker")
         for name, value in host.items()
     }
     for name, value in values.items():
@@ -863,28 +868,33 @@ def test_an_explicit_keep_env_that_moves_the_offline_database_never_scans_anothe
 
 
 @pytest.mark.parametrize(
-    ("cache", "keep", "scans"),
+    ("host", "keep", "scans"),
     [
-        ("present", ("PATH", "HOME"), True),  # the implicit cache exists: no fallback to TMPDIR
-        ("blocked", ("PATH", "HOME", "TMPDIR"), True),  # the fallback is the host's own
-        ("blocked", ("PATH", "HOME"), False),  # it would fall back to another TMPDIR
+        ({"HOME": "home", "TMPDIR": "tmp"}, ("PATH", "HOME", "TMPDIR"), True),
+        # the user cache is kept, but osv-scanner's fallback would be another TMPDIR's
+        ({"HOME": "home", "TMPDIR": "tmp"}, ("PATH", "HOME"), False),
+        # the same root as user cache and fallback: the child's fallback is still /tmp
+        pytest.param(
+            {"XDG_CACHE_HOME": "/shared-root", "TMPDIR": "/shared-root"},
+            ("PATH", "XDG_CACHE_HOME"),
+            False,
+            marks=pytest.mark.skipif(sys.platform == "darwin", reason="macOS ignores XDG"),
+        ),
     ],
 )
-def test_a_dropped_tmpdir_matters_only_when_osv_scanner_would_fall_back_to_it(
+def test_a_dropped_tmpdir_is_refused_while_the_cache_is_implicit_whatever_it_holds(
     tmp_path: Path,
     bindir: Path,
     monkeypatch: pytest.MonkeyPatch,
-    cache: str,
+    host: dict[str, str],
     keep: tuple[str, ...],
     scans: bool,
 ) -> None:
-    values = cache_env(monkeypatch, tmp_path, {"HOME": "home", "TMPDIR": "tmp"})
-    implicit = Path(reports.osv_cache_dirs(values)[0])
-    implicit.mkdir(parents=True)
-    if cache == "present":
-        (implicit / "osv-scanner").mkdir()
-    else:
-        (implicit / "osv-scanner").write_text("a regular file: osv-scanner can't create its dir")
+    values = cache_env(monkeypatch, tmp_path, host)
+    primary = reports.osv_cache_dirs(values).primary
+    assert primary is not None
+    for layout in ("osv-scanner", "osv-scalibr"):  # a populated cache, either series' layout
+        (Path(primary) / layout).mkdir(parents=True, exist_ok=True)
     launched = tmp_path / "launched"
     launch_marking_fake(bindir, launched)
     ctx = keep_env_context(tmp_path, keep)
@@ -896,30 +906,31 @@ def test_a_dropped_tmpdir_matters_only_when_osv_scanner_would_fall_back_to_it(
         assert prov["status"] == ("complete" if scans else "failed")
         if not scans:
             assert prov["failure"]["detail"].startswith("process.keep_env leaves out TMPDIR, which")
-            assert values["TMPDIR"] not in json.dumps(body)
+            assert all(value not in json.dumps(body) for value in values.values())
     assert launched.exists() is scans
 
 
 @pytest.mark.parametrize(
     ("env", "platform", "dirs"),
     [
-        ({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "/db", "HOME": "/h"}, "linux", ("/db",)),
+        ({"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "/db", "HOME": "/h"}, "linux", ("/db", None)),
         (
             {"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": "", "HOME": "/h"},
             "linux",
             ("/h/.cache", "/tmp"),
         ),
         ({"XDG_CACHE_HOME": "/x", "HOME": "/h", "TMPDIR": "/t"}, "linux", ("/x", "/t")),
-        ({"XDG_CACHE_HOME": "rel", "HOME": "/h", "TMPDIR": "/t"}, "linux", ("/t",)),
+        ({"XDG_CACHE_HOME": "/x", "TMPDIR": "/x"}, "linux", ("/x", "/x")),
+        ({"XDG_CACHE_HOME": "rel", "HOME": "/h", "TMPDIR": "/t"}, "linux", (None, "/t")),
         ({"XDG_CACHE_HOME": "/x", "HOME": "/h"}, "darwin", ("/h/Library/Caches", "/tmp")),
-        ({"TMPDIR": "/t"}, "darwin", ("/t",)),
-        ({}, "linux", ("/tmp",)),
+        ({"TMPDIR": "/t"}, "darwin", (None, "/t")),
+        ({}, "linux", (None, "/tmp")),
     ],
 )
 def test_the_cache_dirs_follow_osv_scanners_own_resolution(
-    env: dict[str, str], platform: str, dirs: tuple[str, ...]
+    env: dict[str, str], platform: str, dirs: tuple[str | None, str | None]
 ) -> None:
-    assert reports.osv_cache_dirs(env, platform) == dirs
+    assert reports.osv_cache_dirs(env, platform) == reports.CacheDirs(*dirs)
 
 
 @pytest.mark.parametrize(
@@ -935,6 +946,14 @@ def test_the_cache_dirs_follow_osv_scanners_own_resolution(
             ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY",),
         ),
         ({"HOME": "/h"}, ("PATH", "HOME"), "linux", ()),
+        # one root as user cache and fallback: the child's fallback still needs TMPDIR
+        (
+            {"XDG_CACHE_HOME": "/x", "TMPDIR": "/x"},
+            ("PATH", "XDG_CACHE_HOME"),
+            "linux",
+            ("TMPDIR",),
+        ),
+        ({"HOME": "/h", "TMPDIR": "/t"}, ("PATH", "HOME"), "darwin", ("TMPDIR",)),
     ],
 )
 def test_the_refusal_names_the_fewest_variables_that_restore_the_database(

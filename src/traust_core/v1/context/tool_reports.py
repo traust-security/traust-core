@@ -10,6 +10,7 @@ import shutil
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -407,13 +408,20 @@ def _offline(scanner: str, run: Callable[[], Doc]) -> Doc:
         return _failed_body(_error(f"{e} — {OSV_AIR_GAPPED_HELP}"))
 
 
-def osv_cache_dirs(env: Mapping[str, str], platform: str = sys.platform) -> tuple[str, ...]:
-    """Where osv-scanner opens its offline database under `env`, in its order: its own variable
-    alone; else Go's os.UserCacheDir (a relative XDG_CACHE_HOME or no HOME errors there), then
-    os.TempDir, which it falls back to when it can't create the implicit one."""
+@dataclass(frozen=True, slots=True)
+class CacheDirs:
+    """Where osv-scanner opens its offline database: `primary`, and the `fallback` it retries
+    when it can't use an implicit primary (None for its own variable, which has none)."""
+
+    primary: str | None
+    fallback: str | None
+
+
+def osv_cache_dirs(env: Mapping[str, str], platform: str = sys.platform) -> CacheDirs:
+    """osv-scanner's offline database directories under `env`: its own variable alone; else Go's
+    os.UserCacheDir (a relative XDG_CACHE_HOME or no HOME errors there), then os.TempDir."""
     if root := env.get("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"):
-        return (root,)
-    tmp = env.get("TMPDIR") or "/tmp"
+        return CacheDirs(root, None)
     home, xdg = env.get("HOME"), env.get("XDG_CACHE_HOME")
     if platform == "darwin":
         user = f"{home}/Library/Caches" if home else None
@@ -421,30 +429,23 @@ def osv_cache_dirs(env: Mapping[str, str], platform: str = sys.platform) -> tupl
         user = xdg if Path(xdg).is_absolute() else None
     else:
         user = f"{home}/.cache" if home else None
-    return (tmp,) if user is None or user == tmp else (user, tmp)
+    return CacheDirs(user, env.get("TMPDIR") or "/tmp")
 
 
 def osv_cache_variables_needed(
     host: Mapping[str, str], keep: Collection[str], platform: str = sys.platform
 ) -> tuple[str, ...]:
-    """The fewest cache variables `keep` drops that the child needs to open the host's offline
-    database; () when it already does."""
+    """The fewest cache variables `keep` drops that the child needs for the host's database
+    directories, the fallback included (whether it is used depends on a cache we never probe);
+    () when it already has them."""
     child = {name: host[name] for name in keep if name in host}
     want = osv_cache_dirs(host, platform)
     dropped = [name for name in OSV_CACHE_ENV if name in host and name not in keep]
     for size in range(len(dropped) + 1):
         for names in combinations(dropped, size):
-            restored = osv_cache_dirs({**child, **{n: host[n] for n in names}}, platform)
-            if _same_database(want, restored):
+            if osv_cache_dirs({**child, **{n: host[n] for n in names}}, platform) == want:
                 return names
     return tuple(dropped)
-
-
-def _same_database(want: tuple[str, ...], got: tuple[str, ...]) -> bool:
-    # the implicit cache is used without falling back once its osv-scanner directory exists
-    return want == got or (
-        len(want) == 2 and want[0] == got[0] and Path(want[0], "osv-scanner").is_dir()
-    )
 
 
 def _hidden_cache(ctx: Context) -> RunFailure | None:
