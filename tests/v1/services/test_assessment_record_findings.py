@@ -4,6 +4,7 @@ are taken in as findings of the assessment through FindingIntake, as `record_aud
 from __future__ import annotations
 
 import json
+import logging
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -1043,10 +1044,8 @@ def test_a_gapped_row_binding_two_findings_is_logged_once_per_artifact(
     assert (warning["reason"], warning["count"]) == ("ambiguous", 1)
 
 
-def _deployed_json(record: Any) -> dict[str, Any]:
+def _deployed_json(record: logging.LogRecord) -> dict[str, Any]:
     """The record as Core's deployed JSON formatter writes it: only its allowlisted fields."""
-    import logging
-
     from traust_core.v1.context.logging import _CorrelationFilter, _SafeFormatter
 
     copy = logging.makeLogRecord(record.__dict__)
