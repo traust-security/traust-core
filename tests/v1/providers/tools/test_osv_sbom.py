@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
@@ -106,10 +107,10 @@ def _only(purl: str) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("version", ["1.0,Final", "r03"])
+@pytest.mark.parametrize("version", ["1.0,Final", "r03", "1.0.Final)", "2.0]"])
 def test_a_literal_maven_version_is_looked_up_unchanged(version: str) -> None:
     key = ("Maven", "org.example:lib", version)
-    purl = f"pkg:maven/org.example/lib@{version.replace(',', '%2C')}"
+    purl = "pkg:maven/org.example/lib@" + quote(version, safe="")
     packages, stats = m.collect_sbom_packages(_only(purl))
     assert set(packages) == {key} and stats["skipped_unversioned"] == 0
     lookup = FakeLookup()

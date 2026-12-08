@@ -66,7 +66,7 @@ def _usable_version(ecosystem: str, version: str) -> bool:
     placeholder or a range (`[1,2)`) names no installed version."""
     if not version or version.lower() in _NOT_A_VERSION or "${" in version:
         return False
-    if version[0] in "[(" or version[-1] in ")]":  # Maven range syntax, never a bare comma
+    if version[0] in "[(":  # Maven parses a range only from its opening delimiter
         return False
     return ecosystem == "Maven" or bool(_VERSIONED.match(version))
 
