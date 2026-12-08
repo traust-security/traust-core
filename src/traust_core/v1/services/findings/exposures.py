@@ -75,3 +75,37 @@ def with_exposures(
         key = exposure_key(canonical, ecosystem, dependency.module)
         out.append(candidate.model_copy(update={"exposure": key}))
     return out
+
+
+def recorded_identities(
+    doc: AssessmentArtifact,
+    candidates: Sequence[FindingCandidate],
+    advisories: StoredAdvisories | None,
+) -> list[tuple[FindingCandidate, ...]]:
+    """Each row's identities a reader of a recorded document tries, in row order: the one
+    recording gives it today (`with_exposures`); for a dependency that omits its ecosystem,
+    the exposure in each ecosystem the stored advisory names its module in (recording may have
+    resolved one before the advisory named the module in another); and the report's own."""
+    exposed = with_exposures(doc, candidates, advisories)
+    if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
+        return [(c,) for c in exposed]
+    out = []
+    for entry, plain, candidate in zip(doc.findings, candidates, exposed, strict=True):
+        tried = [candidate]
+        dependency = entry.dependency
+        if (
+            dependency is not None
+            and dependency.module
+            and not dependency.ecosystem
+            and plain.exposure is None
+            and (canonical := advisories.canonical(dependency.advisory)) is not None
+            and canonical.id is not None
+        ):
+            tried += [
+                plain.model_copy(
+                    update={"exposure": exposure_key(canonical, ecosystem, dependency.module)}
+                )
+                for ecosystem in sorted(advisories.ecosystems_of(canonical.id, dependency.module))
+            ]
+        out.append(tuple(dict.fromkeys((*tried, plain))))
+    return out

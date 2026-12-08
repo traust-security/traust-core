@@ -3626,6 +3626,11 @@ class StoredAdvisories:
     def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
         """The one ecosystem in which the stored advisory names `module`; None when it names
         the module in none or in more than one, so an ecosystem is never guessed."""
+        ecosystems = self.ecosystems_of(advisory_id, module)
+        return next(iter(ecosystems)) if len(ecosystems) == 1 else None
+
+    def ecosystems_of(self, advisory_id: UUID, module: str) -> frozenset[str]:
+        """Every ecosystem in which the stored advisory names `module`."""
         with self._uow as uow:
             packages = (
                 uow.packages.get(link.package_id)
@@ -3637,7 +3642,7 @@ class StoredAdvisories:
                 if p is not None
                 and stored_name(p.ecosystem, p.name) == stored_name(p.ecosystem, module)
             }
-        return ecosystems.pop() if len(ecosystems) == 1 else None
+        return frozenset(ecosystems)
 
 
 def _exposure_candidate(

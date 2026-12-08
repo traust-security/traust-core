@@ -51,7 +51,7 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
-from traust_core.v1.services.findings.exposures import with_exposures
+from traust_core.v1.services.findings.exposures import recorded_identities
 from traust_core.v1.services.findings.identity import IdentityPolicy
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 from traust_core.v1.services.findings.review import request
@@ -199,7 +199,8 @@ class FindingIntake:
                             )
                         )
             uow.commit()
-        self._restamp(finding_id for finding_id, _ in taken.values())
+        # every candidate's finding: two rows sharing a label may be two findings
+        self._restamp(finding_id for _, (finding_id, _) in took)
         return IntakeResult(
             findings={label: finding_id for label, (finding_id, _) in taken.items()},
             created=tuple(dict.fromkeys(f for f, new in taken.values() if new)),
@@ -318,14 +319,16 @@ class FindingIntake:
         advisories: StoredAdvisories | None = None,
     ) -> list[frozenset[UUID]]:
         """Each report or scan row's admitted findings, in row order: empty for a row that
-        identifies none, one for a bound row. With `advisories`, a row naming a stored advisory
-        is tried by its exposure, as recording identified it (`with_exposures`), and by the
-        report's own identity: an advisory stored only after the assessment was recorded leaves
-        its occurrence under the report identity. Two findings mean the two identities bind two
-        (an alias stored later names another row's exposure): which one recording bound can't
-        be told. An identity the current rules can't compute is no candidate (recording
-        couldn't have used it either); a row with none raises `UnboundRowError`. The repository
-        and its retained claim identities are read once for the whole document, not per row."""
+        identifies none, one for a bound row. With `advisories`, a row naming a stored
+        advisory is tried by each identity recording may have given it
+        (`recorded_identities`): an advisory stored only after the assessment was recorded
+        leaves its occurrence under the report identity, and an omitted ecosystem may have
+        resolved before the advisory named the module in another. Two findings mean two
+        identities bind two (an alias stored later names another row's exposure): which one
+        recording bound can't be told. An identity the current rules can't compute is no
+        candidate (recording couldn't have used it either); a row with none raises
+        `UnboundRowError`. The repository and its retained claim identities are read once for
+        the whole document, not per row."""
         assert assessment.id is not None
         admitted = set(self._admitted(assessment))
         with self._uow as uow:
@@ -339,10 +342,9 @@ class FindingIntake:
                 if isinstance(doc, ReportArtifact)
                 else FindingCandidate.of_scan(doc.findings, repository_id)
             )
-            exposed = with_exposures(doc, stated, advisories)
-            for plain, candidate in zip(stated, exposed, strict=True):
+            for tried_identities in recorded_identities(doc, stated, advisories):
                 fingerprints, refused = [], None
-                for tried in dict.fromkeys((candidate, plain)):
+                for tried in tried_identities:
                     try:
                         fingerprints.append(
                             self._fingerprint(repository, self._validate(tried), "intake binding")

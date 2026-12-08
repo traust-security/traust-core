@@ -575,23 +575,27 @@ class FindingDecisions:
         incomplete, a bound row unreadable or a row that binds it and another finding at once
         (which one's gap that row carries can't be told), keeps its readable rows only when one
         states a gap: nothing missing can take that gap away. A missing document, or one whose
-        content can't be read or bound, only leaves its findings unknown; a store failure or a
+        content can't be read or bound, leaves every finding's evidence incomplete (it may state
+        a gap for any of them), never the request failed; a store failure or a
         corrupt claim history still raises. The warnings name the failure's class, never its
         text: that quotes the document."""
         if self._intake is None:
             return {}
         stated: dict[UUID, list[StatedAdvisory]] = defaultdict(list)
         incomplete: set[UUID] = set()
+        skipped = False  # a document it can't read may state a gap for any finding
         for _, artifact in self._log.documents([assessment], list(_STATED_DOCUMENTS)):
             try:
                 doc = _STATED_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
             except (NotFoundError, ValidationError) as error:
                 self._degraded(assessment, artifact, error, "can't be read")
+                skipped = True
                 continue
             try:
                 rows = self._intake.row_candidates(assessment, doc, advisories=self._advisories)
             except UnboundRowError as error:
                 self._degraded(assessment, artifact, error, "can't be bound to its findings")
+                skipped = True
                 continue
             for raw, bound in zip(json.loads(doc.payload)["findings"], rows, strict=True):
                 if len(bound) != 1:
@@ -611,7 +615,8 @@ class FindingDecisions:
         return {
             f: tuple(rows)
             for f, rows in stated.items()
-            if f not in incomplete or any(r.dependency and r.dependency.gap for r in rows)
+            if not (skipped or f in incomplete)
+            or any(r.dependency and r.dependency.gap for r in rows)
         }
 
     @staticmethod

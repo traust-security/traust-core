@@ -690,6 +690,18 @@ def test_rows_sharing_a_label_are_each_identified_by_their_own_dependency(
         first: [("GHSA-m425-mq94-257g", "undetermined")],
         second: [("GHSA-qppj-fm5r-hxr3", None)],
     }
+    # each finding's current answer is stamped, not only the label's last one
+    import sqlalchemy as sa
+
+    with SqlTraustUnitOfWork(context.database) as uow:
+        stamped = {
+            i.finding.advisory_id: uow.connection.execute(
+                sa.text("SELECT current_severity FROM finding WHERE id = :id"),
+                {"id": str(i.finding.id)},
+            ).scalar_one()
+            for i in items
+        }
+    assert stamped == {first: "high", second: "high"}
 
 
 def test_an_alias_stored_later_never_binds_a_row_to_another_finding(
@@ -875,3 +887,59 @@ def test_a_row_only_its_exposure_identifies_still_binds(context: Any, ref: UUID)
         [("GHSA-m425-mq94-257g", None)],
         [("GHSA-qppj-fm5r-hxr3", "undetermined")],
     ]
+
+
+def test_a_row_whose_ecosystem_the_advisory_no_longer_settles_still_binds(
+    context: Any, ref: UUID
+) -> None:
+    """A row that omitted its ecosystem was recorded under the one the stored advisory named.
+    Once the advisory names the module in a second ecosystem too, each named ecosystem's
+    exposure is tried: the gapped row still reaches its finding, which never reads as
+    gap-free from its other pin."""
+    canonical = _store_advisory(context, "GHSA-m425-mq94-257g")
+    _link_packages(context, canonical, ("go", "google.golang.org/grpc"))
+    bare = _gapped(_with_dependency("DEP-1", "go.mod", module="google.golang.org/grpc"))
+    pinned = _with_dependency(
+        "DEP-2",
+        "tools/go.mod",
+        module="google.golang.org/grpc",
+        ecosystem="go",
+        installed_version="v1.57.0",
+    )
+    assessment = record(context, report(bare, pinned), ref, AssessmentKind.CONTAINER)
+    _link_packages(context, canonical, ("pypi", "google.golang.org/grpc"))
+    [evidence] = list(_prepared(context, assessment).values())
+    assert [e.dependency.gap if e.dependency else None for e in evidence or ()] == [
+        "undetermined",
+        None,
+    ]
+
+
+def test_a_document_that_cant_be_read_leaves_every_finding_incomplete(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two documents, one unreadable: it may state a gap for any finding, so the readable
+    one's ungapped rows never read as gap-free."""
+    from traust_core.v1.errors import NotFoundError
+    from traust_core.v1.services.artifact_publishing import AssessmentLog
+    from traust_core.v1.services.findings import decisions
+
+    _store_advisory(context, "GHSA-m425-mq94-257g")
+    assessment = record(
+        context,
+        report(_dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")),
+        ref,
+        AssessmentKind.CONTAINER,
+    )
+    documents, read = AssessmentLog.documents, decisions.stored_bytes
+    monkeypatch.setattr(AssessmentLog, "documents", lambda *a: documents(*a) * 2)
+    calls: list[int] = []
+
+    def second_gone(*args: Any) -> bytes:
+        calls.append(1)
+        if len(calls) == 2:
+            raise NotFoundError("object missing")
+        return read(*args)
+
+    monkeypatch.setattr(decisions, "stored_bytes", second_gone)
+    assert list(_prepared(context, assessment).values()) == [None]

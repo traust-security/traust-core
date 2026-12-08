@@ -1757,7 +1757,8 @@ class TriageItem(Model):
     `stated` is the advisory evidence of every row of the assessment's report or scan bound
     to it, in row order (one exposure may span pins); None when no readable row is bound, so
     an absent gap is unknown, never known absent. When the evidence is incomplete (a bound row
-    can't be read, or a row binds this finding and another at once), the readable rows stand
+    or a whole document can't be read, or a row binds this finding and another at once), the
+    readable rows stand
     only if one of them states a gap (nothing missing can take a gap away); otherwise `stated`
     is None."""
 
