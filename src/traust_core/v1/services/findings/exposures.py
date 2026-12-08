@@ -85,7 +85,8 @@ def recorded_identities(
     """Each row's identities a reader of a recorded document tries, in row order: the one
     recording gives it today (`with_exposures`); for a dependency that omits its ecosystem,
     the exposure in each ecosystem the stored advisory names its module in (recording may have
-    resolved one before the advisory named the module in another); and the report's own."""
+    resolved one before the advisory named the module in another, so they are tried only when
+    no single ecosystem resolves it now); and the report's own."""
     exposed = with_exposures(doc, candidates, advisories)
     if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
         return [(c,) for c in exposed]
@@ -97,7 +98,7 @@ def recorded_identities(
             dependency is not None
             and dependency.module
             and not dependency.ecosystem
-            and plain.exposure is None
+            and candidate.exposure is None  # one ecosystem resolved it: that one only
             and (canonical := advisories.canonical(dependency.advisory)) is not None
             and canonical.id is not None
         ):

@@ -131,6 +131,11 @@ _STATED_DOCUMENTS = {
     VulnFindingsArtifact.schema: VulnFindingsArtifact,
 }
 
+
+def _gapped(row: StatedAdvisory) -> bool:
+    return row.dependency is not None and row.dependency.gap is not None
+
+
 _CLASSIFIERS = {
     "validity": "validity",
     "resolution": "disposition_resolution",
@@ -572,51 +577,54 @@ class FindingDecisions:
         """Each admitted finding's advisory evidence, every row of the assessment's report or
         scan bound to it in row order, each bound as recording identified it. A finding with
         no readable bound row is left out: unknown, never "no gap". A finding whose evidence is
-        incomplete, a bound row unreadable or a row that binds it and another finding at once
-        (which one's gap that row carries can't be told), keeps its readable rows only when one
-        states a gap: nothing missing can take that gap away. A missing document, or one whose
-        content can't be read or bound, leaves every finding's evidence incomplete (it may state
-        a gap for any of them), never the request failed; a store failure or a
+        incomplete keeps its readable rows only when one states a gap: nothing missing can take
+        that gap away. Its evidence is incomplete when a bound row is unreadable, or a gapped
+        row binds it and another finding at once (which one's gap it is can't be told). Every
+        finding's is incomplete when a document can't be read or bound, or a gapped or
+        unreadable row binds none (a rebaseline may have moved its finding): either may state a
+        gap for any of them. An ungapped row no one finding owns can hide no gap, so it changes
+        nothing. None of these fails the request; a store failure or a
         corrupt claim history still raises. The warnings name the failure's class, never its
         text: that quotes the document."""
         if self._intake is None:
             return {}
         stated: dict[UUID, list[StatedAdvisory]] = defaultdict(list)
         incomplete: set[UUID] = set()
-        skipped = False  # a document it can't read may state a gap for any finding
+        # a document it can't read, or a gapped row it can't attribute, may be any finding's
+        anyones = False
         for _, artifact in self._log.documents([assessment], list(_STATED_DOCUMENTS)):
             try:
                 doc = _STATED_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
             except (NotFoundError, ValidationError) as error:
                 self._degraded(assessment, artifact, error, "can't be read")
-                skipped = True
+                anyones = True
                 continue
             try:
                 rows = self._intake.row_candidates(assessment, doc, advisories=self._advisories)
             except UnboundRowError as error:
                 self._degraded(assessment, artifact, error, "can't be bound to its findings")
-                skipped = True
+                anyones = True
                 continue
-            for raw, bound in zip(json.loads(doc.payload)["findings"], rows, strict=True):
-                if len(bound) != 1:
-                    incomplete |= bound
-                    continue
-                [finding_id] = bound
+            raws = json.loads(doc.payload)["findings"]
+            for i, (raw, bound) in enumerate(zip(raws, rows, strict=True)):
+                row: StatedAdvisory | None
                 try:
-                    stated[finding_id].append(StatedAdvisory.of_row(StatedRow.model_validate(raw)))
+                    row = StatedAdvisory.of_row(StatedRow.model_validate(raw))
                 except pydantic.ValidationError as error:
-                    self._degraded(
-                        assessment,
-                        artifact,
-                        error,
-                        f"states finding {finding_id}'s evidence unreadably",
-                    )
-                    incomplete.add(finding_id)
+                    self._degraded(assessment, artifact, error, f"states row {i} unreadably")
+                    row = None
+                if row is not None and len(bound) == 1:
+                    stated[next(iter(bound))].append(row)
+                elif row is not None and not _gapped(row):
+                    continue  # unattributed, but it states no gap a finding could lack
+                elif bound:
+                    incomplete |= bound  # unreadable, or gapped and binding two findings
+                else:
+                    anyones = True  # gapped or unreadable, and binding none
         return {
             f: tuple(rows)
             for f, rows in stated.items()
-            if not (skipped or f in incomplete)
-            or any(r.dependency and r.dependency.gap for r in rows)
+            if not (anyones or f in incomplete) or any(map(_gapped, rows))
         }
 
     @staticmethod

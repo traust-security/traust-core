@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from decimal import Decimal
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pydantic
 import pytest
@@ -943,3 +943,69 @@ def test_a_document_that_cant_be_read_leaves_every_finding_incomplete(
 
     monkeypatch.setattr(decisions, "stored_bytes", second_gone)
     assert list(_prepared(context, assessment).values()) == [None]
+
+
+def test_a_gapped_row_that_binds_nothing_leaves_every_finding_incomplete(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gapped row no identity binds now (a rebaseline moved its finding) may be any admitted
+    finding's: a sibling's ungapped row never reads as that finding's whole evidence."""
+    from traust_core.v1.services.findings.intake import FindingIntake
+
+    _store_advisory(context, "GHSA-m425-mq94-257g")
+    gapped = _gapped(_dependency_finding("GRPC-1", "GHSA-m425-mq94-257g"))
+    settled = _dependency_finding("GRPC-2", "GHSA-m425-mq94-257g")
+    settled["locations"] = [{"path": "tools/go.mod"}]
+    settled["dependency"]["installed_version"] = "v1.57.0"
+    assessment = record(context, report(gapped, settled), ref, AssessmentKind.CONTAINER)
+    real = FindingIntake.row_candidates
+
+    def moved(self: Any, *args: Any, **kwargs: Any) -> list[frozenset[UUID]]:
+        _, second = real(self, *args, **kwargs)
+        return [frozenset(), second]
+
+    monkeypatch.setattr(FindingIntake, "row_candidates", moved)
+    assert list(_prepared(context, assessment).values()) == [None]
+
+
+def test_an_ungapped_row_that_binds_two_findings_hides_no_gap(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row binding two findings matters only if it could carry a gap: an ungapped one leaves
+    both findings' own rows standing."""
+    from traust_core.v1.services.findings.intake import FindingIntake
+
+    assessment = _two_pins(context, ref, gapped=False)
+    real = FindingIntake.row_candidates
+
+    def ambiguous(self: Any, *args: Any, **kwargs: Any) -> list[frozenset[UUID]]:
+        first, second = real(self, *args, **kwargs)
+        return [first, second | {uuid4()}]
+
+    monkeypatch.setattr(FindingIntake, "row_candidates", ambiguous)
+    [evidence] = list(_prepared(context, assessment).values())
+    assert [e.dependency.installed_version for e in evidence or () if e.dependency] == ["v1.56.0"]
+
+
+def test_a_resolved_ecosystem_is_read_once_per_row(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row whose omitted ecosystem the stored advisory settles is resolved once when its
+    evidence is prepared, never again for the alternatives."""
+    from traust_core.v1.services.exposure import StoredAdvisories
+
+    canonical = _store_advisory(context, "GHSA-m425-mq94-257g")
+    _link_packages(context, canonical, ("go", "google.golang.org/grpc"))
+    bare = _with_dependency("DEP-1", "go.mod", module="google.golang.org/grpc")
+    assessment = record(context, report(bare), ref, AssessmentKind.CONTAINER)
+    calls: list[str] = []
+    real = StoredAdvisories.ecosystems_of
+
+    def counted(self: Any, advisory_id: UUID, module: str) -> frozenset[str]:
+        calls.append(module)
+        return real(self, advisory_id, module)
+
+    monkeypatch.setattr(StoredAdvisories, "ecosystems_of", counted)
+    [evidence] = list(_prepared(context, assessment).values())
+    assert evidence is not None
+    assert calls == ["google.golang.org/grpc"]
