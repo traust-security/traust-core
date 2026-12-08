@@ -106,6 +106,19 @@ def _only(purl: str) -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("version", ["1.0,Final", "r03"])
+def test_a_literal_maven_version_is_looked_up_unchanged(version: str) -> None:
+    key = ("Maven", "org.example:lib", version)
+    purl = f"pkg:maven/org.example/lib@{version.replace(',', '%2C')}"
+    packages, stats = m.collect_sbom_packages(_only(purl))
+    assert set(packages) == {key} and stats["skipped_unversioned"] == 0
+    lookup = FakeLookup()
+    m.scan_sbom(_only(purl), lookup, CLOCK)
+    assert lookup.asked == [key]
+    [component] = json.loads(m.cyclonedx(packages))["components"]
+    assert component["version"] == version
+
+
 def test_a_published_maven_release_without_a_leading_digit_is_looked_up_exactly() -> None:
     guava = ("Maven", "com.google.guava:guava", "r03")
     packages, stats = m.collect_sbom_packages(_only("pkg:maven/com.google.guava/guava@r03"))
@@ -133,7 +146,7 @@ def test_a_published_maven_release_without_a_leading_digit_is_looked_up_exactly(
         "pkg:maven/org.example/lib@null",
         "pkg:maven/org.example/lib@%5B1%2C2%29",
         "pkg:maven/org.example/lib@%28%2C1.0%5D",
-        "pkg:maven/org.example/lib@1.0%2C2.0",
+        "pkg:maven/org.example/lib@%5B1%2C2%29%2C%5B3%2C4%29",
         "pkg:maven/org.example/lib",
         "pkg:pypi/examplepkg@UNKNOWN",
         "pkg:golang/example.test/m@(devel)",
