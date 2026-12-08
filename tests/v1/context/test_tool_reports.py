@@ -703,7 +703,8 @@ def test_a_restricted_keep_env_without_the_cache_env_fails_naming_the_entries_it
         "if args == ['--version']:\n"
         "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
         "if 'OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY' not in os.environ:\n"
-        "    print('Error: unable to load db', file=sys.stderr); sys.exit(127)\n"
+        "    print('Error: unable to load db: cache-env-not-forwarded', file=sys.stderr)\n"
+        "    sys.exit(127)\n"
         "print(json.dumps({'results': []}))\n",
     )
     ctx = Context(
@@ -717,6 +718,8 @@ def test_a_restricted_keep_env_without_the_cache_env_fails_naming_the_entries_it
     ):
         assert body["provenance"]["status"] == "failed" and body["candidates"] == []
         detail = body["provenance"]["failure"]["detail"]
+        # the fake's own exit-127 path, taken only when the cache variable was stripped
+        assert "(exit 127):" in detail and "cache-env-not-forwarded" in detail
         assert "process.keep_env" in detail
         assert all(name in detail for name in reports.OSV_SCANNER_KEEP_ENV)
 
