@@ -642,7 +642,7 @@ class FindingService:
     def packages(self, findings: Sequence[Finding]) -> dict[UUID, FindingPackage]:
         """The package each finding is filed against, which a vendor's CVSS scope matches."""
         with self._uow as uow:
-            return finding_packages(uow, findings)
+            return finding_packages(uow, self._views.cvss, findings)
 
     def authority(self, advisory_ids: Collection[UUID]) -> Mapping[UUID, Sequence[CvssScore]]:
         """Every authority's statements for these advisories, as the views' stored build has

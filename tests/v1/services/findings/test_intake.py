@@ -16,7 +16,7 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
-from traust_core.v1.errors import NotFoundError, ValidationError
+from traust_core.v1.errors import ConfigError, NotFoundError, ValidationError
 from traust_core.v1.models.common import CodeSpan, RepoPath
 from traust_core.v1.models.findings import (
     CweId,
@@ -35,6 +35,7 @@ from traust_core.v1.models.inventory import (
 )
 from traust_core.v1.models.vocabulary import ReviewReason, Severity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services.exposure import StoredPackages
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 
 
@@ -63,7 +64,9 @@ def target(engine: Engine) -> Target:
 
 
 def intake(engine: Engine) -> FindingIntake:
-    return FindingIntake(SqlTraustUnitOfWork(engine), IdentityPolicy(), TaxonomyPolicy())
+    return FindingIntake(
+        SqlTraustUnitOfWork(engine), IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages()
+    )
 
 
 def audit(engine: Engine, target: Target) -> UUID:
@@ -526,6 +529,18 @@ def test_a_dependency_finding_is_known_by_advisory_and_package_without_a_locatio
         "confirmed",
     )
     assert len(rows(engine, finding_id)["occurrences"]) == 2
+
+
+def test_an_intake_with_no_package_door_refuses_a_package_filing_and_writes_nothing(
+    engine: Engine, target: Target
+) -> None:
+    dependency = candidate(target, cwes=(), locations=(), category=None, exposure=exposure(engine))
+    bare = FindingIntake(SqlTraustUnitOfWork(engine), IdentityPolicy(), TaxonomyPolicy())
+    with pytest.raises(ConfigError, match="no package door"):
+        bare.accept(audit(engine, target), [dependency])
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert uow.packages.find("go", "google.golang.org/grpc") is None
+        assert uow.findings.list_for_repository(target.repository.id) == []
 
 
 def test_another_advisory_on_the_same_package_is_another_finding(

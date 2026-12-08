@@ -110,6 +110,7 @@ def test_an_existing_store_restamps_every_findings_score_under_the_vendor_source
     from types import SimpleNamespace
 
     from traust_core.v1.models.cvss import CvssPublisher, CvssScore, CvssSource
+    from traust_core.v1.services.exposure import StoredPackages
 
     with contract_db(backend, tmp_path) as engine:
         finding_table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
@@ -129,7 +130,8 @@ def test_an_existing_store_restamps_every_findings_score_under_the_vendor_source
             publisher=CvssPublisher(name="Example Vendor", namespace="https://vendor.example"),
         )
         cvss = SimpleNamespace(
-            read=lambda uow, ids: SimpleNamespace(scores={advisory.id: (vendor,)})
+            packages=StoredPackages(),
+            read=lambda uow, ids: SimpleNamespace(scores={advisory.id: (vendor,)}),
         )
         with engine.begin() as conn:  # the store before the vendor source: entry pending
             conn.exec_driver_sql(f"UPDATE {finding_table} SET current_cvss_score = NULL")

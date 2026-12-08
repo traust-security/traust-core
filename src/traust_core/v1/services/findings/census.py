@@ -39,7 +39,7 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings.claims import ApprovedClaim, approved_claims_for, claim_fold
 from traust_core.v1.services.findings.cvss import selection
-from traust_core.v1.services.findings.facts import decision_lines, packages_filed
+from traust_core.v1.services.findings.facts import decision_lines
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.portfolio import Inventory
 
@@ -200,7 +200,7 @@ class FindingCensus:
         lines = self._lines_of(uow, decisions, batch)
         named = {row[5] for row in findings if row[5] is not None}
         authority = self._cvss.read(uow, named).scores if self._cvss is not None else {}
-        packages = _packages_of(uow, findings)
+        packages = _packages_of(uow, self._cvss, findings)
         return [
             row
             for finding in findings
@@ -352,9 +352,11 @@ class FindingCensus:
 
 
 def _packages_of(
-    uow: TraustUnitOfWork, findings: Sequence[CensusFinding]
+    uow: TraustUnitOfWork, cvss: AdvisoryCvssReader | None, findings: Sequence[CensusFinding]
 ) -> dict[UUID, FindingPackage]:
-    """Each advisory finding's package, as the views' facts read it (`packages_filed`)."""
-    return packages_filed(
+    """Each advisory finding's package, as the views' facts read it (`finding_packages`)."""
+    if cvss is None:
+        return {}
+    return cvss.packages.filed(
         uow, {row[0]: (row[6], row[7]) for row in findings if row[5] is not None and row[6]}
     )

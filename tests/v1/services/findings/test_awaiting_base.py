@@ -27,6 +27,7 @@ from traust_core.v1 import contracts
 from traust_core.v1.models.cvss import CvssProductScope, CvssPublisher, CvssScore, CvssSource
 from traust_core.v1.models.vocabulary import Severity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services.exposure import StoredPackages
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings import state_history
 from traust_core.v1.services.findings.cvss import selection
@@ -128,7 +129,10 @@ def _challenged(engine: Engine) -> tuple[UUID, UUID]:
 
 
 def _reader(scores: dict[UUID, tuple[CvssScore, ...]]) -> NS:
-    return NS(read=lambda uow, ids: NS(scores={i: s for i, s in scores.items() if i in ids}))
+    return NS(
+        packages=StoredPackages(),
+        read=lambda uow, ids: NS(scores={i: s for i, s in scores.items() if i in ids}),
+    )
 
 
 def _shown(engine: Engine, finding_id: UUID, reader: NS) -> object:

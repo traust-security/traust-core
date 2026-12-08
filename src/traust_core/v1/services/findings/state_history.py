@@ -129,7 +129,7 @@ def fold(
         occurrence.cvss_score if occurrence is not None else None,
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
-        package=_package(uow, finding_id) if authority else None,
+        package=_package(uow, cvss, finding_id) if authority else None,
     )
     advisory = advisory_id is not None
     label = rating.severity_label(occurrence, disposition, picked.chosen, advisory=advisory)
@@ -167,13 +167,15 @@ def published(
         occurrence.cvss_score if occurrence is not None else None,
         reported=occurrence is not None,
         document=f"occurrence:{occurrence.id}" if occurrence is not None else "",
-        package=_package(uow, finding_id) if authority else None,
+        package=_package(uow, cvss, finding_id) if authority else None,
     )
     return occurrence, picked.chosen
 
 
-def _package(uow: TraustUnitOfWork, finding_id: UUID) -> FindingPackage | None:
-    return finding_packages(uow, [uow.findings.get(finding_id)]).get(finding_id)
+def _package(
+    uow: TraustUnitOfWork, cvss: AdvisoryCvssReader | None, finding_id: UUID
+) -> FindingPackage | None:
+    return finding_packages(uow, cvss, [uow.findings.get(finding_id)]).get(finding_id)
 
 
 def _same_commit(uow: TraustUnitOfWork, proposal: Decision, occurrence: Occurrence | None) -> bool:

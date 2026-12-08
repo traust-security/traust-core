@@ -1055,6 +1055,7 @@ class Context:
             ledger=None
             if self.config.ledger is None
             else partial(LedgerService, config=self.config.ledger),
+            packages=cvss.packages,
         )
         identity = self.config.identity
         spend = SpendService(

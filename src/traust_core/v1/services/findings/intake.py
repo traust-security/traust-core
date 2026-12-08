@@ -59,7 +59,7 @@ from traust_core.v1.services.findings.taxonomy import TaxonomyPolicy
 from traust_core.v1.services.portfolio import Inventory
 
 if TYPE_CHECKING:
-    from traust_core.v1.services.exposure import AdvisoryCvssReader
+    from traust_core.v1.services.exposure import AdvisoryCvssReader, StoredPackages
     from traust_core.v1.services.ledger import LedgerService
 
 log = logging.getLogger(__name__)
@@ -87,8 +87,10 @@ class FindingIntake:
         rating: RatingPolicy | None = None,
         cvss: AdvisoryCvssReader | None = None,
         ledger: Callable[[TraustUnitOfWork], LedgerService] | None = None,
+        packages: StoredPackages | None = None,  # filing a finding's package (D2)
     ) -> None:
         self._uow = uow
+        self._packages = packages
         # D18 re-applications a restamp records are proved in the same transaction: the
         # ledger service is bound to each batch's own unit of work
         self._ledger = ledger
@@ -523,6 +525,13 @@ class FindingIntake:
                     return alias
         return current
 
+    def _package(self, uow: TraustUnitOfWork, candidate: FindingCandidate) -> Package | None:
+        if (filed := _filed_package(candidate)) is None:
+            return None
+        if self._packages is None:
+            raise ConfigError(f"{candidate.label}: finding intake has no package door to file it")
+        return self._packages.file(uow, *filed)
+
     def _take(
         self,
         uow: TraustUnitOfWork,
@@ -541,10 +550,7 @@ class FindingIntake:
         exposure = candidate.exposure
         finding = self._match(uow, candidate.repository_id, (fp.algo, fp.value), identities)
         new = finding is None
-        filed = _filed_package(candidate)
-        package = (
-            uow.packages.get_or_add(Package(ecosystem=filed[0], name=filed[1])) if filed else None
-        )
+        package = self._package(uow, candidate)
         purl = candidate.package.purl if candidate.package and package else None
         if finding is None:
             finding = uow.findings.add(

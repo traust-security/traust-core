@@ -51,7 +51,7 @@ from traust_core.v1.services.artifact_publishing import (
 )
 from traust_core.v1.services.assessment import AssessmentService
 from traust_core.v1.services.below_range import BelowRangeService
-from traust_core.v1.services.exposure import ExposureService
+from traust_core.v1.services.exposure import ExposureService, StoredPackages
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 from traust_core.v1.services.portfolio import Inventory, PortfolioPolicy, PortfolioService
 
@@ -77,7 +77,7 @@ class Lane:
 
     def service(self, *, recording: bool = True) -> BelowRangeService:
         uow = SqlTraustUnitOfWork(self.engine)
-        intake = FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy())
+        intake = FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages())
         portfolio = PortfolioService(
             uow, PortfolioPolicy(), assessment=AssessmentService(uow, clock=FixedClock(AT))
         )

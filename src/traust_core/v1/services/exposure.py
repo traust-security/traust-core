@@ -44,6 +44,7 @@ from traust_core.v1.models.cvss import (
     AdvisoryCvss,
     CvssPublisher,
     CvssScore,
+    FindingPackage,
     csaf_scores,
     cve_list_scores,
     nvd_scores,
@@ -3836,13 +3837,38 @@ class AdvisoryCvssCache:
             return parsed
 
 
+class StoredPackages:
+    """The packages findings are filed against, in the caller's transaction: the findings
+    domain's one door onto the packages table (a vendor's scope matches them, D2)."""
+
+    def file(self, uow: TraustUnitOfWork, ecosystem: str, name: str) -> Package:
+        return uow.packages.get_or_add(Package(ecosystem=ecosystem, name=name))
+
+    def filed(
+        self, uow: TraustUnitOfWork, filed: Mapping[UUID, tuple[UUID, str | None]]
+    ) -> dict[UUID, FindingPackage]:
+        """Each finding's package, from its stored (package id, purl), with one read of the
+        packages named; one whose ecosystem no vendor's product can name is absent."""
+        if not filed:
+            return {}
+        stored = {p.id: p for p in uow.packages.list_by_ids({p for p, _ in filed.values()})}
+        return {
+            finding_id: found
+            for finding_id, (package_id, purl) in filed.items()
+            if (package := stored.get(package_id)) is not None
+            and (found := FindingPackage.of(package.ecosystem, package.name, purl)) is not None
+        }
+
+
 class AdvisoryCvssReader:
     """The latest `advisory-cvss` build, read in the caller's transaction: the door every
-    view's authority scores come through; inside `pinned`, which build is read once."""
+    view's authority scores come through; inside `pinned`, which build is read once.
+    `packages`: what those scores' vendor scopes are matched against."""
 
     def __init__(self, objects: ObjectStore, cache: AdvisoryCvssCache) -> None:
         self._objects = objects
         self._cache = cache
+        self.packages = StoredPackages()
         self._pinned = 0
         self._latest: tuple[FeedSnapshot | None] | None = None
 

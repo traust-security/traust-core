@@ -39,7 +39,7 @@ from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
-from traust_core.v1.services.exposure import ExposureService
+from traust_core.v1.services.exposure import ExposureService, StoredPackages
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 from traust_core.v1.services.portfolio import PortfolioPolicy, PortfolioService
 
@@ -60,7 +60,7 @@ def reads(
     uow = SqlTraustUnitOfWork(engine)
     return ExposureService(
         uow,
-        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),
+        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages()),
         feeds=ProviderRegistry[FeedProvider]("feed"),
         objects=objects or InMemoryObjectStore(),
         advisories=Lookup(advisory),  # type: ignore[arg-type]
