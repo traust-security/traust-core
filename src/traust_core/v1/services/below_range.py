@@ -345,7 +345,7 @@ class BelowRangeService:
             assert row.id is not None
             return found, row.id, False
         published = store.publisher.publish_artifact(doc)
-        added, attached = store.log.add(assessment, published.artifact_id, digest)
+        added, attached = store.log.add(assessment, published.artifact_id, digest, document=doc)
         assert attached.id is not None
         return added, attached.id, True
 

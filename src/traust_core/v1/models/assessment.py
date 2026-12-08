@@ -344,6 +344,9 @@ class Artifact(AppendOnly):
     digest: str
     kind: str
     uri: str
+    # the document's job when its schema cannot say it ('baseline' the audit, 'cumulative'
+    # the restatement); NULL = the standard and the unknown
+    role: str | None = None
 
 
 class AssessmentRecordRequest(Model):

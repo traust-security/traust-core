@@ -375,10 +375,12 @@ def test_failed_patch_attachment_rolls_back_publication_and_retries_cleanly(
         artifact_id: UUID,
         digest: str,
         run_order_id: UUID | None = None,
+        *,
+        document: object | None = None,
     ) -> Artifact:
         if log.get_artifact(artifact_id).kind == "remediation-patch.diff":
             raise RepositoryError("patch attachment failed")
-        return attach(log, assessment_id, artifact_id, digest, run_order_id)
+        return attach(log, assessment_id, artifact_id, digest, run_order_id, document=document)
 
     with monkeypatch.context() as patch:
         patch.setattr(AssessmentLog, "attach", failed)
