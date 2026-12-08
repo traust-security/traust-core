@@ -92,7 +92,7 @@ class NativeRunner:
             elif self.failure == "offline-scan-invalid-json":
                 output = b"PRIVATE_NATIVE_SENTINEL"
             elif self.failure == "offline-scan-bad-schema":
-                output = b'{"errors":"PRIVATE_NATIVE_SENTINEL"}'
+                output = b'{"results":[],"errors":"PRIVATE_NATIVE_SENTINEL"}'
             elif self.failure == "offline-scan-no-results":
                 output = b'{"errors":[]}'
         elif args[1] == "scan":
@@ -1383,7 +1383,7 @@ def test_offline_validate_batches_bound_argv_bytes_and_keep_every_config(
     for batch in batches:
         assert len(batch) <= quality._VALIDATE_CONFIG_CHUNK
         argv_bytes = sum(len(os.fsencode(t)) + len("--config") + 2 for t in batch)
-        assert argv_bytes <= quality._VALIDATE_ARGV_BYTES
+        assert argv_bytes <= quality._VALIDATE_ARGV_BYTES - quality._VALIDATE_ARGV_RESERVE
 
 
 @pytest.mark.parametrize("offline", [True, False])
@@ -1448,7 +1448,11 @@ def test_offline_budget_plans_batches_on_the_real_staging_root(
     staged = "/directory-fixtures/source-0/dir.yaml.rules/rule.yaml"
     dir_cost = root_length + len(staged) + len("--config") + 2
     # Room for both targets only when ordinary/ is counted without its staging root.
-    monkeypatch.setattr(quality, "_VALIDATE_ARGV_BYTES", ordinary_cost + dir_cost - 1)
+    monkeypatch.setattr(
+        quality,
+        "_VALIDATE_ARGV_BYTES",
+        quality._VALIDATE_ARGV_RESERVE + ordinary_cost + dir_cost - 1,
+    )
 
     class DirRunner(NativeRunner):
         def run(self, argv: Sequence[str], **kwargs: Any) -> ProcessResult:
@@ -1472,3 +1476,57 @@ def test_offline_budget_plans_batches_on_the_real_staging_root(
         assert checked.report.passed, checked.report.checks
     assert sum(call[1] == "scan" and "--strict" in call for call in runner.calls) == 2
     assert budget.calls == 0
+
+
+def test_offline_scan_commands_fit_the_argv_cap_as_the_runner_sees_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack = tmp_path / "pack"
+    for i in range(120):
+        rule = write_rule(pack, f"dir-{i}", name=f"d{i:03d}")
+        rule.with_suffix(".py").unlink()
+        rule.with_suffix("").mkdir()
+    long_base = tmp_path / ("t" * 200)
+    long_base.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(long_base))
+    cap = quality._VALIDATE_ARGV_RESERVE + 2_000
+    monkeypatch.setattr(quality, "_VALIDATE_ARGV_BYTES", cap)
+    runner = NativeRunner()
+    with checked_rules([pack], runner, load=yaml_documents, offline=True) as checked:
+        assert checked.report.checks[0].passed
+    scans = [call for call in runner.calls if call[1] == "scan" and "--strict" in call]
+    assert len(scans) > 1
+    assert sum(call.count("--config") for call in scans) == 120
+    for call in scans:
+        assert sum(len(os.fsencode(arg)) + 1 for arg in call) <= cap
+
+
+def test_a_staged_path_beyond_the_argv_budget_is_a_typed_refusal(tmp_path: Path) -> None:
+    config = Path("/", "x" * (quality._VALIDATE_ARGV_BYTES), "rule.yaml")
+    real_is_dir = Path.is_dir
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "is_dir", lambda p: p.name == "rule" or real_is_dir(p))
+        with pytest.raises(SourceBudgetError, match="argument budget"):
+            quality._offline_validate_batches(tmp_path, [config])
+
+
+def test_offline_lint_text_is_charged_for_scalars_shared_across_rules(tmp_path: Path) -> None:
+    source = tmp_path / "pack"
+    source.mkdir()
+    long = "dangerous(" + "x" * 10_000 + ")"
+    rules = "".join(
+        f"  - id: shared-{i}\n    languages: [python]\n    severity: ERROR\n"
+        "    message: Unsafe call\n    patterns:\n"
+        + ("      - pattern: &long " + long + "\n" if i == 0 else "      - pattern: *long\n")
+        for i in range(40)
+    )
+    rule = source / "shared.yaml"
+    rule.write_text("rules:\n" + rules, encoding="utf-8")
+    runner = NativeRunner()
+    limits = replace(SourceLimits(), lint_text=100_000)
+    with (
+        pytest.raises(SourceBudgetError, match="lint_text budget"),
+        checked_rules([rule], runner, load=yaml_documents, limits=limits, offline=True),
+    ):
+        pytest.fail("a shared scalar must be charged each time it is normalized")
+    assert runner.calls == []

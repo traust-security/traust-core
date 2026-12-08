@@ -50,6 +50,7 @@ class SourceLimits:
     staged_files: int = 50_000
     staged_bytes: int = 256 << 20
     lint_nodes: int = 5_000_000
+    lint_text: int = 256 << 20
 
 
 class SourceBudgetError(ValidationError):
@@ -354,6 +355,8 @@ def _lint_rule(rule: Mapping[str, object], rule_id: str, budget: SourceBudget) -
         return [bound_issue]
     issues: dict[str, None] = {}
     message = rule.get("message")
+    if isinstance(message, str):
+        budget.charge("lint_text", len(message))
     if isinstance(message, str) and not message.strip():
         issues[f"{rule_id} has an empty message"] = None
     visited: set[int] = set()
@@ -385,6 +388,7 @@ def _lint_rule(rule: Mapping[str, object], rule_id: str, budget: SourceBudget) -
                     continue
                 key, value = next(iter(item.items()))
                 if key in _CLAUSE_LEAF_KEYS and isinstance(value, str):
+                    budget.charge("lint_text", len(value))
                     normalized = value if key in _REGEX_LEAF_KEYS else value.strip()
                     pair = (key, normalized)
                     if pair in seen:
@@ -514,8 +518,12 @@ OFFLINE_VALIDATE_DETAIL = (
     "offline validation (strict scan of an empty directory + local rule lints)"
 )
 _VALIDATE_CONFIG_CHUNK = 256
-# Well under argv limits (ARG_MAX is 256 KiB on older macOS), whatever the staged path length.
+# The whole command stays well under argv limits (ARG_MAX is 256 KiB on older macOS).
 _VALIDATE_ARGV_BYTES = 64 << 10
+_OFFLINE_SCAN_FLAGS = ("scan", "--strict", "--no-git-ignore", "--json", "--quiet")
+_PATH_MAX = 4096
+# Binary and empty target are reserved at PATH_MAX, so planning and execution batch alike.
+_VALIDATE_ARGV_RESERVE = sum(len(a) + 1 for a in (*_OFFLINE_SCAN_FLAGS, "--")) + 2 * (_PATH_MAX + 1)
 
 
 def _offline_validate_batches(root: Path, configs: Sequence[Path]) -> list[tuple[str, ...]]:
@@ -526,12 +534,15 @@ def _offline_validate_batches(root: Path, configs: Sequence[Path]) -> list[tuple
     if ordinary:
         targets.append(str(root / "ordinary"))
     targets.extend(str(config) for config in directories)
+    limit = _VALIDATE_ARGV_BYTES - _VALIDATE_ARGV_RESERVE
     batches: list[tuple[str, ...]] = []
     batch: list[str] = []
     size = 0
     for target in targets:
         cost = len(os.fsencode(target)) + len("--config") + 2
-        if batch and (len(batch) >= _VALIDATE_CONFIG_CHUNK or size + cost > _VALIDATE_ARGV_BYTES):
+        if cost > limit:
+            raise SourceBudgetError("staged rule path exceeds the offline scan argument budget")
+        if batch and (len(batch) >= _VALIDATE_CONFIG_CHUNK or size + cost > limit):
             batches.append(tuple(batch))
             batch, size = [], 0
         batch.append(target)
@@ -562,11 +573,7 @@ def _validate(
             for batch in batches:
                 argv = [
                     binary,
-                    "scan",
-                    "--strict",
-                    "--no-git-ignore",
-                    "--json",
-                    "--quiet",
+                    *_OFFLINE_SCAN_FLAGS,
                     *(arg for target in batch for arg in ("--config", target)),
                     "--",
                     str(empty),
@@ -590,7 +597,7 @@ def _validate(
             output = (result.stdout + result.stderr).decode(errors="replace")
             if result.returncode != 0 or _SKIPPABLE_ERRORS.search(output):
                 issues.append(f"native validate exited {result.returncode} or reported errors")
-    except NativeBudgetError:
+    except (NativeBudgetError, SourceBudgetError):
         raise
     except ModelValidationError:
         issues.append("offline strict scan returned invalid output")
