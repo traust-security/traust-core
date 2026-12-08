@@ -40,10 +40,10 @@ _FILE = {
 def request_report(
     request: ReportRequest, caller: Caller, services: CoreServices, response: Response
 ) -> Report:
-    """The last ready build of this report, format and scope (200), even while a newer one
-    builds; else the build queued or already in flight (202). A build that ends without a file
-    is a 409, not an eternal in-progress. `refresh` builds anew; two callers asking at once
-    share one build."""
+    """The last ready build of this report, format and scope whose file is still stored (200),
+    even while a newer one builds; else the build queued or already in flight (202). 409 only
+    when the answered order finished without a file. `refresh` builds anew; two callers asking
+    at once share one build."""
     report = services.reports.request(request, caller)
     if report.status is ReportStatus.FAILED:
         raise ConflictError(

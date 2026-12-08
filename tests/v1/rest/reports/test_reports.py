@@ -215,6 +215,40 @@ def test_a_build_whose_file_is_gone_is_rebuilt(
     assert again.json()["order_id"] != first["order_id"]
 
 
+def test_a_build_whose_bytes_were_pruned_is_rebuilt(context: Context, client: TestClient) -> None:
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    seed_critical(context)
+    first = request(client, context, report="findings-rollup").json()
+    build_next(context)
+    ready = client.get(f"/v1/reports/{first['order_id']}", headers=bearer(context)).json()
+    with SqlTraustUnitOfWork(context.database) as uow:
+        uri = uow.artifacts.get(ready["artifact_id"]).uri
+    context.object_store.delete(ObjectKey.parse(uri))
+
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 202 and again.json()["order_id"] != first["order_id"]
+
+
+def test_a_build_that_lost_its_manifest_joins_the_rebuild_in_flight(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.errors import NotFoundError
+
+    seed_critical(context)
+    request(client, context, report="findings-rollup")
+    build_next(context)
+    rebuild = request(client, context, report="findings-rollup", refresh=True).json()
+    services = context.services()
+
+    def pruned(*_: object, **__: object) -> None:
+        raise NotFoundError("run manifest")
+
+    monkeypatch.setattr(type(services.ops), "manifests_of", pruned)
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 202 and again.json()["order_id"] == rebuild["order_id"]
+
+
 def test_a_rebuild_in_flight_still_answers_with_the_last_ready_build(
     context: Context, client: TestClient
 ) -> None:
