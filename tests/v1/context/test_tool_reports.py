@@ -692,10 +692,33 @@ def test_an_explicit_keep_env_that_lists_the_osv_cache_env_forwards_it(
     assert sbom["provenance"]["status"] == "complete"
 
 
-def test_the_air_gapped_help_names_the_keep_env_entries_a_restricted_policy_needs() -> None:
-    assert "process.keep_env" in reports.OSV_AIR_GAPPED_HELP
-    for name in reports.OSV_SCANNER_KEEP_ENV:
-        assert name in reports.OSV_AIR_GAPPED_HELP
+def test_a_restricted_keep_env_without_the_cache_env_fails_naming_the_entries_it_needs(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", str(tmp_path / "osv-db"))
+    fake(
+        bindir,
+        "osv-scanner",
+        "import os\n"
+        "if args == ['--version']:\n"
+        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
+        "if 'OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY' not in os.environ:\n"
+        "    print('Error: unable to load db', file=sys.stderr); sys.exit(127)\n"
+        "print(json.dumps({'results': []}))\n",
+    )
+    ctx = Context(
+        Config(home=tmp_path / "store", process=ProcessConfig(keep_env=("PATH", "HOME"))),
+        clock=FixedClock(NOW),
+    )
+    ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
+    for body in (
+        reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60),
+        reports.osv_sbom_report(ctx, syft(tmp_path), scanner="osv-scanner", timeout=60),
+    ):
+        assert body["provenance"]["status"] == "failed" and body["candidates"] == []
+        detail = body["provenance"]["failure"]["detail"]
+        assert "process.keep_env" in detail
+        assert all(name in detail for name in reports.OSV_SCANNER_KEEP_ENV)
 
 
 def syft(tmp_path: Path) -> Path:
