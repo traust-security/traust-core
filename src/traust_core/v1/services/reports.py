@@ -100,12 +100,12 @@ class ReportService:
         seen: UUID | None = None
         if stored is not None:
             assert stored.id is not None
+            self._restore(stored, payload)  # status and download read it, as the worker does
             if not request.refresh:
                 # outside the input's lock: store reads never hold its other callers back
                 last, built, seen = self._last_ready(stored.id)
                 if last is not None:
                     return self._report(last, document, built)
-            self._restore(stored, payload)
         with self._uow as uow:
             # one request at a time per input: two callers share one build, never race two
             self._log.serialize_imported(f"{INPUT_KIND}:{digest}")
@@ -152,12 +152,13 @@ class ReportService:
                 return order, built, newest
         return None, None, newest
 
-    def _restore(self, stored: Artifact, payload: bytes) -> None:
-        """Put back an input whose bytes were pruned: the worker builds from them."""
+    def _restore(self, stored: Artifact, body: bytes) -> None:
+        """Put back bytes a prune removed from a row's own key; a key that holds bytes is never
+        overwritten."""
         key = ObjectKey.parse(stored.uri)
         if not self._objects.exists(key):
-            log.warning("report input %s lost its bytes; restored from the request", stored.id)
-            self._objects.put(key, payload)
+            log.warning("%s %s lost its bytes; restored", stored.kind, stored.id)
+            self._objects.put(key, body)
 
     def get(self, order_id: UUID) -> Report:
         """One build: its request, its status, and its file once ready."""
@@ -205,12 +206,12 @@ class ReportService:
         body = rendered.body.encode()
         digest = sha256_hex(body)
         name = f"{rendered.stem}.{document.format.suffix}"
-        # the same bytes are one row: write them where it points, which a prune may have emptied
-        known = self._log.imported(digest)
-        uri = f"reports/{order.id}/{name}" if known is None else known.uri
-        ref = self._objects.put(ObjectKey.parse(uri), body)
-        if known is not None:
+        # the same bytes are one row: refill its key if a prune emptied it
+        if (known := self._log.imported(digest)) is not None:
+            self._restore(known, body)
             return known
+        # keyed by digest: a retried order's other render never shares a key with this one
+        ref = self._objects.put(ObjectKey.parse(f"reports/{digest}/{name}"), body)
         with self._uow as uow:
             built = self._log.keep_imported(
                 Artifact(digest=digest, kind=FILE_KIND, uri=str(ref.key))

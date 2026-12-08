@@ -393,3 +393,45 @@ def test_a_ready_build_answers_without_taking_the_inputs_lock(
 def test_the_request_door_answers_200_or_202_never_409(client: TestClient) -> None:
     responses = client.get("/openapi.json").json()["paths"]["/v1/reports"]["post"]["responses"]
     assert "409" not in responses and {"200", "202"} <= set(responses)
+
+
+def test_a_ready_build_whose_input_was_pruned_still_reads(
+    context: Context, client: TestClient
+) -> None:
+    seed_critical(context)
+    first = request(client, context, report="findings-rollup").json()
+    build_next(context)
+    (key,) = list(context.object_store.list("reports/inputs/"))
+    context.object_store.delete(key)
+
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 200 and again.json()["order_id"] == first["order_id"]
+    status = client.get(f"/v1/reports/{first['order_id']}", headers=bearer(context))
+    assert status.status_code == 200 and status.json()["status"] == "ready"
+    file = client.get(f"/v1/reports/{first['order_id']}/file", headers=bearer(context))
+    assert file.status_code == 200
+
+
+def test_a_rebuild_never_overwrites_another_renders_file(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    queued = request(client, context, report="findings-rollup").json()
+    services = context.services()
+    order = services.ops.get(queued["order_id"])
+
+    def render(text: str) -> None:
+        rendered = SimpleNamespace(body=text, stem="findings-rollup")
+        monkeypatch.setattr(type(services.insight), "render", lambda *_: rendered)
+
+    render("one")
+    services.reports.build(order)  # a lease lost before completion: its file stays recorded
+    render("two")
+    retry = services.reports.build(order)
+    render("one")
+    services.reports.build(order)
+
+    assert context.object_store.read(ObjectKey.parse(retry.uri), retry.digest) == b"two"
