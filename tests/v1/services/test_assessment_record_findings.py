@@ -970,10 +970,11 @@ def test_a_gapped_row_that_binds_nothing_leaves_every_finding_incomplete(
     monkeypatch.setattr(FindingIntake, "row_candidates", moved)
     with caplog.at_level(logging.WARNING, logger=decisions.__name__):
         assert list(_prepared(context, assessment).values()) == [None]
-    # the withheld evidence is diagnosable: one warning for the artifact, counts only
-    [warning] = [r for r in caplog.records if r.name == decisions.__name__]
-    assert (warning.unattributed, warning.ambiguous) == (1, 0)  # type: ignore[attr-defined]
-    assert "GHSA-m425-mq94-257g" not in logging.Formatter().format(warning)
+    # the withheld evidence is diagnosable in the deployed JSON logs: why and how many, never
+    # the rows' text
+    [warning] = [_deployed_json(r) for r in caplog.records if r.name == decisions.__name__]
+    assert (warning["reason"], warning["count"]) == ("unattributed", 1)
+    assert "GHSA-m425-mq94-257g" not in json.dumps(warning)
 
 
 def test_an_ungapped_row_that_binds_two_findings_hides_no_gap(
@@ -1038,5 +1039,16 @@ def test_a_gapped_row_binding_two_findings_is_logged_once_per_artifact(
     with caplog.at_level(logging.WARNING, logger=decisions.__name__):
         [evidence] = list(_prepared(context, assessment).values())
     assert evidence is None  # its only gapped row can't be attributed
-    [warning] = [r for r in caplog.records if r.name == decisions.__name__]
-    assert (warning.unattributed, warning.ambiguous) == (0, 1)  # type: ignore[attr-defined]
+    [warning] = [_deployed_json(r) for r in caplog.records if r.name == decisions.__name__]
+    assert (warning["reason"], warning["count"]) == ("ambiguous", 1)
+
+
+def _deployed_json(record: Any) -> dict[str, Any]:
+    """The record as Core's deployed JSON formatter writes it: only its allowlisted fields."""
+    import logging
+
+    from traust_core.v1.context.logging import _CorrelationFilter, _SafeFormatter
+
+    copy = logging.makeLogRecord(record.__dict__)
+    _CorrelationFilter().filter(copy)
+    return json.loads(_SafeFormatter("json").format(copy))

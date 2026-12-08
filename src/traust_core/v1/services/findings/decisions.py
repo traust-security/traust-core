@@ -624,21 +624,19 @@ class FindingDecisions:
                 else:
                     anyones = True  # gapped or unreadable, and binding none
                     unattributed += row is not None
-            if unattributed or ambiguous:
-                # an unreadable row has its own warning; counts only, never the rows' text
-                log.warning(
-                    "assessment %s: artifact %s has %d gapped row(s) binding no finding and %d "
-                    "binding several: their findings' evidence is incomplete",
-                    assessment.id,
-                    artifact.id,
-                    unattributed,
-                    ambiguous,
-                    extra={
-                        "count": unattributed + ambiguous,
-                        "unattributed": unattributed,
-                        "ambiguous": ambiguous,
-                    },
-                )
+            for reason, count in (("unattributed", unattributed), ("ambiguous", ambiguous)):
+                if count:
+                    # in fields the deployed formatter keeps (reason, count), never the rows'
+                    # text; an unreadable row has its own warning
+                    log.warning(
+                        "assessment %s: artifact %s has %d gapped row(s) binding %s: their "
+                        "findings' evidence is incomplete",
+                        assessment.id,
+                        artifact.id,
+                        count,
+                        "no finding" if reason == "unattributed" else "several findings",
+                        extra={"reason": reason, "count": count},
+                    )
         return {
             f: tuple(rows)
             for f, rows in stated.items()
