@@ -709,38 +709,6 @@ def test_an_explicit_keep_env_that_lists_the_osv_cache_env_forwards_it(
     assert sbom["provenance"]["status"] == "complete"
 
 
-def test_a_restricted_keep_env_without_the_cache_env_fails_naming_the_entries_it_needs(
-    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", str(tmp_path / "osv-db"))
-    fake(
-        bindir,
-        "osv-scanner",
-        "import os\n"
-        "if args == ['--version']:\n"
-        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
-        "if 'OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY' not in os.environ:\n"
-        "    print('Error: unable to load db: cache-env-not-forwarded', file=sys.stderr)\n"
-        "    sys.exit(127)\n"
-        "print(json.dumps({'results': []}))\n",
-    )
-    ctx = Context(
-        Config(home=tmp_path / "store", process=ProcessConfig(keep_env=("PATH", "HOME"))),
-        clock=FixedClock(NOW),
-    )
-    ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
-    for body in (
-        reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60),
-        reports.osv_sbom_report(ctx, syft(tmp_path), scanner="osv-scanner", timeout=60),
-    ):
-        assert body["provenance"]["status"] == "failed" and body["candidates"] == []
-        detail = body["provenance"]["failure"]["detail"]
-        # the fake's own exit-127 path, taken only when the cache variable was stripped
-        assert "(exit 127):" in detail and "cache-env-not-forwarded" in detail
-        assert "process.keep_env" in detail
-        assert all(name in detail for name in reports.OSV_SCANNER_KEEP_ENV)
-
-
 def syft(tmp_path: Path) -> Path:
     path = tmp_path / "img.syft.json"
     path.write_text(
@@ -815,32 +783,53 @@ def test_osv_sbom_offline_forwards_local_db_cache_env(
     assert body["candidates"] == []
 
 
-def test_an_explicit_keep_env_is_the_whole_policy_so_the_osv_cache_env_is_not_forwarded(
-    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("selector", reports.osv_cache_selectors())
+def test_an_explicit_keep_env_dropping_the_hosts_cache_selector_never_scans_another_database(
+    tmp_path: Path, bindir: Path, monkeypatch: pytest.MonkeyPatch, selector: str
 ) -> None:
-    monkeypatch.setenv("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", str(tmp_path / "osv-db"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+    selectors = reports.osv_cache_selectors()
+    for earlier in selectors[: selectors.index(selector)]:
+        monkeypatch.delenv(earlier, raising=False)
+    value = str(tmp_path / "private-cache-marker")
+    monkeypatch.setenv(selector, value)
+    launched = tmp_path / "launched"
+    # launched without the selector, osv-scanner answers from its fallback cache: clean-looking
     fake(
         bindir,
         "osv-scanner",
-        "import os\n"
-        "if args == ['--version']:\n"
-        "    print('osv-scanner version: 2.7.0'); sys.exit(0)\n"
-        "leaked = [k for k in ('OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY', 'XDG_CACHE_HOME')"
-        " if k in os.environ]\n"
-        "if leaked:\n"
-        "    print('Error: forwarded ' + ','.join(leaked), file=sys.stderr); sys.exit(127)\n"
-        "print(json.dumps({'results': []}))\n",
+        f"open({str(launched)!r}, 'w').close()\n" + "print(json.dumps({'results': []}))\n",
     )
+    kept = tuple(name for name in ("PATH", "HOME") if name != selector)
     ctx = Context(
-        Config(home=tmp_path / "store", process=ProcessConfig(keep_env=("PATH", "HOME"))),
+        Config(home=tmp_path / "store", process=ProcessConfig(keep_env=kept)),
         clock=FixedClock(NOW),
     )
     ctx.register_toolchain(FIXTURES / "external-tools.yaml", FIXTURES / "safe-exec-profiles.yaml")
-    body = reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60)
-    assert body["provenance"]["status"] == "complete"
-    sbom = reports.osv_sbom_report(ctx, syft(tmp_path), scanner="osv-scanner", timeout=60)
-    assert sbom["provenance"]["status"] == "complete"
+    for body in (
+        reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60),
+        reports.osv_sbom_report(ctx, syft(tmp_path), scanner="osv-scanner", timeout=60),
+    ):
+        prov = body["provenance"]
+        assert prov["status"] == "failed" and body["candidates"] == []
+        assert prov["failure"]["status"] == "error"
+        assert f"process.keep_env leaves out {selector}" in prov["failure"]["detail"]
+        assert value not in json.dumps(body)
+    assert not launched.exists()
+    online = reports.osv_report(ctx, tmp_path, scanner="osv-scanner", timeout=60, freeze=False)
+    assert online["provenance"]["status"] == "complete" and launched.exists()
+
+
+@pytest.mark.parametrize(
+    ("platform", "selectors"),
+    [
+        ("linux", ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME", "HOME")),
+        ("darwin", ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "HOME")),
+    ],
+)
+def test_the_cache_selectors_follow_osv_scanners_own_order(
+    platform: str, selectors: tuple[str, ...]
+) -> None:
+    assert reports.osv_cache_selectors(platform) == selectors
 
 
 @pytest.mark.parametrize("scanner", ["osv-scanner", None])

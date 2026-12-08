@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -272,6 +273,8 @@ def osv_report(
     when `scanner` names its binary (`freeze` adds `--offline`)."""
     if scanner is None:
         return osv.scan_api(repo, osv_lookup(ctx), ctx.clock, resolver=ctx.deps_dev)
+    if freeze and (hidden := _hidden_cache(ctx)) is not None:
+        return _failed_body(hidden)
     process = _runner(ctx, (scanner,), timeout, extra_keep_env=OSV_SCANNER_KEEP_ENV)
 
     def run() -> Doc:
@@ -334,8 +337,10 @@ def osv_sbom_report(
             }
 
         # decided first: a missing or failing scanner never hides the missing versions
-        gap = osv_sbom.unversioned_gap(len(packages), stats["skipped_unversioned"])
-        body = _failed_body(gap) if gap is not None else _offline(scanner, run)
+        failure = osv_sbom.unversioned_gap(
+            len(packages), stats["skipped_unversioned"]
+        ) or _hidden_cache(ctx)
+        body = _failed_body(failure) if failure is not None else _offline(scanner, run)
         osv_sbom.with_stats(body["provenance"], stats, doc)
     if grype is not None:
         grype_doc = dict(grype)
@@ -395,6 +400,29 @@ def _offline(scanner: str, run: Callable[[], Doc]) -> Doc:
         return _failed_body(_error(f"{e.__cause__} — {OSV_AIR_GAPPED_HELP}"))
     except RuntimeError as e:
         return _failed_body(_error(f"{e} — {OSV_AIR_GAPPED_HELP}"))
+
+
+def osv_cache_selectors(platform: str = sys.platform) -> tuple[str, ...]:
+    """What locates osv-scanner's offline database, in its order: its own variable, then Go's
+    os.UserCacheDir (XDG_CACHE_HOME, which macOS ignores, then HOME)."""
+    xdg = () if platform == "darwin" else ("XDG_CACHE_HOME",)
+    return ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", *xdg, "HOME")
+
+
+def _hidden_cache(ctx: Context) -> RunFailure | None:
+    """The host's cache selector when an explicit process.keep_env drops it: osv-scanner would
+    fall back to another cache and a database nobody chose, so the scan never runs."""
+    process = ctx.config.process
+    if "keep_env" not in process.model_fields_set:
+        return None
+    selector = next((name for name in osv_cache_selectors() if os.environ.get(name)), None)
+    if selector is None or selector in process.keep_env:
+        return None
+    return _error(
+        f"process.keep_env leaves out {selector}, which locates osv-scanner's offline database "
+        "on this host: without it osv-scanner would read another database, so the scan did not "
+        f"run; list {selector} in process.keep_env"
+    )
 
 
 def _error(detail: str) -> RunFailure:
