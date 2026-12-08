@@ -897,6 +897,11 @@ class Context:
         # else: a configured empty database is its deployment's, never bootstrapped
         return engine
 
+    def pending_data_migrations(self) -> list[data_migrations.DataMigration]:
+        """The data-channel entries this store has not run, read without touching the
+        schema: what its deployment applies before an open accepts it."""
+        return data_migrations.pending(self._planable_store_engine())
+
     def pending_db_upgrades(self) -> list[contracts.Upgrade]:
         """The db-contract upgrades this store has not run, planned not applied:
         names, hashes and declared destructive reasons. Touches no schema -

@@ -129,9 +129,11 @@ class RunOrderRepository(MutableRecordRepository[RunOrder], Protocol):
         """The order running a work item, if any (remediate_finding orders name theirs)."""
         ...
 
-    def latest_with_input(self, asset: str, input_artifact_id: UUID) -> RunOrder | None:
-        """The asset's newest order for exactly this input document: identical inputs are
-        one artifact, so this is the last run of the same request."""
+    def latest_with_input(
+        self, asset: str, input_artifact_id: UUID, states: Collection[OrderState] = ()
+    ) -> RunOrder | None:
+        """The asset's newest order for exactly this input document (in `states`, when
+        given): identical inputs are one artifact, so this is the last run of the same request."""
         ...
 
     def scheduling_orders(self, work_item_ids: Collection[UUID]) -> dict[UUID, RunOrder]:
@@ -199,14 +201,14 @@ class SqlRunOrderRepository(SqlMutableRepository[RunOrder]):
     spec = RUN_ORDER
     record = RunOrder
 
-    def latest_with_input(self, asset: str, input_artifact_id: UUID) -> RunOrder | None:
+    def latest_with_input(
+        self, asset: str, input_artifact_id: UUID, states: Collection[OrderState] = ()
+    ) -> RunOrder | None:
         c = self.table.c
-        stmt = (
-            self._select()
-            .where(c.input_artifact_id == input_artifact_id, c.asset == asset)
-            .order_by(c.created_at.desc(), c.id.desc())
-            .limit(1)
-        )
+        where = [c.input_artifact_id == input_artifact_id, c.asset == asset]
+        if states:
+            where.append(c.state.in_(list(states)))
+        stmt = self._select().where(*where).order_by(c.created_at.desc(), c.id.desc()).limit(1)
         row = self._execute(f"latest {asset} for input", stmt).mappings().one_or_none()
         return None if row is None else self._to_record(row)
 

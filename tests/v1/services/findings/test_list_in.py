@@ -22,6 +22,7 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.services.findings.test_reads import service
 from tests.v1.services.findings.test_rollups import Repo, new_repo
+from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.common import PageRequest
 from traust_core.v1.models.findings import (
     Finding,
@@ -431,6 +432,33 @@ def test_the_open_severity_windows_page_equals_the_folds_page(
         view.finding.id for view in findings.list_in(filter, PageRequest(limit=10), window).items
     ]
     assert served == fold_page(findings, filter, window, 10)
+
+
+def test_an_estate_window_equals_the_same_call_naming_every_repository(
+    engine: Engine,
+) -> None:
+    left, right, _made = scored_estate(engine)
+    findings = service(engine)
+    cuts = {"exposure": "open", "severity": ("critical",)}
+    estate = FindingSetFilter(repository_ids=None, **cuts)
+    named = set_of(left, right).model_copy(update=cuts)
+    window = FindingWindow(column="cvss", direction="desc")
+    assert [
+        v.finding.id for v in findings.list_in(estate, PageRequest(limit=10), window).items
+    ] == [v.finding.id for v in findings.list_in(named, PageRequest(limit=10), window).items]
+
+
+def test_an_estate_scope_is_refused_outside_the_stamped_window(engine: Engine) -> None:
+    new_repo(engine)
+    findings = service(engine)
+    with pytest.raises(ValidationError):
+        findings.list_in(FindingSetFilter(repository_ids=None), PageRequest(limit=10))
+    with pytest.raises(ValidationError):
+        findings.list_in(
+            FindingSetFilter(repository_ids=None, as_of=datetime(2026, 1, 1)),
+            PageRequest(limit=10),
+            FindingWindow(column="cvss"),
+        )
 
 
 def test_the_stamped_windows_id_selection_is_one_statement_whatever_the_scope(
