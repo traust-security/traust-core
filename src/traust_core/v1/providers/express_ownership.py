@@ -1361,13 +1361,16 @@ class _Walk:
             elif n.type in ("for_in_statement",):
                 for name in bound_names(src, n.child_by_field_name("left")):
                     bindings[name] = bindings.get(name, 0) + 2  # rebound on every pass
-            elif n.type in _FUNCTION_VALUES or n.type in (
-                "function_declaration",
-                "method_definition",
-            ):
-                if n != self.fn:
-                    for name in {x for q in param_patterns(n) for x in bound_names(src, q)}:
-                        bindings[name] = bindings.get(name, 0) + 2  # shadowed in a closure
+            elif (
+                n.type in _FUNCTION_VALUES
+                or n.type
+                in (
+                    "function_declaration",
+                    "method_definition",
+                )
+            ) and n != self.fn:
+                for name in {x for q in param_patterns(n) for x in bound_names(src, q)}:
+                    bindings[name] = bindings.get(name, 0) + 2  # shadowed in a closure
         for w in list(written):
             head, _, rest = w.partition(".")
             if head in aliases:

@@ -337,9 +337,11 @@ class Scanner:
                         name,
                         f"grants {sorted(esc)} on {resources or groups}",
                     )
-        elif kind in ("RoleBinding", "ClusterRoleBinding"):
-            if _get(doc, "roleRef", "name") == "cluster-admin":
-                self.hit("KHS-R02", rel, _line(doc), kind, name, "roleRef: cluster-admin")
+        elif (
+            kind in ("RoleBinding", "ClusterRoleBinding")
+            and _get(doc, "roleRef", "name") == "cluster-admin"
+        ):
+            self.hit("KHS-R02", rel, _line(doc), kind, name, "roleRef: cluster-admin")
 
     def scan_network_policy(
         self, doc: dict[str, Any], rel: str, name: str, kind: str = "NetworkPolicy"

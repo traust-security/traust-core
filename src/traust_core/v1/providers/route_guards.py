@@ -1877,10 +1877,14 @@ class _FastApi:
                 if isinstance(base, ast.Name) and _MUTATORS.match(n.func.attr):
                     written.add(base.id)
                     value = n
-            elif isinstance(n, ast.Call) and _dotted(n.func) in ("setattr", "object.__setattr__"):
-                if n.args and isinstance(n.args[0], ast.Name):
-                    written.add(n.args[0].id)
-                    value = n
+            elif (
+                isinstance(n, ast.Call)
+                and _dotted(n.func) in ("setattr", "object.__setattr__")
+                and n.args
+                and isinstance(n.args[0], ast.Name)
+            ):
+                written.add(n.args[0].id)
+                value = n
             if written and names_in(value) - written & untrusted:
                 untrust(written)
             elif written and names_in(value) - written - trusted:
