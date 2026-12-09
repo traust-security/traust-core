@@ -22,6 +22,15 @@ from traust_core.v1.services.retention import ArtifactRetention, Pruned, Sweep
 REGISTRY = Path(__file__).parents[2] / "fixtures" / "operations" / "model-registry.yaml"
 
 
+# A store from before 0009 carries neither the role column nor 0010's triggers on it.
+_BEFORE_ROLE = (
+    "DROP TRIGGER artifact_role_report_insert",
+    "DROP TRIGGER artifact_role_report_update",
+    "DROP TRIGGER artifact_reject_rowid_update",
+    "ALTER TABLE artifact DROP COLUMN role",
+)
+
+
 def test_traust_server_serves_the_configured_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -329,7 +338,8 @@ def test_db_upgrade_pre_channel_destructive_remainder_needs_acknowledgement(
     config = local(tmp_path)
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:  # the store before 0009, not even the channel
-        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        for statement in _BEFORE_ROLE:
+            connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
         connection.exec_driver_sql("DELETE FROM core_upgrade")
     engine.dispose()
@@ -360,7 +370,7 @@ def test_db_upgrade_pre_channel_destructive_remainder_needs_acknowledgement(
 
     code, out = run(["--config", str(config), "db", "upgrade", "--apply", "--allow-destructive"])
     assert code == 0
-    assert "applied 1 upgrade(s)" in out
+    assert "applied 2 upgrade(s)" in out
     assert "0009_artifact_role" in out
     probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
     assert "role" in {c["name"] for c in probe.get_columns("artifact")}
