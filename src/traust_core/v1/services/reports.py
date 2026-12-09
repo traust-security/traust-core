@@ -147,9 +147,11 @@ class ReportService:
         newest build's id however it ended."""
         builds = self._ops.list_with_input(REPORT_ASSET, input_id, _BUILT, _SERVABLE)
         newest = builds[0].id if builds else None
-        files = self._files(builds)
         stored: dict[str, bool] = {}  # rebuilds reuse one file's row: each key is checked once
-        for order in builds:
+        if builds and (built := self._built(builds[0], None, stored)) is not None:
+            return builds[0], built, newest  # the cache hit reads one manifest
+        files = self._files(builds[1:])
+        for order in builds[1:]:
             if (built := self._built(order, files, stored)) is not None:
                 return order, built, newest
         return None, None, newest
@@ -210,15 +212,14 @@ class ReportService:
         name = f"{rendered.stem}.{document.format.suffix}"
         # the same bytes are one row: refill its key if a prune emptied it
         if (known := self._log.imported(digest)) is not None:
-            key = ObjectKey.parse(known.uri)
-            if self._shared(known, digest):
-                if not self._objects.exists(key):
-                    raise IntegrityError(
-                        f"report {digest}: its key {key} is shared by a retried order's renders"
-                    )
-            else:
+            with self._uow as uow:
+                # restores of one key never race: a retried order's renders can share a key
+                # from before digest keys, and the one that lands first keeps it
+                self._log.serialize_imported(f"{FILE_KIND}-key:{known.uri}")
                 self._restore(known, body)
-            self._objects.read(key, digest)  # the uri locates the bytes, the digest proves them
+                # the uri locates the bytes, the digest proves them
+                self._objects.read(ObjectKey.parse(known.uri), digest)
+                uow.commit()
             return known
         # keyed by digest: a retried order's other render never shares a key with this one
         ref = self._objects.put(ObjectKey.parse(f"reports/{digest}/{name}"), body)
@@ -228,17 +229,6 @@ class ReportService:
             )
             uow.commit()
         return built  # the worker records it as the order's output, in its run manifest
-
-    def _shared(self, known: Artifact, digest: str) -> bool:
-        """An order-keyed file from before digest keys whose order ran more than once: that
-        order's renders can share the key, so it is never written, only read."""
-        prefix, _, rest = known.uri.partition("/")
-        if prefix != "reports" or rest.startswith(f"{digest}/"):
-            return False
-        try:
-            return (self._ops.get(UUID(rest.split("/")[0])).lease_generation or 0) > 1
-        except (ValueError, NotFoundError):
-            return True
 
     def _built(
         self,

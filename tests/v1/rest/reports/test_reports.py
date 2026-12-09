@@ -506,7 +506,30 @@ def test_a_request_reads_its_builds_manifests_in_one_batch(
     again = request(client, context, report="findings-rollup")
 
     assert again.status_code == 202
-    assert len(read) == 1  # five builds, one batched manifest read, not one per build
+    # the newest first, then the other four in one batch: never one read per build
+    assert [len(orders) for orders in read] == [1, 4]  # type: ignore[arg-type]
+
+
+def test_a_cache_hit_reads_only_the_newest_builds_manifest(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_critical(context)
+    for refresh in (False, True, True, True, True):
+        request(client, context, report="findings-rollup", refresh=refresh)
+        build_next(context)
+    services = context.services()
+    real = type(services.ops).manifests_of
+    read: list[object] = []
+
+    def counted(self: object, orders: object) -> object:
+        read.append(orders)
+        return real(self, orders)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(type(services.ops), "manifests_of", counted)
+    again = request(client, context, report="findings-rollup")
+
+    assert again.status_code == 200
+    assert [len(orders) for orders in read] == [1]  # type: ignore[arg-type]
 
 
 def test_an_intact_build_behind_three_newer_lost_files_still_answers(
@@ -548,7 +571,7 @@ def test_a_rebuild_whose_digest_keyed_file_was_tampered_with_fails(
         services.reports.build(order)
 
 
-def test_a_retried_orders_shared_key_is_never_written(
+def test_a_pruned_shared_key_is_rebuilt_by_the_render_that_lands_first(
     context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from types import SimpleNamespace
@@ -561,18 +584,23 @@ def test_a_retried_orders_shared_key_is_never_written(
     queued = request(client, context, report="findings-rollup").json()
     services = context.services()
     order = services.ops.get(queued["order_id"])
-    legacy = f"reports/{order.id}/findings-rollup.md"
-    with SqlTraustUnitOfWork(context.database) as uow:  # its key, emptied by a prune
-        uow.artifacts.get_or_add(Artifact(digest=sha256_hex(b"one"), kind="report", uri=legacy))
+    legacy = f"reports/{order.id}/findings-rollup.md"  # one order's two renders, one key, pruned
+    with SqlTraustUnitOfWork(context.database) as uow:
+        for body in (b"one", b"two"):
+            uow.artifacts.get_or_add(Artifact(digest=sha256_hex(body), kind="report", uri=legacy))
         uow.commit()
-    retried = order.model_copy(update={"lease_generation": 2})  # claimed twice: two renders
-    monkeypatch.setattr(type(services.ops), "get", lambda self, order_id: retried)
-    rendered = SimpleNamespace(body="one", stem="findings-rollup")
-    monkeypatch.setattr(type(services.insight), "render", lambda *_: rendered)
 
-    with pytest.raises(IntegrityError, match="shared"):
+    def render(text: str) -> None:
+        rendered = SimpleNamespace(body=text, stem="findings-rollup")
+        monkeypatch.setattr(type(services.insight), "render", lambda *_: rendered)
+
+    render("one")
+    rebuilt = services.reports.build(order)  # still rebuildable after the prune
+    assert context.object_store.read(ObjectKey.parse(legacy), rebuilt.digest) == b"one"
+    render("two")
+    with pytest.raises(IntegrityError):  # the key is taken: never overwritten
         services.reports.build(order)
-    assert not context.object_store.exists(ObjectKey.parse(legacy))  # never raced into
+    assert context.object_store.read(ObjectKey.parse(legacy), rebuilt.digest) == b"one"
 
 
 def test_a_build_that_cannot_publish_its_file_fails_as_write_rejected(
