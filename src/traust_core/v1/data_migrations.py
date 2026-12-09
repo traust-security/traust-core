@@ -45,7 +45,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from traust_core.v1 import contracts
-from traust_core.v1.errors import ConfigError
+from traust_core.v1.errors import ConfigError, StoreRefused
 from traust_core.v1.repositories.sql import Dialect, on_driver_connection
 
 if TYPE_CHECKING:
@@ -196,7 +196,7 @@ def run_data_channel(engine: Engine, *, local: bool, cvss: AdvisoryCvssReader | 
             names,
             extra={"operation": "store.bootstrap", "outcome": "refused_pending_data"},
         )
-        raise ConfigError(
+        raise StoreRefused(
             f"the database is behind the data channel ({len(waiting)} pending: {names}): "
             "a configured database's data migrations are its deployment's - apply them "
             "with `traust-server db upgrade --apply` (Context.apply_data_migrations()) "
@@ -292,7 +292,8 @@ def _one_runner(engine: Engine) -> Iterator[None]:
                 )
                 conn.commit()
             except Exception as error:
-                # the broken connection's close releases the lock; the run's own outcome stands
+                # end the session, never pool it holding the lock; the stamped entries stand
+                conn.invalidate()
                 log.warning("data channel: runner lock release failed (%s)", type(error).__name__)
 
 
@@ -505,7 +506,7 @@ def run_channel(engine: Engine, *, local: bool) -> list[contracts.Upgrade]:
                 "count": len(pending),
             },
         )
-        raise ConfigError(
+        raise StoreRefused(
             f"the database is behind the db contract ({len(pending)} upgrade(s) pending: "
             f"{upgrade_plan(pending)}): a configured database's upgrades are its "
             "deployment's - plan them with Context.pending_db_upgrades(), apply with "

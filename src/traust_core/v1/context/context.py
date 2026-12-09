@@ -56,6 +56,7 @@ from traust_core.v1.errors import (
     ConfigError,
     DocumentError,
     NotFoundError,
+    StoreRefused,
     ValidationError,
 )
 from traust_core.v1.models.artifacts import (
@@ -899,7 +900,7 @@ class Context:
                     "deployment brings it on, not this open",
                     extra={"operation": "store.bootstrap", "outcome": "refused_off_channel"},
                 )
-                raise ConfigError(
+                raise StoreRefused(
                     "the database predates the upgrade channel: bring it on with "
                     "`traust-server db upgrade --apply` (it is verified and brought "
                     "on - what it carries stamped, the rest applied), or "

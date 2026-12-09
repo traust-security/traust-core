@@ -323,6 +323,9 @@ class _LockConnection:
     def commit(self) -> None:
         return None
 
+    def invalidate(self) -> None:
+        self.invalidated = True
+
 
 def _postgres_like(failing: str) -> sa.Engine:
     from types import SimpleNamespace
@@ -348,3 +351,10 @@ def test_a_failed_lock_release_never_hides_the_entrys_own_failure() -> None:
         data_migrations._one_runner(_postgres_like("pg_advisory_unlock(")),
     ):
         raise data_migrations.DataMigrationError("data migration 9005_entry failed (Error)")
+
+
+def test_a_failed_lock_release_ends_the_session_instead_of_pooling_the_lock() -> None:
+    engine = _postgres_like("pg_advisory_unlock(")
+    with data_migrations._one_runner(engine):
+        pass
+    assert getattr(engine.connect(), "invalidated", False)  # its close releases the lock

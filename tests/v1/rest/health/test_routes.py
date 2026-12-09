@@ -244,3 +244,21 @@ def test_readyz_logs_a_configured_store_that_refuses_to_open_without_a_traceback
     assert ours and not [r for r in ours if r.exc_info]  # a refusal names itself, no traceback
     refusals = [r for r in ours if "refused to open" in r.getMessage()]
     assert refusals and all(r.levelname == "DEBUG" for r in refusals)  # the open warned already
+
+
+def test_readyz_warns_with_a_setup_error_nothing_has_logged(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from traust_core.v1.errors import ConfigError
+
+    def unconfigured(self: object) -> None:
+        raise ConfigError("database.url names TRAUST_DB_PASSWORD, which is not set")
+
+    monkeypatch.setattr(Context, "database", property(unconfigured))
+    with caplog.at_level("WARNING", logger="traust_core.v1.rest.health.routes"):
+        response = client.get("/v1/readyz")
+
+    assert response.status_code == 503
+    warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("TRAUST_DB_PASSWORD" in message for message in warned)
+    assert not [r for r in caplog.records if r.exc_info]
