@@ -536,6 +536,9 @@ def test_route_guards_resolves_handlers_through_the_symbol_index(
         CodeFactKind.SYMBOL,
         symbol("handleJobs", "h.go", "variable"),
         symbol("handleCallback", "h.go", "function"),
+        # a ctags record for the same name, emitted after the first but sorting before it —
+        # the provider's emission order decides, a line-order sort would flip the selection
+        symbol("handleCallback", "aaa.go", "func"),
         symbol("handleCallback", "other.go", "func"),
     )
     service = CodeFactsService(

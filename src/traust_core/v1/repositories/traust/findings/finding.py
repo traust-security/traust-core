@@ -72,7 +72,7 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
     ) -> list[Finding]: ...
     def window_ids_for_repositories(
         self,
-        repository_ids: Collection[UUID],
+        repository_ids: Collection[UUID] | None,
         column: FindingSort,
         direction: SortDirection,
         limit: int,
@@ -81,7 +81,8 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         severities: Sequence[str] | None = None,
     ) -> list[UUID]:
         """The first `limit` finding ids under the stamped columns' window order — severity
-        rank or CVSS with its unscored placement, the finding id breaking ties."""
+        rank or CVSS with its unscored placement, the finding id breaking ties. `None` is
+        the whole estate: no repository cut."""
         ...
 
     def list_for_advisory(self, advisory_id: UUID) -> list[Finding]: ...
@@ -261,7 +262,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
 
     def window_ids_for_repositories(
         self,
-        repository_ids: Collection[UUID],
+        repository_ids: Collection[UUID] | None,
         column: FindingSort,
         direction: SortDirection,
         limit: int,
@@ -279,9 +280,9 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
             schema=self.table.schema,
         )
         c = current.c
-        where: list[sa.ColumnElement[bool]] = [
-            c.repository_id.in_(list(dict.fromkeys(repository_ids)))
-        ]
+        where: list[sa.ColumnElement[bool]] = []
+        if repository_ids is not None:
+            where.append(c.repository_id.in_(list(dict.fromkeys(repository_ids))))
         if states is not None:
             where.append(c.current_state.in_(list(states)))
         if severities is not None:
@@ -308,7 +309,8 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
                 else c.current_cvss_score.asc().nulls_last(),
             )
         stmt = sa.select(c.id).where(*where).order_by(*order, c.id.asc()).limit(limit)
-        rows = self._execute(f"window ids for {len(repository_ids)} repositories", stmt).scalars()
+        scope = "the estate" if repository_ids is None else f"{len(repository_ids)} repositories"
+        rows = self._execute(f"window ids for {scope}", stmt).scalars()
         return [UUID(str(row)) for row in rows]
 
     def list_for_advisory(self, advisory_id: UUID) -> list[Finding]:

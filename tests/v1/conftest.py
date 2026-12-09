@@ -282,3 +282,17 @@ def _fresh_postgres() -> Generator[Engine]:
 def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
     with database(request.param, tmp_path) as eng:
         yield eng
+
+
+def drop_since_artifact_role(connection: Any) -> None:
+    """A SQLite store back to its shape before contracts 0009 (the artifact role): every later
+    script's shape goes first (0011's row bindings, 0010's finding package), then the role."""
+    for statement in (
+        "DROP TABLE report_row_binding",
+        "DROP INDEX idx_finding_package",
+        "ALTER TABLE finding DROP COLUMN fork",
+        "ALTER TABLE finding DROP COLUMN purl",
+        "ALTER TABLE finding DROP COLUMN package_id",
+        "ALTER TABLE artifact DROP COLUMN role",
+    ):
+        connection.exec_driver_sql(statement)

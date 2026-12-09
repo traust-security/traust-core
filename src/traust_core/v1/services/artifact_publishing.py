@@ -461,14 +461,25 @@ class AssessmentLog:
         artifact_id: UUID,
         digest: str,
         run_order_id: UUID | None = None,
+        *,
+        document: ArtifactDocument | None = None,
     ) -> Artifact:
         """Record the published artifact on the assessment, by the order whose run recorded it;
-        IntegrityError unless it is `digest`."""
+        IntegrityError unless it is `digest`. The attached row's role is the validated
+        document's declaration, never the referenced row's history: identical bytes are
+        ambiguous across the report aliases, so the attachment - not the shared
+        content-addressed row - says which job this assessment gave them. Pass `document`
+        whenever the caller validated one; the reference's kind must match its schema."""
         with self._uow as uow:
             published = uow.artifacts.get(artifact_id)
             if published.digest != digest:
                 raise IntegrityError(
                     f"artifact {artifact_id}: doc digest {digest} != published {published.digest}"
+                )
+            if document is not None and published.kind != document.schema:
+                raise IntegrityError(
+                    f"artifact {artifact_id}: kind {published.kind!r} is not the "
+                    f"{document.schema!r} document's schema"
                 )
             return record_artifact(
                 uow,
@@ -478,6 +489,7 @@ class AssessmentLog:
                     digest=published.digest,
                     kind=published.kind,
                     uri=published.uri,
+                    role=document.role if document is not None else None,
                 ),
             )
 
@@ -489,13 +501,18 @@ class AssessmentLog:
         return added
 
     def add(
-        self, assessment: Assessment, artifact_id: UUID, digest: str
+        self,
+        assessment: Assessment,
+        artifact_id: UUID,
+        digest: str,
+        *,
+        document: ArtifactDocument | None = None,
     ) -> tuple[Assessment, Artifact]:
         """A new assessment holding the published artifact, committed with the caller's work."""
         with self._uow as uow:
             assessment = self.open(assessment)
             assert assessment.id is not None
-            artifact = self.attach(assessment.id, artifact_id, digest)
+            artifact = self.attach(assessment.id, artifact_id, digest, document=document)
             uow.commit()
         return assessment, artifact
 
@@ -713,7 +730,12 @@ class ArtifactPublisher:
         with self._uow as uow:
             row, created = _record_imported_with_status(
                 uow,
-                Artifact(digest=primary.sha256, kind=artifact.schema, uri=str(primary.key)),
+                Artifact(
+                    digest=primary.sha256,
+                    kind=artifact.schema,
+                    uri=str(primary.key),
+                    role=artifact.role,
+                ),
                 successor,
                 None if successor is None else lambda row: _live_head(self._objects, row),
             )

@@ -31,11 +31,13 @@ from traust_core.v1.models.dependencies import (
     AffectedPackage,
     AffectedSpan,
     DependencyEvidenceLevel,
+    FailureReason,
     ImpactEvidence,
     ImpactFilter,
     ImpactState,
     MatchOutcome,
     MatchScanner,
+    ScannerGap,
     ScannerMatch,
     Version,
 )
@@ -483,3 +485,42 @@ def test_the_same_matches_in_any_order_give_byte_identical_results(
         shuffle.shuffle(matches)
         shuffle.shuffle(leads)
         assert service.adjudicate(head, matches, leads).model_dump_json() == first
+
+
+def test_a_scanner_that_did_not_scan_is_a_coverage_gap_beside_the_other_scanners_findings(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    gap = ScannerGap(
+        scanner=MatchScanner.OSV,
+        gap=ImpactState.COVERAGE_UNKNOWN,
+        failure=FailureReason.COVERAGE_UNKNOWN,
+    )
+    report = service.adjudicate(head, [match(scanner=MatchScanner.GRYPE)], gaps=[gap, gap])
+    [result] = report.results
+    assert (result.outcome, result.scanners) == (MatchOutcome.FINDING, (MatchScanner.GRYPE,))
+    assert report.coverage_gaps == (gap,)
+    alone = service.adjudicate(head, [], gaps=[gap], read_only=True)
+    assert alone.results == () and alone.coverage_gaps == (gap,)
+    assert service.adjudicate(head, [match()]).coverage_gaps == ()
+
+
+def test_a_failed_osv_document_read_with_grype_reaches_the_adjudication_as_its_gap(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    failed = {"metadata": {"status": "failed", "failure": {"status": "coverage_unknown"}}}
+    grype = {
+        "matches": [
+            {"vulnerability": {"id": str(CVE)}, "artifact": {"purl": "pkg:npm/lodash@4.17.20"}}
+        ]
+    }
+    matches, leads, gaps = ExposureService.scanner_inputs(
+        osv={**failed, "candidates": []}, grype=grype
+    )
+    report = service.adjudicate(head, matches, leads, gaps=gaps)
+    [result] = report.results
+    assert result.scanners == (MatchScanner.GRYPE,)
+    assert [(g.scanner, g.gap, g.failure) for g in report.coverage_gaps] == [
+        (MatchScanner.OSV, ImpactState.COVERAGE_UNKNOWN, FailureReason.COVERAGE_UNKNOWN)
+    ]

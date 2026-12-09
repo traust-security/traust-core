@@ -1,8 +1,17 @@
-"""The data migration channel: versioned Python entries that fill what the
-application knows.
+"""Core's upgrade machinery: the db contract's channel onboarding for a store
+from before it, and the data channel's versioned Python entries that fill
+what the application knows.
 
-The contracts channel owns shape (DDL); this channel owns data - migrations
-that need application logic SQL cannot carry (the state projection's fold is
+The contracts channel owns shape (DDL) and its runner; traust_core.v1.repositories
+owns repositories; this module owns what opening a store (or the operator's
+doors) does with them: verifying what a pre-channel store carries (one sentinel
+column per shipped script, in channel order, stopping at the first gap),
+stamping the verified prefix in one transaction, and applying the remainder
+through the numbered runner. A store is never stamped for objects it does not
+carry, and the stamp table is never created ahead of the stamps it records.
+
+The data channel fills what the application knows - migrations that need
+application logic SQL cannot carry (the state projection's fold is
 the first). Entries are plain callables over an engine, ordered, hash-stamped
 on a core-owned bookkeeping table (`core_upgrade`), applied once and a no-op
 forever after - mirroring the contracts runner deliberately.
@@ -24,15 +33,20 @@ path) can adopt them unchanged.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
+
+from traust_core.v1 import contracts
+from traust_core.v1.errors import ConfigError
+from traust_core.v1.repositories.sql import Dialect, on_driver_connection
 
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import AdvisoryCvssReader
@@ -120,23 +134,93 @@ def _finding_current_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -
     )
 
 
+def _artifact_role_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -> None:
+    """Stamp the report artifacts' roles: the baseline audit and the cumulative restatement
+    share kind = schema = 'report', and the row never kept which was which (the parse-time
+    knowledge died with the publishing call). The one signal that survived is the arrival
+    order, applied here once at the data level, partitioned per audit history: each
+    (repository, component target) pair — whole-repository audits in their own NULL-target
+    partition — ranks its own earliest report as the baseline, the rest cumulative. The
+    same approximation consumers make per request, with its known failure (a corpus holding
+    only a restatement labels it baseline) now a stored fact, and a failed heuristic a
+    visible one. Imported report artifacts belong to no repository and keep NULL. Replay is
+    safe: the stamp fills NULLs only."""
+    with engine.begin() as connection:
+        result = connection.execute(
+            sa.text(
+                """
+                WITH ranked AS (
+                    SELECT a.id AS id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY ref.repository_id, s.target_purl
+                               ORDER BY a.created_at, a.id
+                           ) AS arrival
+                    FROM artifact AS a
+                    JOIN assessment AS s ON s.id = a.assessment_id
+                    JOIN repository_ref AS ref ON ref.id = s.repository_ref_id
+                    WHERE a.kind = 'report'
+                )
+                UPDATE artifact
+                SET role = CASE WHEN ranked.arrival = 1 THEN 'baseline' ELSE 'cumulative' END
+                FROM ranked
+                WHERE artifact.id = ranked.id AND artifact.role IS NULL
+                """
+            )
+        )
+        stamped = (
+            connection.exec_driver_sql("SELECT changes()").scalar_one()
+            if engine.dialect.name == "sqlite"
+            else result.rowcount
+        )
+    log.info(
+        "data channel: artifact role stamped=%d",
+        stamped,
+        extra={"operation": "data.apply", "outcome": "stamped", "count": stamped},
+    )
+
+
+def run_data_channel(engine: Engine, *, local: bool, cvss: AdvisoryCvssReader | None) -> None:
+    """The data channel follows the DDL channel's rule: a local store applies it,
+    a configured database's data migrations are its deployment's - pending ones
+    are refused, not applied behind its operator's back."""
+    if local:
+        run(engine, cvss=cvss)
+        return
+    waiting = pending(engine)
+    if waiting:
+        names = ", ".join(entry.name for entry in waiting)
+        log.warning(
+            "configured database refused: behind the data channel, %d entr(y/ies) pending: %s "
+            "- its deployment applies them, not this open",
+            len(waiting),
+            names,
+            extra={"operation": "store.bootstrap", "outcome": "refused_pending_data"},
+        )
+        raise ConfigError(
+            f"the database is behind the data channel ({len(waiting)} pending: {names}): "
+            "a configured database's data migrations are its deployment's - apply them "
+            "through traust_core.v1.data_migrations.run with its owners"
+        )
+
+
 ENTRIES: tuple[DataMigration, ...] = (
     DataMigration("0001_state_projection_backfill", _state_projection_backfill),
     DataMigration("0002_finding_current_backfill", _finding_current_backfill),
     # the same restamp, run again: the stamp now carries the validity (contracts 0006)
     DataMigration("0003_finding_current_validity_backfill", _finding_current_backfill),
     DataMigration("0004_finding_current_cvss_backfill", _finding_current_backfill),
-    # the same restamp: the vendor source and its product-scoped scores select anew (D2).
-    # 0006, not 0005: main's 0005_artifact_role_backfill (traust-core#594) takes 0005, and
-    # reaches development with its sync; until then the gap is tolerated (`pending`)
+    DataMigration("0005_artifact_role_backfill", _artifact_role_backfill),
+    # the same restamp: the vendor source and its product-scoped scores select anew (D2)
     DataMigration("0006_finding_current_vendor_cvss_backfill", _finding_current_backfill),
 )
 
 
 def pending(engine: Engine) -> list[DataMigration]:
-    """Entries the database has not run, in order; drift is refused either way."""
-    with engine.begin() as conn:
-        conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
+    """Entries the database has not run, in order, read without touching the schema; drift
+    is refused either way."""
+    with engine.connect() as conn:
+        if not sa.inspect(conn).has_table("core_upgrade"):
+            return list(ENTRIES)
         stamped = {
             str(name): str(sha)
             for name, sha in conn.exec_driver_sql(
@@ -163,6 +247,8 @@ def run(engine: Engine, *, cvss: AdvisoryCvssReader | None) -> list[DataMigratio
     """Apply pending entries; each commits its work, then its stamp. `cvss` reads the
     advisories' authority scores, so a restamped severity is the views' own."""
     applied: list[DataMigration] = []
+    with engine.begin() as conn:
+        conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
     for entry in pending(engine):
         entry.fn(engine, cvss)
         with engine.begin() as conn:
@@ -177,3 +263,219 @@ def run(engine: Engine, *, cvss: AdvisoryCvssReader | None) -> list[DataMigratio
 def _insert(engine: Engine) -> str:
     placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
     return f"INSERT INTO core_upgrade (name, sha256) VALUES ({placeholder}, {placeholder})"
+
+
+_STAMP_TABLE = {Dialect.POSTGRES: "traust.db_upgrade", Dialect.SQLITE: "db_upgrade"}
+_EXISTS = {
+    Dialect.POSTGRES: (
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema = 'traust' AND table_name = 'db_upgrade'"
+    ),
+    Dialect.SQLITE: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'db_upgrade'",
+}
+_BEGIN = {Dialect.POSTGRES: "BEGIN", Dialect.SQLITE: "BEGIN IMMEDIATE"}
+
+
+def store_populated(engine: Engine) -> bool:
+    """Any namespace's tables count as a populated store: on postgres they live
+    in the traust schemas, not the default one ``get_table_names()`` inspects."""
+    inspector = sa.inspect(engine)
+    if Dialect.of(engine) == Dialect.POSTGRES:
+        return any(
+            inspector.get_table_names(schema=schema)
+            for schema in ("traust", "traust_ops", "traust_ledger")
+            if schema in inspector.get_schema_names()
+        )
+    return bool(inspector.get_table_names())
+
+
+def channel_stamped(engine: Engine) -> bool:
+    """The stamp table with at least one stamp in it: an empty one is the wreck a
+    crashed enrollment leaves behind, not an enrolled store."""
+    dialect = Dialect.of(engine)
+    schema = "traust" if dialect == Dialect.POSTGRES else None
+    if not sa.inspect(engine).has_table("db_upgrade", schema=schema):
+        return False
+    with engine.connect() as connection:
+        return bool(
+            connection.exec_driver_sql(f"SELECT 1 FROM {_STAMP_TABLE[dialect]} LIMIT 1").fetchone()
+        )
+
+
+# One sentinel column per shipped channel script, in channel order: a store
+# carrying it is presumed to have applied that script whole. Verification walks
+# the channel in order and stops at the first missing one, so a store from
+# before the channel starts on it with everything it demonstrably carries
+# stamped and everything else applied by the runner - never stamped over.
+# A shipped script without a sentinel (a later core predates this map) is
+# never stamped here, only run. One column is a proof of presence, not of
+# shape: a store whose columns arrived by hand is its operator's to resolve.
+_CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, str, str, bool], ...] = (
+    ("0001_repository_disposition", "repository", "disposition", False),
+    ("0002_finding_state_columns", "decision", "folded_state", False),
+    ("0003_run_order_input", "run_order", "input_artifact_id", True),
+    ("0004_run_order_lease_generation", "run_order", "lease_generation", True),
+    ("0005_component_target_purl", "assessment", "target_purl", False),
+    ("0006_finding_current_validity", "finding", "current_validity", False),
+    ("0007_decision_challenged_cvss_vector", "decision", "challenged_cvss_vector", False),
+    ("0008_finding_current_cvss_score", "finding", "current_cvss_score", False),
+    ("0009_artifact_role", "artifact", "role", False),
+    ("0010_finding_package", "finding", "package_id", False),
+    ("0011_report_row_binding", "report_row_binding", "ordinal", False),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelPlan:
+    """What bringing a pre-channel store on would do, in two disjoint groups:
+    the scripts it demonstrably carries (stamped as applied) and the ones left
+    for the numbered runner to apply, in order."""
+
+    verified: tuple[contracts.Upgrade, ...] = ()
+    remainder: tuple[contracts.Upgrade, ...] = ()
+
+
+def _verified_prefix(engine: Engine, shipped: list[contracts.Upgrade]) -> list[contracts.Upgrade]:
+    """The prefix of the shipped channel the store verifiably carries, in order."""
+    dialect = Dialect.of(engine)
+    postgres = dialect == Dialect.POSTGRES
+    inspector = sa.inspect(engine)
+    by_name = {upgrade.name: upgrade for upgrade in shipped}
+    verified: list[contracts.Upgrade] = []
+    for name, table, column, ops in _CHANNEL_PREFIX_SENTINELS:
+        upgrade = by_name.get(name)
+        if upgrade is None:
+            break
+        schema = ("traust_ops" if ops else "traust") if postgres else None
+        qualified = table if postgres else (f"ops_{table}" if ops else table)
+        columns = (
+            inspector.get_columns(qualified, schema=schema)
+            if inspector.has_table(qualified, schema=schema)
+            else []
+        )
+        if not any(c["name"] == column for c in columns):
+            break
+        verified.append(upgrade)
+    return verified
+
+
+def plan_channel(engine: Engine) -> ChannelPlan:
+    """Plan a pre-channel store's enrollment without touching the database."""
+    shipped = contracts.shipped_db_upgrades(Dialect.of(engine))
+    verified = _verified_prefix(engine, shipped)
+    return ChannelPlan(tuple(verified), tuple(shipped[len(verified) :]))
+
+
+def _stamp_verified(
+    dbapi: object, dialect: Dialect, verified: list[contracts.Upgrade]
+) -> list[contracts.Upgrade]:
+    """Create the stamp table and stamp the verified prefix in one transaction: a
+    crashed enrollment leaves no table (or no stamps) behind, and the next open
+    enrolls from scratch. A concurrent open that wins the stamping makes this a
+    no-op. Nothing is stamped on trust - only scripts whose objects the store
+    carries, each with its own hash of the file's bytes."""
+    stamp_table = _STAMP_TABLE[dialect]
+    try:
+        dbapi.execute(_BEGIN[dialect])  # type: ignore[attr-defined]
+        for statement in contracts.stamp_table_statements(dialect):
+            dbapi.execute(statement)  # type: ignore[attr-defined]
+        for upgrade in verified:
+            dbapi.execute(  # type: ignore[attr-defined]
+                f"INSERT INTO {stamp_table} (name, sha256) "
+                f"VALUES ('{upgrade.name}', '{upgrade.sha256}')"
+            )
+        dbapi.execute("COMMIT")  # type: ignore[attr-defined]
+    except Exception:
+        with contextlib.suppress(Exception):  # rollback is best-effort
+            dbapi.execute("ROLLBACK")  # type: ignore[attr-defined]
+        try:
+            stamped = {
+                str(name): str(sha)
+                for name, sha in dbapi.execute(  # type: ignore[attr-defined]
+                    f"SELECT name, sha256 FROM {stamp_table}"
+                ).fetchall()
+            }
+        except Exception:
+            raise  # no table, nothing read as enrolled: the failure stands alone
+        if verified and all(stamped.get(upgrade.name) == upgrade.sha256 for upgrade in verified):
+            return []  # a concurrent open stamped the store first
+        # an empty table after a crash reads as nothing enrolled, so the next
+        # open re-enrolls (the stamps here prove nothing either way)
+        raise
+    return verified
+
+
+def bring_store_on_channel(engine: Engine) -> list[contracts.Upgrade]:
+    """A store from before the channel starts on it: the scripts whose objects it
+    carries are stamped as applied. The remainder is left for the caller to
+    apply through the numbered runner - a local open applies it (opening is the
+    consent), the operator's door plans it first and applies it under its own
+    destructive-work check."""
+    dialect = Dialect.of(engine)
+    plan = plan_channel(engine)
+
+    def stamp(dbapi: object) -> list[contracts.Upgrade]:
+        return _stamp_verified(dbapi, dialect, list(plan.verified))
+
+    stamped = on_driver_connection(engine, stamp)
+    if stamped:
+        log.info(
+            "store on the channel dialect=%s stamped=%d names=%s",
+            dialect,
+            len(stamped),
+            [upgrade.name for upgrade in stamped],
+            extra={"operation": "store.channel", "outcome": "on", "count": len(stamped)},
+        )
+    return stamped
+
+
+def run_channel(engine: Engine, *, local: bool) -> list[contracts.Upgrade]:
+    """A local store is upgraded through the channel runner; a configured database's
+    upgrades are its deployment's, so pending ones are refused here rather than applied
+    behind its operator's back. The runner drives a raw DBAPI connection in autocommit
+    because it manages its own transactions, one per script with its stamp."""
+    dialect = Dialect.of(engine)
+    try:
+        if local:
+            return on_driver_connection(
+                engine, lambda dbapi: contracts.run_db_upgrades(dbapi, dialect)
+            )
+        pending = on_driver_connection(
+            engine, lambda dbapi: contracts.pending_db_upgrades(dbapi, dialect)
+        )
+    except contracts.MigrationError as error:
+        log.error("store refused: the db contract's upgrade channel rejected it - %s", error)
+        raise ConfigError(
+            f"the db contract's upgrade channel refused this store: {error}"
+        ) from error
+    if pending:
+        log.warning(
+            "configured database refused: behind the db contract, %d upgrade(s) pending: %s "
+            "- its deployment applies them, not this open",
+            len(pending),
+            upgrade_plan(pending),
+            extra={
+                "operation": "store.bootstrap",
+                "outcome": "refused_pending",
+                "count": len(pending),
+            },
+        )
+        raise ConfigError(
+            f"the database is behind the db contract ({len(pending)} upgrade(s) pending: "
+            f"{upgrade_plan(pending)}): a configured database's upgrades are its "
+            "deployment's - plan them with Context.pending_db_upgrades(), apply with "
+            "Context.apply_db_upgrades() (the `traust-server db upgrade` command wraps both) "
+            "with its owners"
+        )
+    return []
+
+
+def upgrade_plan(pending: Iterable[contracts.Upgrade]) -> str:
+    """One fragment per pending script: name, hash prefix, declared destructiveness."""
+    parts = []
+    for upgrade in pending:
+        part = f"{upgrade.name} sha256:{upgrade.sha256[:12]}"
+        if upgrade.destructive:
+            part += f" [destructive: {upgrade.destructive}]"
+        parts.append(part)
+    return ", ".join(parts)

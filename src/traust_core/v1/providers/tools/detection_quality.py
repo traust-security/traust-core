@@ -156,12 +156,19 @@ class OpengrepRuleSweep:
     name = "opengrep-sweep"
 
     def __init__(
-        self, pack: Path, keep_env: Sequence[str], checkouts: Checkouts, *, load: YamlLoader
+        self,
+        pack: Path,
+        keep_env: Sequence[str],
+        checkouts: Checkouts,
+        *,
+        load: YamlLoader,
+        offline: bool = False,
     ) -> None:
         self._pack = pack
         self._keep_env = tuple(keep_env)
         self._checkouts = checkouts
         self._load = load
+        self._offline = offline
 
     def check(self, binary: str) -> Readiness:
         return on_path(binary)
@@ -173,7 +180,12 @@ class OpengrepRuleSweep:
             [Path(binary).name], keep_env=self._keep_env, timeout_seconds=float(timeout)
         )
         with checked_rules(
-            [rule.path], runner, load=self._load, binary=binary, timeout=timeout
+            [rule.path],
+            runner,
+            load=self._load,
+            binary=binary,
+            timeout=timeout,
+            offline=self._offline,
         ) as checked:
             if not checked.report.passed:
                 raise RuleQualityError(checked.report)

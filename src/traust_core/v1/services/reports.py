@@ -88,8 +88,9 @@ class ReportService:
         self._log = log
 
     def request(self, request: ReportRequest, principal: Principal) -> Report:
-        """The last ready build of this request, a build of it already in flight, or a new
-        build queued; `refresh` skips the ready one (never an in-flight one)."""
+        """The last ready build of this request, even while a newer one builds; else a build
+        already in flight, or a new build queued. `refresh` skips the ready one (never an
+        in-flight one)."""
         self._insight.check(request.report, request.scope, request.format)  # 422 now, not later
         payload = canonical_input(request)
         digest = sha256_hex(payload)
@@ -103,11 +104,14 @@ class ReportService:
                     Artifact(digest=digest, kind=INPUT_KIND, uri=str(ref.key))
                 )
             assert stored.id is not None
-            latest = self._ops.latest_with_input(REPORT_ASSET, stored.id)
-            reuse = latest is not None and (
-                latest.state in _IN_FLIGHT or (latest.state in _BUILT and not request.refresh)
-            )
-            order = latest if reuse else None
+            # in flight first: a build finishing between the two reads is still seen by one
+            order = self._ops.latest_with_input(REPORT_ASSET, stored.id, _IN_FLIGHT)
+            built = None
+            if not request.refresh:
+                last = self._ops.latest_with_input(REPORT_ASSET, stored.id, _BUILT)
+                built = None if last is None else self._built(last)
+                order = last if built is not None else order
+            reuse = order is not None
             if order is None:
                 order = self._ops.queue_for_core(REPORT_ASSET, stored.id, principal.ref, _PRIORITY)
             uow.commit()
@@ -123,21 +127,24 @@ class ReportService:
                     "order_id": str(order.id),
                 },
             )
-        return self.get(order.id)  # type: ignore[arg-type]
+        document = ReportInput.model_validate_json(payload)
+        return self._report(order, document, built)
 
     def get(self, order_id: UUID) -> Report:
         """One build: its request, its status, and its file once ready."""
         order = self._ops.get(order_id)
         if order.asset != REPORT_ASSET or order.input_artifact_id is None:
             raise NotFoundError(f"report {order_id}")
-        stored = self._log.get_artifact(order.input_artifact_id)
-        built = self._built(order)
-        document = self._input(stored)
+        document = self._input(self._log.get_artifact(order.input_artifact_id))
+        return self._report(order, document, self._built(order))
+
+    def _report(self, order: RunOrder, document: ReportInput, built: Artifact | None) -> Report:
+        assert order.id is not None
         status = _STATUS.get(order.state, ReportStatus.FAILED)
         if status is ReportStatus.READY and built is None:
             status = ReportStatus.FAILED  # a finished build with no file is not ready
         return Report(
-            order_id=order_id,
+            order_id=order.id,
             report=document.report,
             format=document.format,
             scope=document.scope,
@@ -177,11 +184,19 @@ class ReportService:
         return built  # the worker records it as the order's output, in its run manifest
 
     def _built(self, order: RunOrder) -> Artifact | None:
+        """The order's report file, only when its bytes are still in the store: a build whose
+        manifest or file was pruned is not a build to serve."""
         if order.artifact_id is None or order.state not in _BUILT:
             return None
-        outputs = self._ops.manifests_of([order])[order.id].outputs  # type: ignore[index]
+        try:
+            outputs = self._ops.manifests_of([order])[order.id].outputs  # type: ignore[index]
+        except NotFoundError:
+            log.warning("report order %s lost its run manifest", order.id)
+            return None
         files = [a for a in self._log.list_artifacts_by_ids(outputs) if a.kind == FILE_KIND]
-        return files[0] if files else None
+        if not files or not self._objects.exists(ObjectKey.parse(files[0].uri)):
+            return None
+        return files[0]
 
     def _input(self, stored: Artifact) -> ReportInput:
         raw = self._objects.read(ObjectKey.parse(stored.uri), stored.digest)

@@ -363,11 +363,9 @@ def pending_db_upgrades(dbapi: _DbapiConnection, dialect: Dialect) -> list[Upgra
     return migrations.run_upgrades(dbapi, dialect, dry_run=True)
 
 
-def stamp_db_channel(dbapi: _DbapiConnection, dialect: Dialect) -> list[Upgrade]:
-    """Bring a store from before the channel onto it at the head: every shipped
-    script stamped as applied in one transaction, nothing run. The connection
-    must be in autocommit: the stamping manages its own transaction."""
-    return migrations.stamp_channel(dbapi, dialect)
+def stamp_table_statements(dialect: Dialect) -> list[str]:
+    """The stamp-table DDL the runner creates on a store's first upgrade."""
+    return migrations.stamp_table_statements(dialect)
 
 
 def shipped_db_upgrades(dialect: Dialect) -> list[Upgrade]:

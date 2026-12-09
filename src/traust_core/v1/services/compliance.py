@@ -540,6 +540,7 @@ class ComplianceService:
                     ),
                     artifact.id,
                     digest,
+                    document=doc,
                 )
                 assert a.id is not None
                 ids.append(a.id)
@@ -734,6 +735,7 @@ class ComplianceService:
                 ),
                 artifact.id,
                 digest,
+                document=register,
             )
             uow.commit()
         assert attached.id is not None

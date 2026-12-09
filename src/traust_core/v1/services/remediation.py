@@ -1025,7 +1025,9 @@ class RemediationService:
                 if isinstance(staged.report, StagedArtifact)
                 else staged.report.id
             )
-            report = self._log.attach(item.work_item_id, published, digest, run_order_id)
+            report = self._log.attach(
+                item.work_item_id, published, digest, run_order_id, document=doc
+            )
             if patch is not None:
                 self._log.attach(item.work_item_id, patch.id, patch.digest, run_order_id)
             for key in doc.metadata.jira_keys:
@@ -1173,6 +1175,7 @@ class RemediationService:
                     ),
                     fleet_fix_id,
                     fix.artifact.digest,
+                    document=doc,
                 )
         assert assessment.id is not None
         if not recorded:
@@ -1835,6 +1838,7 @@ class VerificationService:
                     ),
                     published,
                     digest,
+                    document=doc,
                 )
             assert assessment.id is not None and report.id is not None
             if doc.regressions:

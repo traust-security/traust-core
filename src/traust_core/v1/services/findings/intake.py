@@ -370,6 +370,24 @@ class FindingIntake:
             found = self._match(uow, repository_id, (fp.algo, fp.value), identities)
         return None if found is None else found.id
 
+    def matches(
+        self, repository_id: UUID, candidates: Sequence[FindingCandidate]
+    ) -> list[UUID | None]:
+        """`match` for each candidate, in order, reading the repository, its prior URLs and its
+        retained claim identities once for all of them."""
+        with self._uow as uow:
+            repo = self._inventory.get_repository(repository_id)
+            prior = self._inventory.prior_urls(repository_id)
+            identities, _ = self._claimed_identities(uow, repository_id)
+            found = []
+            for candidate in candidates:
+                fp = self._fingerprint(
+                    repo, self._validate(candidate), "intake binding", prior=prior
+                )
+                finding = self._match(uow, repository_id, (fp.algo, fp.value), identities)
+                found.append(None if finding is None else finding.id)
+        return found
+
     def bindings(
         self,
         assessment: Assessment,

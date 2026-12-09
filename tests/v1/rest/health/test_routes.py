@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import inspect
+
+import pytest
 from fastapi.testclient import TestClient
+
+from traust_core.v1.context import Context
+from traust_core.v1.repositories.objects.store import ObjectKey
 
 
 def test_healthz_answers_without_auth_and_carries_a_request_id(client: TestClient) -> None:
@@ -58,6 +64,28 @@ def test_readyz_reports_unavailable_when_the_object_store_is_unwritable(
     assert body["checks"]["migrations"] == "ok"
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+def test_readyz_rejects_a_lost_local_volume(
+    client: TestClient, context: Context, replacement: bool
+) -> None:
+    assert client.get("/v1/readyz").status_code == 200
+    root = context.config.artifacts_path()
+    context.object_store.put(ObjectKey.parse("sample.json"), b"stored")
+    original = root.with_name("original-artifacts")
+    root.rename(original)
+    if replacement:
+        root.mkdir()
+
+    response = client.get("/v1/readyz")
+
+    assert response.status_code == 503
+    assert response.json()["checks"]["object_store"] == "failed"
+    assert root.exists() is replacement
+    if replacement:
+        assert list(root.iterdir()) == []
+    assert (original / "sample.json").read_bytes() == b"stored"
+
+
 def test_readyz_names_the_channel_when_the_store_is_behind(
     client: TestClient,
     monkeypatch,
@@ -65,8 +93,6 @@ def test_readyz_names_the_channel_when_the_store_is_behind(
     # the blue-green diagnosis: "DB down" must read differently from
     # "DB behind the db-contract channel"
     from traust_contracts.v1.migrations import Upgrade
-
-    from traust_core.v1.context import Context
 
     upgrade = Upgrade("0002_future_change", "a" * 64, ("SELECT 1;",))
     monkeypatch.setattr(Context, "pending_db_upgrades", lambda self: [upgrade])
@@ -87,7 +113,7 @@ def test_readyz_reports_ready_with_s3_configured(tmp_path, monkeypatch) -> None:
     # bucket instead. A regression here made every S3 deployment 503 forever.
     from fastapi.testclient import TestClient
 
-    from traust_core.v1.context import ArtifactsConfig, Config, Context
+    from traust_core.v1.context import ArtifactsConfig, Config
     from traust_core.v1.context.config import S3ArtifactsConfig
     from traust_core.v1.rest.app import create_app
     from traust_core.v1.services.identity import IdentityConfig
@@ -118,3 +144,27 @@ def test_readyz_reports_ready_with_s3_configured(tmp_path, monkeypatch) -> None:
     assert response.status_code == 200
     assert response.json()["checks"]["object_store"] == "ok"
     assert head_calls == [".healthz-probe"]
+
+
+def test_readyz_names_the_data_channel_when_migrations_are_pending(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    from traust_core.v1.context import Context
+    from traust_core.v1.data_migrations import DataMigration
+
+    entry = DataMigration("0099_future_backfill", lambda engine, cvss: None)
+    monkeypatch.setattr(Context, "pending_data_migrations", lambda self: [entry])
+
+    response = client.get("/v1/readyz")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["checks"] == {"database": "ok", "migrations": "failed", "object_store": "ok"}
+    assert "0099_future_backfill" not in response.text
+
+
+def test_readyz_runs_in_the_threadpool_not_on_the_event_loop() -> None:
+    from traust_core.v1.rest.health import routes
+
+    assert not inspect.iscoroutinefunction(routes.readyz)
+    assert inspect.iscoroutinefunction(routes.healthz)

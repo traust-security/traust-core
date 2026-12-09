@@ -345,6 +345,31 @@ def test_matching_published_provenance_retains_exact_artifact_bytes(
     assert context.services().artifacts.payload(result.artifact_id) == DOC.payload
 
 
+@pytest.mark.parametrize("stored_role", ["cumulative", None])
+def test_matching_published_provenance_records_the_audit_role(
+    context: Context, client: TestClient, ref: UUID, stored_role: str | None
+) -> None:
+    """A corpus import stamped the shared bytes cumulative (or left them NULL);
+    recording the audit against a matching-digest reference holds the attachment to
+    the validated document's role, not the shared row's."""
+    publisher = context.artifact_publisher(PublishSpecs(PublishSpec(SecurityAuditArtifact)))
+    published = publisher.publish_ref(DOC)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        uow.connection.execute(
+            sa.text("UPDATE artifact SET role = :role WHERE id = :id"),
+            {"role": stored_role, "id": str(published.id)},
+        )
+        uow.commit()
+    request = body(context, ref)
+    request["provenance"]["artifact"] = published.model_dump(mode="json")
+    response = client.post(URL, json=request, headers=runner(context))
+    assert response.status_code == 200, response.text
+    result = AssessmentRecordResult.model_validate(response.json())
+    with SqlTraustUnitOfWork(context.database) as uow:
+        rows = uow.artifacts.list_for_assessment(result.assessment_id)
+    assert [(row.kind, row.role) for row in rows] == [("report", "baseline")]
+
+
 @pytest.mark.parametrize("fault", ["missing-artifact", "wrong-digest"])
 def test_authored_recording_rejects_invalid_evidence_without_partial_intake(
     context: Context, client: TestClient, ref: UUID, fault: str

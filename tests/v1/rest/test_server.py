@@ -13,6 +13,7 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import SecretStr
 
+from tests.v1.conftest import drop_since_artifact_role
 from traust_core.v1.context import Config, Context
 from traust_core.v1.models.identity import Credential
 from traust_core.v1.providers.model_catalog import RegistryModelCatalog
@@ -253,15 +254,15 @@ def test_db_upgrade_brings_a_pre_channel_store_on(
     assert exit_code.value.code == 1  # plan only: the store is not on the channel yet
     out = capsys.readouterr().out
     assert "not on the channel yet" in out
-    assert "0001_repository_disposition" in out  # the manifest: what stamping presumes done
-    assert "nothing runs" in out
+    assert "0001_repository_disposition" in out  # verified done, nothing re-ran
+    assert "verifies what this database carries" in out
 
     with pytest.raises(SystemExit) as exit_code:
         server.main(["--config", str(config), "db", "upgrade", "--apply"])
     assert exit_code.value.code == 0
     out = capsys.readouterr().out
-    assert "on the channel" in out
-    assert "0001_repository_disposition" in out  # presumed done, nothing ran
+    assert "stamped as applied (verified)" in out
+    assert "0001_repository_disposition" in out  # verified done, nothing re-ran
 
 
 def test_db_upgrade_refuses_an_empty_configured_database(
@@ -316,3 +317,51 @@ def test_the_reports_role_runs_the_report_worker_and_no_server(
 def test_the_report_context_registers_the_feeds_the_api_path_gets(tmp_path: Path) -> None:
     context = server._report_context(Config(home=tmp_path), None)
     assert context.feed_sources.names()  # a freshness report names its feed sources
+
+
+def test_db_upgrade_pre_channel_destructive_remainder_needs_acknowledgement(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A store missing the role column enrolls verified: the plan lists what it
+    carries and what the runner applies; --apply without --allow-destructive
+    refuses and leaves the store untouched; with it, 0009 applies."""
+    import sqlalchemy as sa
+
+    config = local(tmp_path)
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with engine.begin() as connection:  # the store before 0009, not even the channel
+        drop_since_artifact_role(connection)
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+        connection.exec_driver_sql("DELETE FROM core_upgrade")
+    engine.dispose()
+
+    def run(args: list[str]) -> tuple[int | None, str]:
+        code: int | None = None
+        try:
+            server.main(args)
+        except SystemExit as exit_code:
+            code = exit_code.value.code if hasattr(exit_code, "value") else exit_code.code
+        captured = capsys.readouterr()
+        return code, captured.out + captured.err
+
+    code, out = run(["--config", str(config), "db", "upgrade"])
+    assert code == 1
+    assert "stamped as applied (verified)" in out
+    assert "0001_repository_disposition" in out
+    assert "applied by the runner" in out
+    assert "0009_artifact_role" in out
+    assert "--allow-destructive" in out
+
+    code, out = run(["--config", str(config), "db", "upgrade", "--apply"])
+    assert code == 1
+    assert "allow_destructive" in out
+    probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
+    assert not probe.has_table("db_upgrade")  # the refusal wrote nothing
+    assert "role" not in {c["name"] for c in probe.get_columns("artifact")}
+
+    code, out = run(["--config", str(config), "db", "upgrade", "--apply", "--allow-destructive"])
+    assert code == 0
+    assert "applied 3 upgrade(s)" in out  # 0009 and the two additive scripts after it
+    assert "0009_artifact_role" in out
+    probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
+    assert "role" in {c["name"] for c in probe.get_columns("artifact")}

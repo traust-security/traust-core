@@ -737,10 +737,34 @@ class FindingService:
 
         A sort whose keys the finding row stamps (severity, cvss) — asked of the current
         answer, with only cuts the stamp answers — picks the page's ids in one ordered
-        SQL read and builds views for those ids alone."""
+        SQL read and builds views for those ids alone. A scope of `None`, the whole estate,
+        is served only by that read; every other shape refuses it."""
         after = page.position()
-        if not filter.repository_ids:
+        scope = filter.repository_ids
+        if scope is not None and not scope:
             return Page(items=(), next=None)
+        if (
+            filter.as_of is None
+            and order.column in (FindingSort.CVSS, FindingSort.SEVERITY)
+            and filter.exposure in (None, *_EXPOSURE_STATES)
+        ):
+            states = None if filter.exposure is None else _EXPOSURE_STATES[filter.exposure]
+            with self._uow as uow:
+                ids = uow.findings.window_ids_for_repositories(
+                    scope,
+                    order.column,
+                    order.direction,
+                    page.limit,
+                    states=states,
+                    severities=filter.severity or None,
+                )
+                views = (
+                    self._views.views(uow, uow.findings.list_by_ids(ids), as_of=None) if ids else []
+                )
+            held = {view.finding.id: view for view in views}
+            return Page(items=tuple(held[finding_id] for finding_id in ids), next=None)
+        if scope is None:
+            raise ValidationError("list findings for named repositories; the set is required")
         if order.column == FindingSort.NEWEST:
             # The scan reads one row past the page (the `next` signal), so an unfiltered
             # listing costs exactly one fold batch per page; a filter (or an `as_of`)
@@ -750,7 +774,7 @@ class FindingService:
             kept: list[FindingView] = []
             with self._uow as uow:
                 while len(kept) < scan:
-                    batch = uow.findings.page_for_repositories(filter.repository_ids, scan, after)
+                    batch = uow.findings.page_for_repositories(scope, scan, after)
                     if not batch:
                         break
                     # `views` preserves the batch's newest-first order, so the last raw
@@ -768,27 +792,6 @@ class FindingService:
                     after = (last.created_at, last.id)
             return Page.of(kept[:scan], page.limit, key=_cursor)
 
-        if (
-            filter.as_of is None
-            and order.column in (FindingSort.CVSS, FindingSort.SEVERITY)
-            and filter.exposure in (None, *_EXPOSURE_STATES)
-        ):
-            states = None if filter.exposure is None else _EXPOSURE_STATES[filter.exposure]
-            with self._uow as uow:
-                ids = uow.findings.window_ids_for_repositories(
-                    filter.repository_ids,
-                    order.column,
-                    order.direction,
-                    page.limit,
-                    states=states,
-                    severities=filter.severity or None,
-                )
-                views = (
-                    self._views.views(uow, uow.findings.list_by_ids(ids), as_of=None) if ids else []
-                )
-            held = {view.finding.id: view for view in views}
-            return Page(items=tuple(held[finding_id] for finding_id in ids), next=None)
-
         def survivors() -> Iterator[FindingView]:
             """Every view the filter keeps, one bounded fold batch at a time, released —
             over the scope's own batched structure (whole repositories), so a window
@@ -796,11 +799,11 @@ class FindingService:
             build the window rides the process memo first: a scope another reader already
             folded (or mostly folded) folds here only for the repositories it adds."""
             if self._windows is not None and not self._shared_depth:
-                for view in self._window_views(filter.repository_ids, filter.as_of):
+                for view in self._window_views(scope, filter.as_of):
                     if filter.keeps(view):
                         yield view
                 return
-            for batch, facts in self._scope_batches(filter.repository_ids, filter.as_of):
+            for batch, facts in self._scope_batches(scope, filter.as_of):
                 with self._uow as uow:
                     for view in self._views.views(
                         uow,

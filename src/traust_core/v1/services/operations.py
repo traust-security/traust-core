@@ -1720,11 +1720,13 @@ class OpsService:
         with self._uow as uow:
             return [o for o in uow.run_orders.list_for_batch(run_batch_id) if o.state in _OPEN]
 
-    def latest_with_input(self, asset: AssetName, input_artifact_id: UUID) -> RunOrder | None:
-        """The asset's newest order for exactly this input document: identical inputs are one
-        artifact, so this is the last run of the same request."""
+    def latest_with_input(
+        self, asset: AssetName, input_artifact_id: UUID, states: Collection[OrderState] = ()
+    ) -> RunOrder | None:
+        """The asset's newest order for exactly this input document (in `states`, when given):
+        identical inputs are one artifact, so this is the last run of the same request."""
         with self._uow as uow:
-            return uow.run_orders.latest_with_input(asset, input_artifact_id)
+            return uow.run_orders.latest_with_input(asset, input_artifact_id, states)
 
     def queue_for_core(
         self, asset: AssetName, input_artifact_id: UUID, requested_by: str, priority: int

@@ -85,7 +85,8 @@ def list_assessment_artifacts(
     kind: Annotated[str | None, Query(max_length=64)] = None,
 ) -> list[Artifact]:
     """An assessment's documents, oldest first: the metadata (id, kind, uri, digest,
-    created_at), never the bytes — the content door serves those. Every verified
+    created_at, and the document's role — baseline for the audit, cumulative for the
+    restatement, null otherwise), never the bytes — the content door serves those. Every verified
     caller reads them (a machine principal reads as freely as a person); an unknown
     assessment is a 404, and a known one that holds no document answers []."""
     return assessments.list_artifacts(assessment_id, kind)

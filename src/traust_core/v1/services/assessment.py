@@ -478,6 +478,9 @@ class AssessmentService:
             log.warning("symbol index failed error_type=%s", type(e).__name__)
             return [], "skipped: symbol index build failed — enumerate callers manually", []
         symbols = [f for f in facts if isinstance(f, SymbolFact)]
+        # Line order decides which symbols survive dedup and the per-file cap, whatever
+        # order the engine emitted them in.
+        symbols.sort(key=lambda s: (s.location.path, s.location.line, s.name))
         defined = {(s.name, s.location.path, s.location.line) for s in symbols}
         names: dict[str, list[str]] = {}
         unlisted = []
@@ -595,7 +598,10 @@ class AssessmentService:
                 published = self._publisher.publish_staged(staged)
                 assert published.artifact_id is not None
                 self._log.attach(
-                    assessment.id, published.artifact_id, sha256_hex(staged.artifact.payload)
+                    assessment.id,
+                    published.artifact_id,
+                    sha256_hex(staged.artifact.payload),
+                    document=staged.artifact,
                 )
             uow.commit()
         return assessment, result
@@ -774,21 +780,31 @@ class AssessmentService:
         artifact: ArtifactRef | StagedArtifact[AssessmentArtifact],
         candidates: Sequence[FindingCandidate],
     ) -> Assessment:
-        """`_record_findings`, and each crasher's reproducing input confirms its finding (E0)."""
+        """`_record_findings`, and each crasher's reproducing input confirms its finding (E0).
+        A finding no crasher of the run states a severity for is refused, with everything the
+        run wrote, unless it has a vector its challenge can be admitted against; the check
+        runs in the transaction that admits the challenge, after intake has bound each crasher
+        to its finding in this repository."""
         assert self._decisions is not None
         with self._uow.write() as uow:
             recorded, report, taken = self._record_findings(doc, assessment, artifact, candidates)
-            assert report.id is not None
-            self._decisions.record_reproduced(
-                recorded,
-                report.id,
-                {taken.findings[Label(c.id)]: c.reproducer.sha256 for c in doc.crashers},
-                {
-                    taken.findings[Label(c.id)]: (c.id, c.challenged_vector)
-                    for c in doc.crashers
-                    if c.challenged_vector is not None
-                },
+            assert report.id is not None and recorded.id is not None
+            on = {c.id: taken.findings[Label(c.id)] for c in doc.crashers}
+            stated = {on[c.id] for c in doc.crashers if c.severity_proposal}
+            self._decisions.require_challengeable(
+                self._inventory.get_ref(recorded.repository_ref_id).repository_id,
+                set(on.values()) - stated,
+                replay=(recorded.id, report.id),
             )
+            # a finding's confirmation cites the reproducer its challenge rides on, so a
+            # sibling crasher's digest never refuses that challenge's evidence
+            reproducers = {on[c.id]: c.reproducer.sha256 for c in doc.crashers}
+            challenges = {}
+            for c in doc.crashers:
+                if c.challenged_vector is not None:
+                    reproducers[on[c.id]] = c.reproducer.sha256
+                    challenges[on[c.id]] = (c.id, c.challenged_vector)
+            self._decisions.record_reproduced(recorded, report.id, reproducers, challenges)
             uow.commit()
         return recorded
 
@@ -844,6 +860,24 @@ class AssessmentService:
             uow.commit()
         return recorded, report, taken
 
+    def _refuse_unchallengeable(self, doc: AssessmentArtifact, assessment: Assessment) -> None:
+        """`_record_fuzz`'s challengeability refusal, before a new run's bytes are staged, so a
+        refused run leaves nothing behind. A crasher names its finding, or (stating a severity,
+        as every crasher without a challenged vector does) lands where intake's read-only match
+        binds its fingerprint; the transaction's check still decides against what it wrote."""
+        assert self._decisions is not None and self._intake is not None
+        repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
+        named = {UUID(c.finding_id) for c in doc.crashers if c.finding_id}
+        stated = {UUID(c.finding_id) for c in doc.crashers if c.finding_id and c.severity_proposal}
+        unnamed = {Label(c.id) for c in doc.crashers if c.severity_proposal and not c.finding_id}
+        if named - stated and unnamed:
+            candidates = FindingCandidate.of_fuzz(doc.crashers, repository_id)
+            matched = self._intake.matches(
+                repository_id, [c for c in candidates if c.label in unnamed]
+            )
+            stated.update(f for f in matched if f is not None)
+        self._decisions.require_challengeable(repository_id, named - stated)
+
     def _prepare_record(
         self,
         doc: AssessmentArtifact,
@@ -897,6 +931,8 @@ class AssessmentService:
             assert row.id is not None
             original = doc if row.digest == digest else written
             return original, ArtifactRef(id=row.id, name=doc.name, digest=row.digest)
+        if kind == AssessmentKind.FUZZ and doc.crashers:
+            self._refuse_unchallengeable(doc, assessment)
         if schema == ThreatModelArtifact.schema:
             contracts.validate_json("threat-model#/$defs/canonical_write", written.payload)
         elif schema == ReportArtifact.schema:
@@ -960,7 +996,7 @@ class AssessmentService:
                 prepared, reference = self._prepare_record(doc, assessment, artifact)
                 assert isinstance(reference, ArtifactRef)
                 doc, artifact_id = prepared, reference.id
-            recorded, report = self._log.add(assessment, artifact_id, digest)
+            recorded, report = self._log.add(assessment, artifact_id, digest, document=doc)
             uow.commit()
         return self._read(recorded), report
 
@@ -988,6 +1024,7 @@ class AssessmentService:
             ),
             artifact_id,
             sha256_hex(doc.payload),
+            document=doc,
         )[0]
 
     def check_audit(self, doc: AssessmentArtifact) -> LintReport:
