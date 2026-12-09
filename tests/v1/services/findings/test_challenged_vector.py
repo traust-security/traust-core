@@ -416,6 +416,20 @@ def challenge(vector: str, *metrics: tuple[str, str, str]) -> dict[str, Any]:
     }
 
 
+def countersign_a_lowering(engine: Engine, assessment_id: UUID, finding: Finding) -> None:
+    """Triage's cited corrected Base (`CORRECTED`, PR:H) on a reported finding, applied by a
+    person's countersign (D17)."""
+    triaged(engine, finding, assessment_id, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
+    decisions(engine).decide(
+        RecordDecision(
+            finding_id=finding.id,
+            rationale="the cited guard holds: an admin session is required",
+            challenged_cvss_vector=CORRECTED,
+        ),
+        PERSON,
+    )
+
+
 def test_a_cited_lowering_is_admitted_rescored_and_waits_for_a_countersign(engine: Engine) -> None:
     assessment, finding = reported(engine, NVD)
     made = triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))

@@ -4,6 +4,7 @@ and the refusal of everything the catalog does not serve."""
 
 from __future__ import annotations
 
+import hashlib
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -14,9 +15,18 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import T0, Seed
+from tests.v1.services.findings.test_challenged_vector import (
+    CORRECTED,
+    NVD,
+    PERSON,
+    countersign_a_lowering,
+)
+from tests.v1.services.findings.test_triage_record import decisions
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ValidationError
+from traust_core.v1.models.cvss import cvss_computed_score, severity_of
 from traust_core.v1.models.dashboard import DashboardOrder, DashboardQuery, Measure, Subject
+from traust_core.v1.models.findings import RecordDecision
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.traust.findings.dashboard_facts import _facts_sql
@@ -27,6 +37,7 @@ HUMAN = "human:analyst@example.com"
 CRITICAL_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 9.8
 HIGH_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"  # 7.5
 MEDIUM_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"  # 5.3
+ACCEPTED_AS_PUBLISHED = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
 
 
 def _seed(engine: Engine) -> dict[str, object]:
@@ -510,7 +521,7 @@ def test_cvss_sum_is_the_sum_of_the_views_scores(backend: str, tmp_path) -> None
         context.__dict__["database"] = engine
         services = context.services()
         views = [services.findings.get(f) for f in seeded["findings"]]
-        scored = [v for v in views if v.cvss_score is not None]
+        scored = [v for v in views if v.effective_cvss_score is not None]
 
         def said(**kw: Any) -> float | None:
             return (
@@ -521,10 +532,77 @@ def test_cvss_sum_is_the_sum_of_the_views_scores(backend: str, tmp_path) -> None
                 .measures["cvss_sum"]
             )
 
-        assert said() == pytest.approx(sum(float(v.cvss_score) for v in scored))
+        assert said() == pytest.approx(sum(float(v.effective_cvss_score) for v in scored))
         assert said(repository_ids=(seeded["repo"],)) == pytest.approx(
-            sum(float(v.cvss_score) for v in scored if v.finding.repository_id == seeded["repo"])
+            sum(
+                float(v.effective_cvss_score)
+                for v in scored
+                if v.finding.repository_id == seeded["repo"]
+            )
         )
         assert said(where={"state": ("accepted",)}) == pytest.approx(
-            sum(float(v.cvss_score) for v in scored if v.state() == "accepted")
+            sum(float(v.effective_cvss_score) for v in scored if v.state() == "accepted")
+        )
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_accepted_risk_sums_a_countersigned_lowering_at_its_effective_score(
+    backend: str, tmp_path: Path
+) -> None:
+    """D34: Accepted Risk's `cvss_sum` counts an applied lowering's score, never the published
+    one the view still serves (D20)."""
+    with contract_db(backend, tmp_path) as engine:
+        with SqlTraustUnitOfWork(engine) as uow:
+            s = Seed(uow)
+            audit = s.assessment(s.repository_ref(repository := s.repository()), occurred_at=T0)
+            lowered, other = (
+                s.finding(
+                    repository, title=title, fingerprint=hashlib.sha256(title.encode()).hexdigest()
+                )
+                for title in ("Lowered", "Accepted as published")
+            )
+            for finding, vector in ((lowered, NVD), (other, ACCEPTED_AS_PUBLISHED)):
+                s.occurrence(
+                    finding,
+                    audit,
+                    severity=str(severity_of(vector)),
+                    cvss_vector=vector,
+                    cvss_score=cvss_computed_score(vector),
+                )
+            uow.commit()
+        countersign_a_lowering(engine, audit.id, lowered)
+        for finding in (lowered, other):
+            decisions(engine).decide(
+                RecordDecision(
+                    finding_id=finding.id,
+                    rationale="compensating control in place until the next release",
+                    validity="confirmed",
+                    resolution="risk_accepted",
+                ),
+                PERSON,
+            )
+        context = Context(Config(home=tmp_path), clock=FixedClock(T0))
+        context.__dict__["database"] = engine
+        services = context.services()
+        shown = services.findings.get(lowered.id)
+
+        accepted = services.dashboards.query(
+            DashboardQuery(
+                subject="findings",
+                measures=("findings", "cvss_sum"),
+                where={"state": ("accepted",)},
+            )
+        ).rows[0]
+
+        published, effective = cvss_computed_score(NVD), cvss_computed_score(CORRECTED)
+        assert (shown.cvss.challenge.status, shown.cvss_score, shown.effective_cvss_score) == (
+            "applied",
+            published,
+            effective,
+        )
+        assert accepted.measures["findings"] == 2.0
+        counted = effective + cvss_computed_score(ACCEPTED_AS_PUBLISHED)
+        assert accepted.measures["cvss_sum"] == pytest.approx(float(counted))
+        assert accepted.measures["cvss_sum"] != pytest.approx(
+            float(published + cvss_computed_score(ACCEPTED_AS_PUBLISHED))
         )
