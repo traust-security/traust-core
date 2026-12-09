@@ -605,11 +605,15 @@ def test_a_row_recorded_before_its_advisory_was_stored_still_binds(context: Any,
     assert evidence.dependency.advisory == "GHSA-m425-mq94-257g"
 
 
-def test_a_prepared_item_binds_its_rows_by_the_documents_own_artifact(
+def test_a_prepared_item_passes_each_documents_own_artifact_to_the_row_binding(
     context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Triage binds a document's rows through that artifact, where intake's recorded rows are
-    read first (D31), never through the assessment alone."""
+    """Triage hands intake the artifact whose rows it binds, the key its recorded rows are
+    read by once they exist (D31)."""
+    from traust_core.v1.models.artifacts import ReportArtifact
+    from traust_core.v1.models.assessment import Artifact
+    from traust_core.v1.repositories.objects.store import ObjectStore
+    from traust_core.v1.services.exposure import StoredAdvisories
     from traust_core.v1.services.findings import decisions
     from traust_core.v1.services.findings.intake import FindingIntake
 
@@ -620,13 +624,20 @@ def test_a_prepared_item_binds_its_rows_by_the_documents_own_artifact(
     bound: list[UUID | None] = []
     stored, candidates = decisions.stored_bytes, FindingIntake.row_candidates
 
-    def reading(objects: Any, artifact: Any) -> bytes:
+    def reading(objects: ObjectStore, artifact: Artifact) -> bytes:
         read.append(artifact.id)
         return stored(objects, artifact)
 
-    def binding(self: FindingIntake, *args: Any, **kwargs: Any) -> Any:
-        bound.append(kwargs.get("artifact_id"))
-        return candidates(self, *args, **kwargs)
+    def binding(
+        self: FindingIntake,
+        assessment: Assessment,
+        doc: ReportArtifact | VulnFindingsArtifact,
+        *,
+        artifact_id: UUID | None = None,
+        advisories: StoredAdvisories | None = None,
+    ) -> list[frozenset[UUID]]:
+        bound.append(artifact_id)
+        return candidates(self, assessment, doc, artifact_id=artifact_id, advisories=advisories)
 
     monkeypatch.setattr(decisions, "stored_bytes", reading)
     monkeypatch.setattr(FindingIntake, "row_candidates", binding)
