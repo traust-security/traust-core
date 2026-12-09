@@ -292,14 +292,22 @@ class FindingIntake:
         return found
 
     def bindings(
-        self, assessment: Assessment, doc: ReportArtifact, *, strict: bool = False
+        self,
+        assessment: Assessment,
+        doc: ReportArtifact,
+        *,
+        artifact_id: UUID | None = None,
+        strict: bool = False,
+        advisories: StoredAdvisories | None = None,
     ) -> AssessmentIntakeBindings:
         """The report's row labels bound to the findings its assessment admitted — the rule
         the `intake_bindings` doors serve. A row that identifies no admitted finding is left
         out; a view read just carries no prose for it. `strict` (the doors) refuses an
         admitted finding no row covers. Coverage counts every row, not the label map: a
         report may repeat a label across rows naming different findings."""
-        rows = self.row_findings(assessment, doc, strict=strict)
+        rows = self.row_findings(
+            assessment, doc, artifact_id=artifact_id, strict=strict, advisories=advisories
+        )
         bound = {
             Label(row.id): finding_id
             for row, finding_id in zip(doc.findings, rows, strict=True)
@@ -312,6 +320,7 @@ class FindingIntake:
         assessment: Assessment,
         doc: ReportArtifact | VulnFindingsArtifact,
         *,
+        artifact_id: UUID | None = None,
         strict: bool = False,
         advisories: StoredAdvisories | None = None,
     ) -> list[UUID | None]:
@@ -321,7 +330,9 @@ class FindingIntake:
         finding no row covers."""
         rows = [
             next(iter(bound)) if len(bound) == 1 else None
-            for bound in self.row_candidates(assessment, doc, advisories=advisories)
+            for bound in self.row_candidates(
+                assessment, doc, artifact_id=artifact_id, advisories=advisories
+            )
         ]
         if strict and {f for f in rows if f is not None} != set(self._admitted(assessment)):
             raise IntegrityError(
@@ -334,6 +345,7 @@ class FindingIntake:
         assessment: Assessment,
         doc: ReportArtifact | VulnFindingsArtifact,
         *,
+        artifact_id: UUID | None = None,
         advisories: StoredAdvisories | None = None,
     ) -> list[frozenset[UUID]]:
         """Each report or scan row's admitted findings, in row order: empty for a row that
@@ -347,6 +359,9 @@ class FindingIntake:
         candidate (recording couldn't have used it either); a row with none raises
         `UnboundRowError`. The repository and its retained claim identities are read once for
         the whole document, not per row."""
+        # NEED(report-row-binding): rows intake recorded for `artifact_id` (contracts#215's
+        # `report_row_binding`, traust-core#592) bind first, a held row to none; only a
+        # document recorded before them is rebuilt below (D31).
         assert assessment.id is not None
         admitted = set(self._admitted(assessment))
         with self._uow as uow:

@@ -600,7 +600,9 @@ class FindingDecisions:
                 anyones = True
                 continue
             try:
-                rows = self._intake.row_candidates(assessment, doc, advisories=self._advisories)
+                rows = self._intake.row_candidates(
+                    assessment, doc, artifact_id=artifact.id, advisories=self._advisories
+                )
             except UnboundRowError as error:
                 self._degraded(assessment, artifact, error, "can't be bound to its findings")
                 anyones = True

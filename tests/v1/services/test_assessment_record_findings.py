@@ -605,6 +605,35 @@ def test_a_row_recorded_before_its_advisory_was_stored_still_binds(context: Any,
     assert evidence.dependency.advisory == "GHSA-m425-mq94-257g"
 
 
+def test_a_prepared_item_binds_its_rows_by_the_documents_own_artifact(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Triage binds a document's rows through that artifact, where intake's recorded rows are
+    read first (D31), never through the assessment alone."""
+    from traust_core.v1.services.findings import decisions
+    from traust_core.v1.services.findings.intake import FindingIntake
+
+    assessment = record(
+        context, report(finding("CODE-1", "cmd/main.go")), ref, AssessmentKind.CONTAINER
+    )
+    read: list[UUID | None] = []
+    bound: list[UUID | None] = []
+    stored, candidates = decisions.stored_bytes, FindingIntake.row_candidates
+
+    def reading(objects: Any, artifact: Any) -> bytes:
+        read.append(artifact.id)
+        return stored(objects, artifact)
+
+    def binding(self: FindingIntake, *args: Any, **kwargs: Any) -> Any:
+        bound.append(kwargs.get("artifact_id"))
+        return candidates(self, *args, **kwargs)
+
+    monkeypatch.setattr(decisions, "stored_bytes", reading)
+    monkeypatch.setattr(FindingIntake, "row_candidates", binding)
+    assert list(_prepared(context, assessment).values()) == [(StatedAdvisory(),)]
+    assert read and bound == read and None not in bound
+
+
 def test_a_missing_document_leaves_the_items_unknown_not_the_request_failed(
     context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
