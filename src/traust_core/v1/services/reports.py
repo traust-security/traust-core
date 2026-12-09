@@ -217,8 +217,10 @@ class ReportService:
                 # from before digest keys, and the one that lands first keeps it
                 self._log.serialize_imported(f"{FILE_KIND}-key:{known.uri}")
                 self._restore(known, body)
-                # the uri locates the bytes, the digest proves them
-                self._objects.read(ObjectKey.parse(known.uri), digest)
+                try:  # the uri locates the bytes, the digest proves them
+                    self._objects.read(ObjectKey.parse(known.uri), digest)
+                except NotFoundError as error:  # pruned mid-build: not the request's fault
+                    raise IntegrityError(f"report {digest}: its file left the store") from error
                 uow.commit()
             return known
         # keyed by digest: a retried order's other render never shares a key with this one

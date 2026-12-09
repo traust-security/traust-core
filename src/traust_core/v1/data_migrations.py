@@ -275,14 +275,19 @@ def _one_runner(engine: Engine) -> Iterator[None]:
     if engine.dialect.name != "postgresql":
         yield
         return
-    with engine.connect() as conn:
-        try:
-            conn.exec_driver_sql("SELECT pg_advisory_lock(hashtext('traust-core:data-channel'))")
-            conn.commit()
-        except Exception as error:
-            raise DataMigrationError(
-                f"could not take the data channel's runner lock ({type(error).__name__})"
-            ) from error
+    conn: sa.Connection | None = None
+    try:
+        conn = engine.connect()
+        conn.exec_driver_sql("SELECT pg_advisory_lock(hashtext('traust-core:data-channel'))")
+        conn.commit()
+    except Exception as error:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        raise DataMigrationError(
+            f"could not take the data channel's runner lock ({type(error).__name__})"
+        ) from error
+    with conn:
         try:
             yield
         finally:

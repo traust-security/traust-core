@@ -358,3 +358,18 @@ def test_a_failed_lock_release_ends_the_session_instead_of_pooling_the_lock() ->
     with data_migrations._one_runner(engine):
         pass
     assert getattr(engine.connect(), "invalidated", False)  # its close releases the lock
+
+
+def test_a_database_gone_before_the_lock_is_a_one_line_refusal() -> None:
+    from types import SimpleNamespace
+
+    def gone() -> None:
+        raise RuntimeError("connection refused to host db.internal")
+
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"), connect=gone)
+    with (
+        pytest.raises(data_migrations.DataMigrationError, match="runner lock") as refused,
+        data_migrations._one_runner(engine),  # type: ignore[arg-type]
+    ):
+        pass
+    assert "db.internal" not in str(refused.value)

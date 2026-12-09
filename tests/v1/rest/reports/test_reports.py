@@ -646,3 +646,28 @@ def test_a_restore_the_store_refuses_is_never_logged_as_restored(
         failed = request(client, context, report="findings-rollup")
     assert failed.status_code >= 500
     assert not [r for r in caplog.records if "restored" in r.getMessage()]
+
+
+def test_a_file_pruned_while_it_is_rebuilt_is_not_a_bad_request(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from traust_core.v1.errors import IntegrityError, NotFoundError
+
+    queued = request(client, context, report="findings-rollup").json()
+    services = context.services()
+    order = services.ops.get(queued["order_id"])
+    rendered = SimpleNamespace(body="one", stem="findings-rollup")
+    monkeypatch.setattr(type(services.insight), "render", lambda *_: rendered)
+    services.reports.build(order)
+    real = type(context.object_store).read
+
+    def pruned_meanwhile(self: object, key: object, sha256: str) -> bytes:
+        if str(key).startswith("reports/") and "/inputs/" not in str(key):
+            raise NotFoundError(f"object {key}")
+        return real(self, key, sha256)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(type(context.object_store), "read", pruned_meanwhile)
+    with pytest.raises(IntegrityError, match="left the store"):  # write-rejected, not bad_request
+        services.reports.build(order)
