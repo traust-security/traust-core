@@ -481,7 +481,7 @@ def test_a_manifest_that_fails_its_digest_is_rebuilt_not_a_conflict(
     assert again.status_code == 202 and again.json()["order_id"] != first["order_id"]
 
 
-def test_a_request_tries_only_the_newest_few_builds_for_a_file(
+def test_a_request_reads_its_builds_manifests_in_one_batch(
     context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from traust_core.v1.repositories.objects.store import ObjectKey
@@ -506,7 +506,95 @@ def test_a_request_tries_only_the_newest_few_builds_for_a_file(
     again = request(client, context, report="findings-rollup")
 
     assert again.status_code == 202
-    assert len(read) <= 3  # five lost files cost three manifest reads, not five
+    assert len(read) == 1  # five builds, one batched manifest read, not one per build
+
+
+def test_an_intact_build_behind_three_newer_lost_files_still_answers(
+    context: Context, client: TestClient
+) -> None:
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    seed_critical(context)
+    orders = []
+    for refresh in (False, True, True, True):
+        orders.append(request(client, context, report="findings-rollup", refresh=refresh).json())
+        build_next(context)
+    oldest = _file_key(context, client, orders[0]["order_id"])
+    for order in orders[1:]:
+        if (key := _file_key(context, client, order["order_id"])) != oldest:
+            context.object_store.delete(ObjectKey.parse(key))
+
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 200 and again.json()["order_id"] == orders[0]["order_id"]
+
+
+def test_a_rebuild_whose_digest_keyed_file_was_tampered_with_fails(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from traust_core.v1.errors import IntegrityError
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    queued = request(client, context, report="findings-rollup").json()
+    services = context.services()
+    order = services.ops.get(queued["order_id"])
+    rendered = SimpleNamespace(body="one", stem="findings-rollup")
+    monkeypatch.setattr(type(services.insight), "render", lambda *_: rendered)
+    first = services.reports.build(order)
+    context.object_store.put(ObjectKey.parse(first.uri), b"tampered")
+
+    with pytest.raises(IntegrityError):  # the uri locates the bytes; only the digest proves them
+        services.reports.build(order)
+
+
+def test_a_retried_orders_shared_key_is_never_written(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from traust_core.v1.errors import IntegrityError
+    from traust_core.v1.models.assessment import Artifact
+    from traust_core.v1.models.integrity import sha256_hex
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    queued = request(client, context, report="findings-rollup").json()
+    services = context.services()
+    order = services.ops.get(queued["order_id"])
+    legacy = f"reports/{order.id}/findings-rollup.md"
+    with SqlTraustUnitOfWork(context.database) as uow:  # its key, emptied by a prune
+        uow.artifacts.get_or_add(Artifact(digest=sha256_hex(b"one"), kind="report", uri=legacy))
+        uow.commit()
+    retried = order.model_copy(update={"lease_generation": 2})  # claimed twice: two renders
+    monkeypatch.setattr(type(services.ops), "get", lambda self, order_id: retried)
+    rendered = SimpleNamespace(body="one", stem="findings-rollup")
+    monkeypatch.setattr(type(services.insight), "render", lambda *_: rendered)
+
+    with pytest.raises(IntegrityError, match="shared"):
+        services.reports.build(order)
+    assert not context.object_store.exists(ObjectKey.parse(legacy))  # never raced into
+
+
+def test_a_build_that_cannot_publish_its_file_fails_as_write_rejected(
+    context: Context,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from traust_core.v1.errors import IntegrityError
+    from traust_core.v1.services.reports import ReportService
+
+    queued = request(client, context, report="findings-rollup").json()
+
+    def refuse(self: object, order: object) -> None:
+        raise IntegrityError("report key holds another render")
+
+    monkeypatch.setattr(ReportService, "build", refuse)
+    with caplog.at_level("WARNING"):
+        build_next(context)
+    report = client.get(f"/v1/reports/{queued['order_id']}", headers=bearer(context)).json()
+    assert report["status"] == "failed" and report["reason"] == "write-rejected"
+    assert not [r for r in caplog.records if r.exc_info]  # a refusal, not a crash
 
 
 def test_a_restore_the_store_refuses_is_never_logged_as_restored(

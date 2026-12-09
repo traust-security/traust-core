@@ -45,7 +45,7 @@ FILE_KIND = "report"
 _PRIORITY = 100  # lower runs sooner; reports queue behind the engine's work
 _IN_FLIGHT = frozenset({OrderState.PLANNED, OrderState.QUEUED, OrderState.LEASED})
 _BUILT = frozenset({OrderState.SUCCEEDED, OrderState.DEGRADED})
-_SERVABLE = 3  # newest builds tried for a file: retention prunes the oldest first
+_SERVABLE = 10  # the newest builds tried for a stored file
 _STATUS = {
     OrderState.PLANNED: ReportStatus.QUEUED,
     OrderState.AWAITING_APPROVAL: ReportStatus.QUEUED,
@@ -147,8 +147,10 @@ class ReportService:
         newest build's id however it ended."""
         builds = self._ops.list_with_input(REPORT_ASSET, input_id, _BUILT, _SERVABLE)
         newest = builds[0].id if builds else None
+        files = self._files(builds)
+        stored: dict[str, bool] = {}  # rebuilds reuse one file's row: each key is checked once
         for order in builds:
-            if (built := self._built(order)) is not None:
+            if (built := self._built(order, files, stored)) is not None:
                 return order, built, newest
         return None, None, newest
 
@@ -208,10 +210,15 @@ class ReportService:
         name = f"{rendered.stem}.{document.format.suffix}"
         # the same bytes are one row: refill its key if a prune emptied it
         if (known := self._log.imported(digest)) is not None:
-            self._restore(known, body)
-            if not known.uri.startswith(f"reports/{digest}/"):
-                # an order-keyed file from before digest keys can hold that order's other render
-                self._objects.read(ObjectKey.parse(known.uri), digest)
+            key = ObjectKey.parse(known.uri)
+            if self._shared(known, digest):
+                if not self._objects.exists(key):
+                    raise IntegrityError(
+                        f"report {digest}: its key {key} is shared by a retried order's renders"
+                    )
+            else:
+                self._restore(known, body)
+            self._objects.read(key, digest)  # the uri locates the bytes, the digest proves them
             return known
         # keyed by digest: a retried order's other render never shares a key with this one
         ref = self._objects.put(ObjectKey.parse(f"reports/{digest}/{name}"), body)
@@ -222,23 +229,57 @@ class ReportService:
             uow.commit()
         return built  # the worker records it as the order's output, in its run manifest
 
-    def _built(self, order: RunOrder) -> Artifact | None:
+    def _shared(self, known: Artifact, digest: str) -> bool:
+        """An order-keyed file from before digest keys whose order ran more than once: that
+        order's renders can share the key, so it is never written, only read."""
+        prefix, _, rest = known.uri.partition("/")
+        if prefix != "reports" or rest.startswith(f"{digest}/"):
+            return False
+        try:
+            return (self._ops.get(UUID(rest.split("/")[0])).lease_generation or 0) > 1
+        except (ValueError, NotFoundError):
+            return True
+
+    def _built(
+        self,
+        order: RunOrder,
+        files: dict[UUID, Artifact] | None = None,
+        stored: dict[str, bool] | None = None,
+    ) -> Artifact | None:
         """The order's report file, only when its bytes are still in the store: a build whose
         manifest or file was pruned is not a build to serve."""
-        if order.artifact_id is None or order.state not in _BUILT:
+        found = files if files is not None else self._files([order])
+        if (file := found.get(order.id)) is None:  # type: ignore[arg-type]
             return None
+        stored = {} if stored is None else stored
+        if file.uri not in stored:
+            stored[file.uri] = self._objects.exists(ObjectKey.parse(file.uri))
+        return file if stored[file.uri] else None
+
+    def _files(self, orders: list[RunOrder]) -> dict[UUID, Artifact]:
+        """Each built order's recorded report file: the manifests in one read when they all
+        load, else one by one; the files' rows in one read."""
+        built = [o for o in orders if o.artifact_id is not None and o.state in _BUILT]
         try:
-            outputs = self._ops.manifests_of([order])[order.id].outputs  # type: ignore[index]
-        except NotFoundError:
-            log.warning("report order %s lost its run manifest", order.id)
-            return None
-        except IntegrityError:
-            log.warning("report order %s has a run manifest that fails its digest", order.id)
-            return None
-        files = [a for a in self._log.list_artifacts_by_ids(outputs) if a.kind == FILE_KIND]
-        if not files or not self._objects.exists(ObjectKey.parse(files[0].uri)):
-            return None
-        return files[0]
+            manifests = self._ops.manifests_of(built)
+        except (NotFoundError, IntegrityError):
+            manifests = {}
+            for order in built:
+                try:
+                    manifests.update(self._ops.manifests_of([order]))
+                except NotFoundError:
+                    log.warning("report order %s lost its run manifest", order.id)
+                except IntegrityError:
+                    log.warning(
+                        "report order %s has a run manifest that fails its digest", order.id
+                    )
+        ids = [i for manifest in manifests.values() for i in manifest.outputs]
+        rows = {a.id: a for a in self._log.list_artifacts_by_ids(ids) if a.kind == FILE_KIND}
+        files: dict[UUID, Artifact] = {}
+        for order_id, manifest in manifests.items():
+            if found := [rows[i] for i in manifest.outputs if i in rows]:
+                files[order_id] = found[0]
+        return files
 
     def _input(self, stored: Artifact) -> ReportInput:
         raw = self._objects.read(ObjectKey.parse(stored.uri), stored.digest)
@@ -276,6 +317,9 @@ class ReportWorker:
         except (ValidationError, NotFoundError) as error:
             log.warning("report order %s refused: %s", order.id, error)
             result = JobResult.refused(OrderReason.BAD_REQUEST)
+        except IntegrityError as error:
+            log.warning("report order %s not published: %s", order.id, error)
+            result = JobResult.failed(OrderReason.WRITE_REJECTED)
         except Exception:
             log.exception("report order %s failed", order.id)
             result = JobResult.failed(OrderReason.RUNNER_CRASHED)
