@@ -47,6 +47,28 @@ class SqlReportRowBindingRepository(SqlAppendOnlyRepository[ReportRowBinding]):
     spec = REPORT_ROW_BINDING
     record = ReportRowBinding
 
+    def add(self, record: ReportRowBinding) -> ReportRowBinding:
+        """Record a row once. The store records nothing for an identical retry (another
+        writer recorded the same row first): that row is the answer; any other row already
+        recorded at the position is refused by the store."""
+        record = self._to_record(record)
+        c = self.table.c
+        stmt = sa.insert(self.table).values(**self._values(record)).returning(c.id, c.created_at)
+        saved = self._execute(f"add {self.spec.name}", stmt).mappings().first()
+        if saved is not None:
+            return record.model_copy(update=dict(saved))
+        stored = self._one(
+            "the recorded row",
+            c.artifact_id == record.artifact_id,
+            c.ordinal == record.ordinal,
+        )
+        if stored is None or (stored.finding_id, stored.review_item_id) != (
+            record.finding_id,
+            record.review_item_id,
+        ):
+            raise ConflictError(f"report row {record.ordinal} is recorded otherwise")
+        return stored
+
     def list_for_artifacts(self, artifact_ids: Collection[UUID]) -> list[ReportRowBinding]:
         rows = self._many_in(
             "rows of report artifacts", self.table.c.artifact_id, list(artifact_ids)

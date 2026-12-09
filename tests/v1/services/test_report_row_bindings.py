@@ -7,6 +7,8 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+import pytest
+
 from tests.v1.services import test_assessment_record as recording
 from tests.v1.services.test_assessment_reaudit_moves import PERSON
 from tests.v1.services.test_assessment_record import record
@@ -177,3 +179,143 @@ def test_a_held_row_binds_nothing_until_settled_and_then_its_own_row(
         paths = {loc.path for loc in uow.locations.list_for_occurrences([occurrence.id])}
     assert paths == {"package.json", "web/package.json"}
     assert services.findings.report_row(old).id == "H-1"
+
+
+def _forget_rows(context: Any, assessment_id: UUID) -> None:
+    """The assessment's report as one recorded before contracts 0011: no recorded rows. The
+    store never deletes a row, so this test lifts the guard on its throwaway database."""
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [artifact] = uow.artifacts.list_for_assessment(assessment_id)
+        table = uow.report_row_bindings.table
+        name = "report_row_binding_reject_delete"
+        if context.database.dialect.name == "sqlite":
+            uow.connection.exec_driver_sql(f"DROP TRIGGER {name}")
+        else:
+            uow.connection.exec_driver_sql(
+                f"ALTER TABLE traust.report_row_binding DISABLE TRIGGER {name}"
+            )
+        uow.connection.execute(table.delete().where(table.c.artifact_id == artifact.id))
+        uow.commit()
+
+
+def _occurrences(context: Any, assessment_id: UUID) -> set[UUID]:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        return {o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)}
+
+
+def test_a_replayed_report_recorded_before_its_rows_admits_nothing_again(
+    context: Any, ref: UUID
+) -> None:
+    """A container report recorded before contracts 0011 files P by its path; the feed then
+    names P's package, so today P would resolve to E's exposure. Replaying the identical report
+    adds no occurrence, records no rows and files no finding."""
+    container = AssessmentKind.CONTAINER
+    advisory_id = _store_advisory(context, ADVISORY)
+    path_row = _widget("P-1", "package.json")
+    path_row["dependency"].pop("ecosystem")
+    rows = [path_row, _widget("E-1", "tools/package.json")]
+    first = record(context, report(*rows), ref, container)
+    before = _occurrences(context, first.id)
+    _forget_rows(context, first.id)
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+
+    again = record(context, report(*rows), ref, container)
+    assert again.id == first.id
+    assert _occurrences(context, first.id) == before
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [artifact] = uow.artifacts.list_for_assessment(first.id)
+        assert uow.report_row_bindings.list_for_artifacts([artifact.id]) == []
+
+
+def test_a_replayed_audit_recorded_before_its_rows_holds_nothing_again(
+    context: Any, ref: UUID
+) -> None:
+    """A secure-code report recorded before contracts 0011 names an advisory core didn't keep,
+    so its row is filed by its path. Once the advisory is ingested, replaying the identical
+    report requests no review and adds nothing; the strict door still binds the row."""
+    row = _widget("U-1", "package.json")
+    row["dependency"]["advisory"] = "CVE-2099-0999"
+    first = record(context, report(row), ref, CODE)
+    (finding_id,) = before = _occurrences(context, first.id)
+    _forget_rows(context, first.id)
+    _store_advisory(context, "CVE-2099-0999")
+
+    again = record(context, report(row), ref, CODE)
+    assert again.id == first.id
+    assert _occurrences(context, first.id) == before
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.review_items.list_for_finding(finding_id) == []
+    bound = context.services().assessment.intake_bindings(first.id).findings
+    assert bound == {"U-1": finding_id}
+
+
+def _hold(context: Any, ref: UUID, *rows: dict[str, Any]) -> tuple[UUID, Any, UUID]:
+    """Each row filed by its path, then re-audited at a second manifest too: held. The first
+    recorded finding, the re-audit, and the review holding its rows."""
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(rows[0]), ref, container)
+    (old,) = _occurrences(context, first.id)
+    moved = [r | {"locations": [*r["locations"], {"path": "web/package.json"}]} for r in rows]
+    again = record(context, report(*moved), ref, container)
+    assert old not in _occurrences(context, again.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [item] = [
+            i for i in uow.review_items.list_for_finding(old) if i.reason == "rebaseline_mapping"
+        ]
+    return old, again, item.id
+
+
+def _answer(context: Any, item_id: UUID, finding_id: UUID, decision: AttestationDecision) -> None:
+    from datetime import UTC, datetime
+
+    context.services().attestation.attest(
+        item_id,
+        PERSON,
+        decision,
+        RecordDecision(
+            finding_id=finding_id,
+            rationale="the same dependency finding at another manifest",
+            severity=Severity.HIGH,
+            reason="baseline_rewrite",
+            occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
+        ),
+    )
+
+
+@pytest.mark.parametrize("decision", [AttestationDecision.CONFIRM, AttestationDecision.REJECT])
+def test_a_feed_refusing_a_held_rows_identity_never_blocks_its_review(
+    context: Any, ref: UUID, decision: AttestationDecision
+) -> None:
+    """H states an npm package URL and no ecosystem; its advisory isn't kept, so it is filed by
+    its path, and a re-audit holds it. The advisory then arrives naming the module in PyPI
+    only: the identity H would take today contradicts its purl. Answering the review either
+    way still settles H's own row, as its report states it."""
+    held = _widget("H-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
+    held["dependency"].pop("ecosystem")
+    old, again, item_id = _hold(context, ref, held)
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("pypi", "example-widget"))
+
+    _answer(context, item_id, old, decision)
+    [bound] = _rows(context, again)
+    assert bound is not None and bound in _occurrences(context, again.id)
+    assert (bound == old) is (decision is AttestationDecision.CONFIRM)
+
+
+def test_held_rows_of_one_finding_settle_together_and_keep_the_stated_score(
+    context: Any, ref: UUID
+) -> None:
+    """Two held rows of one report name one finding; only the later states a vector. Settled
+    in one intake, the finding's one occurrence on the re-audit carries that vector."""
+    vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+    bare = _widget("H-1", "package.json")
+    bare["dependency"].pop("ecosystem")
+    scored = bare | {"cvss": {"vector": vector}, "severity": "critical"}
+    old, again, item_id = _hold(context, ref, bare, scored)
+    _answer(context, item_id, old, AttestationDecision.CONFIRM)
+    assert _rows(context, again) == [old, old]
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [occurrence] = [
+            o for o in uow.occurrences.list_for_assessment(again.id) if o.finding_id == old
+        ]
+    assert occurrence.cvss_vector == vector

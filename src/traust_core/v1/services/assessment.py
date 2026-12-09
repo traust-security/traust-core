@@ -8,7 +8,7 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, time
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import pydantic
@@ -834,15 +834,22 @@ class AssessmentService:
         with self._uow as uow:
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
             self._intake.check(repository_id, candidates)
+            replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
             recorded, report = self._record(doc, assessment, artifact)
             assert recorded.id is not None and report.id is not None
             if doc.schema not in _ROW_SCHEMAS:
                 taken = self._intake.accept(recorded.id, candidates)
                 uow.commit()
                 return recorded, report, taken
+            rows = self._intake.recorded_rows(report.id)
+            if replayed is not None and not rows:
+                # a replay of a report recorded before its rows were (contracts 0011): its
+                # rows are never admitted, held or bound again from today's feed
+                uow.commit()
+                return recorded, report, self._replayed(recorded, doc)
             ordinals = tuple(range(len(candidates)))
             held: dict[int, UUID] = {}
-            if hold_moves and not self._intake.recorded_rows(report.id):
+            if hold_moves and not rows:
                 # a replay keeps the rows its recording held or admitted (`accept`)
                 assert self._findings is not None
                 reviews = {
@@ -877,6 +884,17 @@ class AssessmentService:
             )
             stated.update(f for f in matched if f is not None)
         self._decisions.require_challengeable(repository_id, named - stated)
+
+    def _replayed(self, recorded: Assessment, doc: AssessmentArtifact) -> IntakeResult:
+        """What a replayed report recorded before contracts 0011 admitted, read and never
+        written: its rows bound as such a report is read (`FindingIntake.bindings`)."""
+        assert self._intake is not None
+        if doc.schema != ReportArtifact.schema:
+            return IntakeResult(findings={})
+        bound = self._intake.bindings(
+            recorded, cast(ReportArtifact, doc), advisories=self._advisories
+        )
+        return IntakeResult(findings=bound.findings)
 
     def _prepare_record(
         self,

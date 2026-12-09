@@ -37,3 +37,16 @@ def test_only_a_findings_documents_rows_are_recorded(seed: Seed) -> None:
     facts, finding = seed.artifact(kind="code-facts"), seed.finding()
     with pytest.raises(ConflictError):
         seed.report_row_binding(facts, ordinal=0, finding_id=finding.id)
+
+
+def test_an_identical_retry_returns_the_recorded_row(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
+    """The store records nothing for an identical row (a racing writer recorded it first):
+    adding it again answers with the recorded row, admitted or held."""
+    report, finding = seed.artifact(kind="report"), seed.finding()
+    review = seed.review_item(finding, reason="rebaseline_mapping")
+    admitted = seed.report_row_binding(report, ordinal=0, finding_id=finding.id)
+    held = seed.report_row_binding(report, ordinal=1, review_item_id=review.id)
+    again = seed.new_report_row_binding(report, ordinal=0, finding_id=finding.id)
+    assert uow.report_row_bindings.add(again).id == admitted.id
+    again = seed.new_report_row_binding(report, ordinal=1, review_item_id=review.id)
+    assert uow.report_row_bindings.add(again).id == held.id

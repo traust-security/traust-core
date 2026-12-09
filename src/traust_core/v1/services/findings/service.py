@@ -561,18 +561,27 @@ class FindingService:
                 self.intake.rebaseline([newest], review_item_id)
             findings: dict[Label, UUID] = {}
             created: list[UUID] = []
+            # a report's recorded held rows settle in one intake, in row order, as recording
+            # admits rows: candidates of one finding share what each row states (its score).
+            # Rows held before contracts 0011 settle one by one, as they always did.
+            recorded: dict[tuple[UUID, UUID], list[tuple[FindingCandidate, int]]] = {}
             for assessment_id, candidate, _, row in held:
                 if accepted:
                     candidate = candidate.model_copy(update={"finding_id": item.finding_id})
-                taken = (
-                    self.intake.accept(assessment_id, [candidate])
-                    if row is None
-                    else self.intake.accept(
-                        assessment_id,
-                        [candidate],
-                        rows=ReportRows(row.artifact_id, (row.ordinal,)),
-                        settles=review_item_id,
+                if row is None:
+                    taken = self.intake.accept(assessment_id, [candidate])
+                    findings |= taken.findings
+                    created += taken.created
+                else:
+                    recorded.setdefault((assessment_id, row.artifact_id), []).append(
+                        (candidate, row.ordinal)
                     )
+            for (assessment_id, artifact_id), rows in recorded.items():
+                taken = self.intake.accept(
+                    assessment_id,
+                    [c for c, _ in rows],
+                    rows=ReportRows(artifact_id, tuple(o for _, o in rows)),
+                    settles=review_item_id,
                 )
                 findings |= taken.findings
                 created += taken.created
@@ -639,14 +648,22 @@ class FindingService:
             keys = self.intake.identities(candidates)
             if recorded:
                 by_key = {moved(m): m for m in proposed}
+                stated = REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id)
                 for row in sorted(recorded, key=lambda r: r.ordinal):
                     if row.ordinal >= len(candidates):
                         raise IntegrityError(
                             f"report artifact {artifact.id}: held row {row.ordinal} is "
                             f"recorded, but the report has {len(candidates)}"
                         )
-                    candidate = candidates[row.ordinal]
-                    held.append((assessment.id, candidate, by_key.get(keys[row.ordinal]), row))
+                    candidate, move = candidates[row.ordinal], by_key.get(keys[row.ordinal])
+                    try:
+                        self.intake.check(repository_id, [candidate])
+                    except ValidationError:
+                        # the row passed intake when it was held; today's feed refuses the
+                        # identity it would take now (a package another ecosystem's), so it
+                        # settles as its report states it, and proposes no move
+                        candidate, move = stated[row.ordinal], None
+                    held.append((assessment.id, candidate, move, row))
                 continue
             by_row = dict(zip(keys, candidates, strict=True))
             held += [(assessment.id, by_row[moved(m)], m, None) for m in proposed]
