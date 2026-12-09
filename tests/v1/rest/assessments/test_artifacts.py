@@ -60,7 +60,28 @@ def test_the_listing_serves_every_document_in_creation_order(
         "kind",
         "uri",
         "created_at",
+        "role",
     }
+
+
+def test_the_listing_carries_the_documents_role(context: Context, client: TestClient) -> None:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        seeded = Seed(uow)
+        assessment = seeded.assessment(seeded.repository_ref())
+        baseline = seeded.artifact(assessment, kind="report", digest="sha256:b", role="baseline")
+        apart()
+        seeded.artifact(assessment, kind="report", digest="sha256:c", role="cumulative")
+        apart()
+        seeded.artifact(assessment, kind="triage", digest="sha256:t")
+        uow.commit()
+    response = client.get(f"/v1/assessments/{assessment.id}/artifacts", headers=bearer(context))
+    assert response.status_code == 200, response.text
+    assert [(row["kind"], row["role"]) for row in response.json()] == [
+        ("report", "baseline"),
+        ("report", "cumulative"),
+        ("triage", None),
+    ]
+    assert response.json()[0]["id"] == str(baseline.id)
 
 
 def test_the_listing_serves_one_kind_on_request(context: Context, client: TestClient) -> None:

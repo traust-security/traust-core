@@ -7,8 +7,11 @@ import json
 import os
 import re
 import shutil
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import sys
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +23,7 @@ from traust_core.v1.context.tools import (
     yara_engine,
 )
 from traust_core.v1.errors import ConfigError, TraustError, ValidationError
+from traust_core.v1.models.dependencies import FailureReason, RunFailure
 from traust_core.v1.models.rule_mining import RuleQualityReport
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner, ProcessTimeout
@@ -43,16 +47,24 @@ from traust_core.v1.providers.tools.yara import YARA_TIMEOUT
 from traust_core.v1.services.provider_catalog import ToolStamp
 
 if TYPE_CHECKING:
+    from traust_core.v1.context.config import ProcessConfig
     from traust_core.v1.context.context import Context
 
 Doc = dict[str, Any]
 HEAD_SECONDS = 15.0
-# osv-scanner exits 0 (no vulnerabilities), 1 (found) or 128 (no packages); anything else is an
-# error even with JSON: a missing offline database exits 127 with a clean-looking result.
-OSV_SCANNER_OK_EXITS = (0, 1, 128)
+# osv-scanner exits 0 (no vulnerabilities) or 1 (found); 128 (no package sources) scanned nothing
+# (`_not_scanned`); anything else is an error even with JSON: a missing offline database exits 127
+# with a clean-looking result.
+OSV_SCANNER_OK_EXITS = (0, 1)
+# Env vars osv-scanner reads to locate an adopter-provided offline OSV database.
+OSV_SCANNER_KEEP_ENV = ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME")
+# Everything osv-scanner's offline database location depends on (`osv_cache_dirs`).
+OSV_CACHE_ENV = ("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY", "XDG_CACHE_HOME", "HOME", "TMPDIR")
 OSV_AIR_GAPPED_HELP = (
     "air-gapped OSV scanning needs osv-scanner and an offline OSV database, both "
-    "provided by you (the harness installs neither) — see docs/setup.md "
+    "provided by you (the harness installs neither); a traust.yaml process.keep_env is the "
+    f"whole subprocess environment, so it must list {' or '.join(OSV_SCANNER_KEEP_ENV)} "
+    "when that variable locates the database — see docs/setup.md "
     '"Air-gapped OSV scanning"'
 )
 GOVULNCHECK_ROLE = (
@@ -71,7 +83,12 @@ def opengrep_quality_report(
     """Run the native rule-quality gate without opening the record store."""
     runner = _runner(ctx, ("opengrep", binary), max(timeout, opengrep.SCAN_TIMEOUT))
     with checked_rules(
-        rules, runner, load=yaml_documents, binary=binary, timeout=timeout
+        rules,
+        runner,
+        load=yaml_documents,
+        binary=binary,
+        timeout=timeout,
+        offline=ctx.config.air_gapped,
     ) as checked:
         return checked.report
 
@@ -105,6 +122,7 @@ def opengrep_report(
         additive=((adopter_pack,) if adopter_pack else ()) + tuple(add_rules),
         timeout=timeout,
         opengrep_bin=binary,
+        offline=ctx.config.air_gapped,
     )
 
 
@@ -130,6 +148,7 @@ def intake_opengrep_rules(
         load=yaml_documents,
         timeout=timeout,
         binary=binary,
+        offline=ctx.config.air_gapped,
     )
 
 
@@ -259,17 +278,24 @@ def osv_report(
     when `scanner` names its binary (`freeze` adds `--offline`)."""
     if scanner is None:
         return osv.scan_api(repo, osv_lookup(ctx), ctx.clock, resolver=ctx.deps_dev)
-    process = _runner(ctx, (scanner,), timeout)
+    if freeze and (hidden := _hidden_cache(ctx)) is not None:
+        return _failed_body(hidden)
+    process = _runner(ctx, (scanner,), timeout, extra_keep_env=OSV_SCANNER_KEEP_ENV)
 
     def run() -> Doc:
         done, invocation = osv.run_scanner(process, scanner, repo, timeout, freeze=freeze)
+        if done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT:
+            body = _failed_body(_not_scanned(done.returncode))
+            body["provenance"].update(
+                tool_version=osv.scanner_version(process, scanner), invocation=invocation
+            )
+            return body
         scan = _scanner_json(done, json_first=True)
         return {
             "provenance": {
                 "source": "osv-scanner",
                 "tool_version": (scan.get("experimental_config") or {}).get("version")
-                or osv.scanner_version(process, scanner)
-                or "",
+                or osv.scanner_version(process, scanner),
                 "invocation": invocation,
                 "status": "complete",
             },
@@ -298,7 +324,10 @@ def osv_sbom_report(
 
         def run() -> Doc:
             done, invocation = osv_sbom.run_offline(
-                _runner(ctx, (scanner,), timeout), scanner, packages, timeout
+                _runner(ctx, (scanner,), timeout, extra_keep_env=OSV_SCANNER_KEEP_ENV),
+                scanner,
+                packages,
+                timeout,
             )
             return {
                 "provenance": {
@@ -306,10 +335,18 @@ def osv_sbom_report(
                     "invocation": invocation,
                     "status": "complete",
                 },
-                "candidates": osv_sbom.parse_offline(_scanner_json(done), packages),
+                # an SBOM with no language package to look up is covered by the SBOM itself
+                "candidates": []
+                if not packages and done.returncode == osv.OSV_SCANNER_NO_PACKAGES_EXIT
+                else osv_sbom.parse_offline(_scanner_json(done), packages),
             }
 
-        body = _offline(scanner, run)
+        # decided first: a missing or failing scanner never hides the missing versions
+        # nothing to look up reads no database, so only a lookup needs the configured one
+        failure = osv_sbom.unversioned_gap(len(packages), stats["skipped_unversioned"]) or (
+            _hidden_cache(ctx) if packages else None
+        )
+        body = _failed_body(failure) if failure is not None else _offline(scanner, run)
         osv_sbom.with_stats(body["provenance"], stats, doc)
     if grype is not None:
         grype_doc = dict(grype)
@@ -362,24 +399,99 @@ def _offline(scanner: str, run: Callable[[], Doc]) -> Doc:
     """An osv-scanner run, or a failed body naming the air-gapped setup when the binary is
     missing, times out or fails: never a clean-looking scan."""
     if not shutil.which(scanner):
-        return _failed_body(f"osv-scanner not found ({scanner}): {OSV_AIR_GAPPED_HELP}")
+        return _failed_body(_error(f"osv-scanner not found ({scanner}): {OSV_AIR_GAPPED_HELP}"))
     try:
         return run()
     except ProcessTimeout as e:
-        return _failed_body(f"{e.__cause__} — {OSV_AIR_GAPPED_HELP}")
+        return _failed_body(_error(f"{e.__cause__} — {OSV_AIR_GAPPED_HELP}"))
     except RuntimeError as e:
-        return _failed_body(f"{e} — {OSV_AIR_GAPPED_HELP}")
+        return _failed_body(_error(f"{e} — {OSV_AIR_GAPPED_HELP}"))
 
 
-def _failed_body(detail: str) -> Doc:
+@dataclass(frozen=True, slots=True)
+class CacheDirs:
+    """Where osv-scanner opens its offline database: `primary`, and the `fallback` it retries
+    when it can't use an implicit primary (None for its own variable, which has none)."""
+
+    primary: str | None
+    fallback: str | None
+
+
+def osv_cache_dirs(env: Mapping[str, str], platform: str = sys.platform) -> CacheDirs:
+    """osv-scanner's offline database directories under `env`: its own variable alone; else Go's
+    os.UserCacheDir (a relative XDG_CACHE_HOME or no HOME errors there), then os.TempDir."""
+    if root := env.get("OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"):
+        return CacheDirs(_spelled(root), None)
+    home, xdg = env.get("HOME"), env.get("XDG_CACHE_HOME")
+    if platform == "darwin":
+        user = f"{home.rstrip('/')}/Library/Caches" if home else None
+    elif xdg:
+        user = _spelled(xdg) if Path(xdg).is_absolute() else None
+    else:
+        user = f"{home.rstrip('/')}/.cache" if home else None
+    return CacheDirs(user, _spelled(env.get("TMPDIR") or "/tmp"))
+
+
+def _spelled(directory: str) -> str:
+    # one spelling per location: a trailing separator moves nothing (no `..` folding: symlinks)
+    return directory.rstrip("/") or "/"
+
+
+def osv_cache_variables_needed(
+    host: Mapping[str, str], keep: Collection[str], platform: str = sys.platform
+) -> tuple[str, ...]:
+    """The fewest cache variables `keep` drops that the child needs for the host's database
+    directories, the fallback included (whether it is used depends on a cache we never probe);
+    () when it already has them."""
+    child = {name: host[name] for name in keep if name in host}
+    want = osv_cache_dirs(host, platform)
+    dropped = [name for name in OSV_CACHE_ENV if name in host and name not in keep]
+    for size in range(len(dropped) + 1):
+        for names in combinations(dropped, size):
+            if osv_cache_dirs({**child, **{n: host[n] for n in names}}, platform) == want:
+                return names
+    return tuple(dropped)
+
+
+def _hidden_cache(ctx: Context) -> RunFailure | None:
+    """The host's cache variables process.keep_env drops when that moves osv-scanner's offline
+    database: it would read one nobody chose, so the scan never runs. Values are never named."""
+    keep = _kept_env(ctx.config.process, OSV_SCANNER_KEEP_ENV)
+    needed = osv_cache_variables_needed(os.environ, keep)
+    if not needed:
+        return None
+    names = ", ".join(needed)
+    return _error(
+        f"process.keep_env leaves out {names}, which this host uses to locate osv-scanner's "
+        "offline database: without them osv-scanner would read another database, so the scan "
+        f"did not run; list {names} in process.keep_env"
+    )
+
+
+def _error(detail: str) -> RunFailure:
+    return RunFailure(status=FailureReason.ERROR, detail=detail)
+
+
+def _failed_body(failure: RunFailure) -> Doc:
     return {
         "provenance": {
             "source": "osv-scanner",
             "status": "failed",
-            "failure": {"status": "error", "detail": detail},
+            "failure": failure.model_dump(mode="json"),
         },
         "candidates": [],
     }
+
+
+def _not_scanned(returncode: int) -> RunFailure:
+    """osv-scanner found no package source (exit 128): nothing was scanned, so the checkout's
+    dependencies are a coverage gap, never zero advisories. Its stderr stays out of the report."""
+    return RunFailure(
+        status=FailureReason.COVERAGE_UNKNOWN,
+        detail=f"osv-scanner found no package source it can scan (exit {returncode}), so no "
+        "dependency was checked: a checkout without a lockfile needs one, an SBOM or a build to "
+        "establish its installed versions",
+    )
 
 
 def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:
@@ -403,12 +515,25 @@ def _scanner_json(done: ProcessResult, *, json_first: bool = False) -> Doc:
         raise RuntimeError(f"osv-scanner printed invalid JSON (exit {done.returncode}): {e}") from e
 
 
-def _runner(ctx: Context, binaries: Sequence[str], timeout: float) -> ProcessRunner:
+def _runner(
+    ctx: Context,
+    binaries: Sequence[str],
+    timeout: float,
+    *,
+    extra_keep_env: Sequence[str] = (),
+) -> ProcessRunner:
     return ProcessRunner(
         {Path(b).name for b in binaries},
-        keep_env=ctx.config.process.keep_env,
+        keep_env=_kept_env(ctx.config.process, extra_keep_env),
         timeout_seconds=timeout,
     )
+
+
+def _kept_env(process: ProcessConfig, extra_keep_env: Sequence[str]) -> tuple[str, ...]:
+    # an operator's explicit process.keep_env is the whole policy; extras only extend the default
+    explicit = "keep_env" in process.model_fields_set
+    keep = process.keep_env if explicit else (*process.keep_env, *extra_keep_env)
+    return tuple(dict.fromkeys(keep))
 
 
 def _head(ctx: Context, repo: Path) -> str | None:

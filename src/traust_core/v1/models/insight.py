@@ -622,7 +622,8 @@ class FuzzCrasherRow(Model):
     crasher: str
     title: str
     crash_class: str
-    severity: ScannerSeverity
+    # None: the crash proposed none, as a crasher carrying a challenged vector may
+    severity: ScannerSeverity | None
     cvss: float | None = None
     cwes: tuple[str, ...] = ()
     reproducer_sha256: str

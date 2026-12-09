@@ -202,20 +202,87 @@ def test_the_worker_idles_when_nothing_is_queued_and_stops_on_request(context: C
     worker.run(stop)  # returns at once: nothing claimed, the stop already asked
 
 
-def test_a_request_whose_build_cannot_answer_is_a_conflict_not_in_progress(
+def test_a_build_whose_file_is_gone_is_rebuilt(
     context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed or file-less build never answers 202: the request says 409, naming why."""
     seed_critical(context)
-    request(client, context, report="executive-summary", scope={"as_of": AS_OF})
+    first = request(client, context, report="executive-summary", scope={"as_of": AS_OF}).json()
     build_next(context)
     services = context.services()
-    monkeypatch.setattr(
-        type(services.reports), "_built", lambda *args: None
-    )  # the ready build's file is gone
+    monkeypatch.setattr(type(services.reports), "_built", lambda *args: None)
     again = request(client, context, report="executive-summary", scope={"as_of": AS_OF})
-    assert again.status_code == 409
-    assert again.json()["status"] == 409  # the one error shape, not a report body
+    assert again.status_code == 202
+    assert again.json()["order_id"] != first["order_id"]
+
+
+def test_a_build_whose_bytes_were_pruned_is_rebuilt(context: Context, client: TestClient) -> None:
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    seed_critical(context)
+    first = request(client, context, report="findings-rollup").json()
+    build_next(context)
+    ready = client.get(f"/v1/reports/{first['order_id']}", headers=bearer(context)).json()
+    with SqlTraustUnitOfWork(context.database) as uow:
+        uri = uow.artifacts.get(ready["artifact_id"]).uri
+    context.object_store.delete(ObjectKey.parse(uri))
+
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 202 and again.json()["order_id"] != first["order_id"]
+
+
+def test_a_build_that_lost_its_manifest_joins_the_rebuild_in_flight(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.errors import NotFoundError
+
+    seed_critical(context)
+    request(client, context, report="findings-rollup")
+    build_next(context)
+    rebuild = request(client, context, report="findings-rollup", refresh=True).json()
+    services = context.services()
+
+    def pruned(*_: object, **__: object) -> None:
+        raise NotFoundError("run manifest")
+
+    monkeypatch.setattr(type(services.ops), "manifests_of", pruned)
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 202 and again.json()["order_id"] == rebuild["order_id"]
+
+
+def test_a_rebuild_in_flight_still_answers_with_the_last_ready_build(
+    context: Context, client: TestClient
+) -> None:
+    seed_critical(context)
+    first = request(client, context, report="findings-rollup").json()
+    build_next(context)
+    rebuild = request(client, context, report="findings-rollup", refresh=True).json()
+
+    during = request(client, context, report="findings-rollup")
+    assert during.status_code == 200
+    assert during.json()["order_id"] == first["order_id"] and during.json()["status"] == "ready"
+
+    build_next(context)
+    after = request(client, context, report="findings-rollup").json()
+    assert after["order_id"] == rebuild["order_id"] and after["status"] == "ready"
+
+
+def test_a_failed_rebuild_keeps_serving_the_last_ready_build(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_critical(context)
+    first = request(client, context, report="findings-rollup").json()
+    build_next(context)
+    request(client, context, report="findings-rollup", refresh=True)
+    services = context.services()
+
+    def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("renderer down")
+
+    monkeypatch.setattr(type(services.insight), "render", broken)
+    assert ReportWorker(services.ops, services.reports, WorkerId("reports-test")).run_once()
+
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 200 and again.json()["order_id"] == first["order_id"]
 
 
 def test_a_late_report_losing_its_lease_does_not_stop_the_worker(

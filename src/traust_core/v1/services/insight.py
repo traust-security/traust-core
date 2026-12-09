@@ -3553,7 +3553,7 @@ class ValidationFuzzView:
                     crasher=c.id,
                     title=c.title,
                     crash_class=c.signature.crash_class,
-                    severity=ScannerSeverity(c.severity_proposal),
+                    severity=ScannerSeverity(c.severity_proposal) if c.severity_proposal else None,
                     cvss=c.cvss.score if c.cvss else None,
                     cwes=tuple(c.cwes),
                     reproducer_sha256=c.reproducer.sha256,
@@ -3575,7 +3575,10 @@ class ValidationFuzzView:
                     crashers,
                     key=lambda c: (
                         -(c.cvss if c.cvss is not None else -1.0),
-                        list(ScannerSeverity).index(c.severity),
+                        # none proposed after any (contracts validation-fuzz)
+                        list(ScannerSeverity).index(c.severity)
+                        if c.severity is not None
+                        else len(ScannerSeverity),
                         c.repository,
                         c.crasher,
                     ),
@@ -3647,7 +3650,7 @@ class ValidationFuzzView:
                             c.harness,
                             f"{c.crasher}: {c.title}",
                             c.crash_class,
-                            c.severity,
+                            c.severity or "—",  # none proposed: unknown, never a band
                             "-" if c.cvss is None else str(c.cvss),
                             ", ".join(c.cwes) or "-",
                             "-" if c.confirms_finding_id is None else str(c.confirms_finding_id),

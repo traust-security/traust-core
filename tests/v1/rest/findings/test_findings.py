@@ -246,6 +246,35 @@ def test_the_batch_listing_serves_a_sorted_window(context: Context, client: Test
     assert body.json()["next"] is None  # a window pages by a wider limit, never a cursor
 
 
+def test_the_batch_listing_serves_the_estates_top_findings(
+    context: Context, client: TestClient
+) -> None:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        seed = Seed(uow)
+        top = []
+        for severity, cvss in (("critical", "9.8"), ("critical", "9.1"), ("high", "7.5")):
+            repo = seed.repository()
+            finding = seed.finding(repo)
+            run = seed.assessment(seed.repository_ref(repo))
+            seed.occurrence(finding, run, severity=severity, cvss_score=Decimal(cvss))
+            top.append(finding)
+        uow.commit()
+    body = client.get(
+        "/v1/findings",
+        params={
+            "exposure": "open",
+            "severity": "critical",
+            "sort": "cvss",
+            "direction": "desc",
+            "limit": 10,
+        },
+        headers=bearer(context, ANALYST),
+    )
+    assert body.status_code == 200
+    served = [item["finding"]["id"] for item in body.json()["items"]]
+    assert served == [str(top[0].id), str(top[1].id)]
+
+
 def test_the_batch_listing_refuses_a_cursor_on_a_sorted_window(
     context: Context, client: TestClient
 ) -> None:

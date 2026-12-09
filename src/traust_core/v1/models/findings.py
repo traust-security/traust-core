@@ -281,9 +281,10 @@ class FindingFilter(Model):
 
 
 class FindingSetFilter(Model):
-    """Several repositories' findings in one listing (the `repository_ids` batch shape
-    `OrderFilter` set: a page's worth of repositories, not a whole estate), as of a point in
-    time, narrowed by the worklist's own cut: the census exposure classification and the
+    """Several repositories' findings in one listing (a named set is the `repository_ids`
+    batch shape `OrderFilter` set: a page's worth of repositories; `None` is the whole
+    estate, served only as `list_in`'s stamped SQL window), as of a point in time,
+    narrowed by the worklist's own cut: the census exposure classification and the
     effective-severity set. `list_in`'s folded-disposition narrows are still absent — the
     single-repository `FindingFilter`'s own rule — but the row rules a cross-repository
     worklist pages by belong here, so the listing and its count keep them server-side
@@ -297,7 +298,7 @@ class FindingSetFilter(Model):
     severity cut, exactly as a consumer mapping the view onto a row with no effective
     severity kept it out."""
 
-    repository_ids: tuple[UUID, ...]
+    repository_ids: tuple[UUID, ...] | None
     as_of: datetime | None = None
     exposure: str | None = None
     severity: tuple[str, ...] = ()
@@ -677,7 +678,11 @@ class FindingCandidate(Model):
     @classmethod
     def of_fuzz(cls, crashers: Iterable[Any], repository_id: UUID) -> list[FindingCandidate]:
         """The crashers a fuzz report states, rated as the producer proposes; a crasher naming a
-        finding confirms it."""
+        finding confirms it. A crasher carrying a challenged vector may propose no severity
+        (contracts fuzz-report): it is reported unrated, and its vector is the challenge. The
+        crashers stating a severity come first, so when several of a run land on one finding
+        (one occurrence per finding and run, however they matched it), that occurrence carries
+        a stated severity whenever one of them states it."""
         return [
             cls(
                 label=Label(c.id),
@@ -689,10 +694,10 @@ class FindingCandidate(Model):
                     if c.location
                     else ()
                 ),
-                reported_severity=ScannerSeverity(c.severity_proposal),
+                reported_severity=ScannerSeverity(c.severity_proposal or ScannerSeverity.UNRATED),
                 finding_id=UUID(c.finding_id) if c.finding_id else None,
             )
-            for c in crashers
+            for c in sorted(crashers, key=lambda c: not c.severity_proposal)  # stable
         ]
 
 

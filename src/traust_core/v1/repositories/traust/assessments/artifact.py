@@ -29,6 +29,7 @@ ARTIFACT = TableSpec(
         text_column("digest"),
         text_column("kind"),
         text_column("uri"),
+        text_column("role", nullable=True),
     ),
     append_only=True,
 )

@@ -201,6 +201,16 @@ class SymbolIndex:
                 continue
             name, path, line = tag.get("name"), tag.get("path"), tag.get("line")
             if tag.get("_type") == "tag" and name and path and line:
+                # A Go package clause names a namespace, not a symbol a caller can reach; the
+                # builtin extractors never yield one, and ctags (6.2+) emitting `kind:
+                # package` made the package name itself a searchable reference — every
+                # import line and qualified call in the estate read as a caller. A Perl
+                # `package` clause is the module definition itself, so only Go is skipped.
+                if tag.get("kind") == "package" and tag.get("language") == "Go":
+                    continue
+                # ctags emits in tag-name order, the builtin extractors in line order; this
+                # order is the provider's own and flows through untouched. Consumers that
+                # need line order (assessment caller selection) sort it themselves.
                 yield _fact(
                     name, path.removeprefix("./"), int(line), tag.get("kind"), tag.get("language")
                 )

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -10,6 +12,7 @@ import pytest
 from tests.v1.providers.tools.opengrep_fixtures import write_rule
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context import context as context_module
+from traust_core.v1.context import tools as context_tools
 from traust_core.v1.context.config import Locations
 from traust_core.v1.context.tools import (
     gitleaks_config,
@@ -524,6 +527,32 @@ def test_osv_sbom_runs_over_the_sbom_and_a_failed_lookup_is_a_service_error(
     failed = {"status": "failed", "base_url": "https://osv.invalid", "failure": {"detail": "503"}}
     monkeypatch.setattr(osv_sbom, "scan_sbom", lambda p, a, c: {"provenance": failed})
     with pytest.raises(ServiceError, match=r"OSV API unavailable at https://osv.invalid: 503"):
+        tool.acquire(ToolRequest(sbom=sbom))
+
+
+def test_osv_sbom_over_an_sbom_whose_packages_all_lack_a_version_is_a_service_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sbom = tmp_path / "image.syft.json"
+    sbom.write_text(
+        json.dumps(
+            {
+                "source": {"name": "img"},
+                "artifacts": [
+                    {"id": "a1", "type": "python", "purl": "pkg:pypi/examplepkg@UNKNOWN"}
+                ],
+                "artifactRelationships": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    nothing_asked = SimpleNamespace(
+        base_url="https://osv.example.test",
+        affecting=lambda queries: SimpleNamespace(data=SimpleNamespace(ids=[], issues={})),
+    )
+    monkeypatch.setattr(context_tools, "osv_lookup", lambda c: nothing_asked)
+    tool = _core(tmp_path).tools.get("osv_sbom")
+    with pytest.raises(ServiceError, match=r"looked nothing up: 1 language package\(s\)"):
         tool.acquire(ToolRequest(sbom=sbom))
 
 

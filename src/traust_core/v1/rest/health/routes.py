@@ -35,29 +35,31 @@ def _check_database(ctx: Any) -> None:
 
 
 def _check_migrations(ctx: Any) -> None:
-    """The store stands current against the db-contract channel (read-only — "not even
-    the stamp table"). ctx.database folds the same refusal in, indistinguishable from
-    "unreachable" in the body; this is the named check that tells them apart."""
+    """The store stands current against the db-contract and data channels (read-only —
+    "not even the stamp table"). ctx.database folds the same refusals in, indistinguishable
+    from "unreachable" in the body; this is the named check that tells them apart."""
     pending = ctx.pending_db_upgrades()
     if pending:
         names = ", ".join(u.name for u in pending)
         log.warning("readyz: %d pending db upgrade(s): %s", len(pending), names)
         raise RuntimeError("the store is behind the db-contract channel")
+    waiting = ctx.pending_data_migrations()
+    if waiting:
+        names = ", ".join(entry.name for entry in waiting)
+        log.warning("readyz: %d pending data migration(s): %s", len(waiting), names)
+        raise RuntimeError("the store is behind the data channel")
 
 
 def _check_object_store(ctx: Any) -> None:
-    # artifacts_path() raises when s3 is configured, so it is only read for a
-    # local store — hoisting it unconditionally made every S3 deployment report
-    # object_store failed, 503 forever (the review's REGRESSION).
-    s3_configured = ctx.config.artifacts.s3 is not None
-    local_root = None if s3_configured else ctx.config.artifacts_path()
-    object_store_answers(ctx.object_store, s3_configured=s3_configured, local_root=local_root)
+    object_store_answers(ctx.object_store)
 
 
 @router.get("/v1/readyz", response_model=None)
-async def readyz(request: Request) -> JSONResponse | Ready:
+def readyz(request: Request) -> JSONResponse | Ready:
     """Readiness: the dependencies a request needs are reachable. No auth; the body
-    names only ok/failed per check, never the error."""
+    names only ok/failed per check, never the error. Plain `def`: the checks block on
+    the database and object store, so they run in the threadpool, never on the event
+    loop liveness answers on."""
     ctx = request.app.state.context
     checks: dict[str, str] = {}
     ok = True
@@ -74,7 +76,7 @@ async def readyz(request: Request) -> JSONResponse | Ready:
         _check_migrations(ctx)
         checks["migrations"] = "ok"
     except Exception:
-        log.warning("readyz: store is behind the contract channel", exc_info=True)
+        log.warning("readyz: store is behind a migration channel", exc_info=True)
         checks["migrations"] = "failed"
         ok = False
 

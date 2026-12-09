@@ -171,8 +171,9 @@ def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
 
     The command an operator (or deploy job) runs against a pinned store: names, hashes and
     declared destructive reasons first, application only when asked, destructive work only
-    when acknowledged. A store from before the channel starts at its beginning: the plan
-    lists every script, 0001 first. Exit 0: current, applied, or no local store yet. Exit 1:
+    when acknowledged. A store from before the channel starts on it verified: the plan shows
+    what it carries (stamped) and what the runner applies, in order. Exit 0: current, applied,
+    or no local store yet. Exit 1:
     pending without ``--apply``, an empty configured database (its deployment provisions
     it), or a channel refusal.
     """
@@ -194,17 +195,33 @@ def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
             )
             return 1
         if status.state is StoreState.PRE_CHANNEL:
+            verified, remainder = context.channel_plan()
             if not args.apply:
-                print("not on the channel yet: the store predates it and is presumed current.")
-                print("bringing it on stamps every shipped script as done - nothing runs:")
-                for upgrade in context.shipped_db_upgrades():
+                print("not on the channel yet: the store predates it.")
+                print("bringing it on verifies what this database carries against the")
+                print("shipped channel, stamps what verifies, and applies the rest:")
+                print(
+                    f"  stamped as applied (verified): "
+                    f"{', '.join(upgrade.name for upgrade in verified) or 'nothing'}"
+                )
+                print("  applied by the runner, in order:")
+                for upgrade in remainder:
                     mark = f"  [destructive: {upgrade.destructive}]" if upgrade.destructive else ""
-                    print(f"  {upgrade.name}  sha256:{upgrade.sha256[:12]}{mark}")
-                print("rerun with --apply to bring it on at the channel's head")
+                    print(f"    {upgrade.name}  sha256:{upgrade.sha256[:12]}{mark}")
+                print("rerun with --apply to bring it on")
+                if any(upgrade.destructive for upgrade in remainder):
+                    print("(the destructive scripts apply only with --allow-destructive)")
                 return 1
-            stamped = context.apply_db_upgrades()
-            names = ", ".join(upgrade.name for upgrade in stamped) or "nothing"
-            print(f"on the channel: {len(stamped)} script(s) presumed done ({names})")
+            applied = context.apply_db_upgrades(allow_destructive=args.allow_destructive)
+            ran = applied[len(verified) :]
+            print(
+                f"on the channel: {len(verified)} script(s) stamped as applied (verified): "
+                f"{', '.join(upgrade.name for upgrade in verified) or 'nothing'}"
+            )
+            print(
+                f"applied {len(ran)} upgrade(s): "
+                f"{', '.join(upgrade.name for upgrade in ran) or 'nothing'}"
+            )
             return 0
         if not status.pending:
             print("up to date")

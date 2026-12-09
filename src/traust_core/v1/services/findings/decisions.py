@@ -909,6 +909,50 @@ class FindingDecisions:
         )
         return triage, artifact, True
 
+    def _challenged_base(self, uow: TraustUnitOfWork, finding: Finding) -> str | None:
+        """The vector a challenge to `finding` is judged against: the selected authority's for
+        an advisory-backed finding, else the finding's own reported vector (D13)."""
+        assert finding.id is not None
+        occurrence, chosen = state_history.published(
+            uow, finding.id, finding.advisory_id, self._cvss
+        )
+        authority = (
+            chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
+        )
+        current = authority.vector if authority is not None else None
+        if current is None and occurrence is not None:
+            current = occurrence.cvss_vector
+        return current
+
+    def require_challengeable(
+        self,
+        repository_id: UUID,
+        finding_ids: Collection[UUID],
+        replay: tuple[UUID | None, UUID | None] | None = None,
+    ) -> None:
+        """`ValidationError` unless each of the repository's findings has a CVSS vector a
+        challenge can be admitted against: a fuzz run whose crashes on a finding state no
+        severity stands only beside an admissible challenge (contracts fuzz-report), so its
+        unrated report never meets a finding rated by a severity word alone. Another
+        repository's or an unknown finding is the recording's own refusal, never this one (it
+        says nothing about a finding outside the scope); a finding already holding a statement
+        of this run (`replay`: assessment, artifact) was judged when it was recorded."""
+        with self._uow as uow:
+            for finding in uow.findings.list_by_ids(sorted(finding_ids, key=str)):
+                assert finding.id is not None
+                if finding.repository_id != repository_id:
+                    continue
+                if replay is not None and any(
+                    (d.assessment_id, d.artifact_id) == replay
+                    for d in uow.decisions.list_for_finding(finding.id)
+                ):
+                    continue
+                if challenged.Vector.parse(self._challenged_base(uow, finding)) is None:
+                    raise ValidationError(
+                        f"finding {finding.id} has no CVSS vector to challenge: a crash that "
+                        "proposes no severity must challenge a scored finding"
+                    )
+
     def _challenge(
         self,
         uow: TraustUnitOfWork,
@@ -944,15 +988,7 @@ class FindingDecisions:
                         )
                         return None
                     return held.challenged_cvss_vector
-        occurrence, chosen = state_history.published(
-            uow, finding.id, finding.advisory_id, self._cvss
-        )
-        authority = (
-            chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
-        )
-        current = authority.vector if authority is not None else None
-        if current is None and occurrence is not None:
-            current = occurrence.cvss_vector
+        current = self._challenged_base(uow, finding)
         try:
             vector = challenged.admit(
                 proposal,
@@ -1589,16 +1625,22 @@ class FindingDecisions:
         return self._run_statement(uow, draft, finding.repository_id)
 
     def _run_statement(
-        self, uow: TraustUnitOfWork, draft: Decision, repository_id: UUID
+        self,
+        uow: TraustUnitOfWork,
+        draft: Decision,
+        repository_id: UUID,
+        history: Sequence[Decision] | None = None,
     ) -> tuple[Decision, bool]:
-        """An assessment-bound statement, appended unsigned; the same statement again is kept."""
+        """An assessment-bound statement, appended unsigned; the same statement again is kept.
+        `history`: the finding's decisions, when the caller has read them in this transaction;
+        the dedupe and the stamp share one read."""
         self._validate_classifiers(draft)
         draft = draft.model_copy(update={"statement_key": self.statement_key(draft)})
-        if (
-            same := self._same(draft, uow.decisions.list_for_finding(draft.finding_id))
-        ) is not None:
+        if history is None:
+            history = uow.decisions.list_for_finding(draft.finding_id)
+        if (same := self._same(draft, history)) is not None:
             return normalize_decision(same), False
-        draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
+        draft = state_history.stamp(draft, uow, self._rating, history=history, cvss=self._cvss)
         saved = uow.decisions.add_statement(draft)
         if self._ledger is not None:
             self._ledger.append_decision(saved, repository_id, sign=False)
@@ -1612,7 +1654,8 @@ class FindingDecisions:
         challenges: Mapping[UUID, tuple[str, Any]] | None = None,
     ) -> list[Decision]:
         """An execution run's confirmations (finding id -> the kept reproducing input's digest):
-        validity confirmed at E0 on each finding with a reproducer, none without one.
+        validity confirmed at E0 on each finding with a reproducer, none without one. Recorded
+        again, a finding the run already stated on returns those statements, unchanged.
         `challenges` (finding id -> the crasher's id and its challenged vector): admitted when
         each changed metric cites that crasher's own reproducer (D13)."""
         assert assessment.id is not None
@@ -1633,6 +1676,19 @@ class FindingDecisions:
                 for repository_id in sorted({f.repository_id for f in findings.values()}, key=str):
                     self._ledger.require_intact(repository_id)
             for finding_id, finding in findings.items():
+                # recorded again, the run keeps what it already stated on the finding, a
+                # declined vector included, even if a Core since picks another digest or vector
+                # for it: never `_challenge`'s fresh judgement, nothing appended. A run's
+                # statements share its time and nothing stored orders them, so none is chosen.
+                history = uow.decisions.list_for_finding(finding_id)  # read once, shared
+                held = [
+                    d
+                    for d in history
+                    if (d.assessment_id, d.artifact_id) == (assessment.id, artifact_id)
+                ]
+                if held:
+                    recorded.extend(normalize_decision(d) for d in held)
+                    continue
                 digest = kept[finding_id]
                 crasher, proposal = (challenges or {}).get(finding_id, (None, None))
                 vector = self._challenge(
@@ -1660,6 +1716,7 @@ class FindingDecisions:
                         occurred_at=assessment.occurred_at,
                     ),
                     finding.repository_id,
+                    history,
                 )
                 recorded.append(decision)
                 if created:

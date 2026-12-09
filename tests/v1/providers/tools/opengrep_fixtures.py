@@ -53,6 +53,8 @@ def native_output(argv: Sequence[str]) -> bytes | None:
         return None
     if argv[1] == "validate":
         return b"Configuration is valid - found 0 fatal errors, 0 skippable error(s)."
+    if argv[1] == "scan" and "--strict" in argv:
+        return b'{"results":[],"errors":[],"paths":{"scanned":[]},"skipped_rules":[]}'
     if argv[1] != "test":
         return None
     root = Path(argv[-1])
