@@ -524,8 +524,9 @@ def test_an_interrupted_enrollment_leaves_no_stamp_table(tmp_path: Path) -> None
 
     try:
         # the stamping's own failure, never the lookup of a table its rollback removed
-        with pytest.raises(sqlite3.OperationalError, match="syntax error"):
+        with pytest.raises(sqlite3.OperationalError, match="syntax error") as failed:
             _ = Context(Config(home=tmp_path)).database
+        assert any("could not be read back" in note for note in failed.value.__notes__)
     finally:
         data_migrations.contracts.stamp_table_statements = real_statements  # type: ignore[method-assign]
 
@@ -650,6 +651,24 @@ def test_the_data_channel_applies_only_after_the_db_contract(
 
     assert [entry.name for entry in applied] == ["0005_artifact_role_backfill"]
     assert context.pending_data_migrations() == []
+
+
+def test_the_data_channel_refuses_a_store_not_yet_on_the_db_channel(tmp_path: Path) -> None:
+    engine = Context(Config(home=tmp_path)).database  # every sentinel carried, nothing stamped
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+        connection.exec_driver_sql(
+            "DELETE FROM core_upgrade WHERE name = '0005_artifact_role_backfill'"
+        )
+    engine.dispose()
+    context = Context(Config(home=tmp_path))
+    assert context.pending_db_upgrades() == []  # nothing left to run, yet not enrolled
+
+    with pytest.raises(ConfigError, match="apply_db_upgrades"):
+        context.apply_data_migrations()
+    assert [entry.name for entry in context.pending_data_migrations()] == [
+        "0005_artifact_role_backfill"
+    ]  # refused before any entry ran
 
 
 def test_concurrent_first_opens_bootstrap_a_local_store_once(

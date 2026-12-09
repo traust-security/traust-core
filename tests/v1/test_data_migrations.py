@@ -216,3 +216,75 @@ def test_an_existing_store_gets_the_report_artifacts_roles(
                 for row in conn.exec_driver_sql(f"SELECT id, role FROM {artifact_table}")
             }
         assert again == rows
+
+
+def _entries(monkeypatch: pytest.MonkeyPatch, *entries: data_migrations.DataMigration) -> None:
+    monkeypatch.setattr(data_migrations, "ENTRIES", (*data_migrations.ENTRIES, *entries))
+
+
+def _stamped_by_another_runner(engine: sa.Engine, cvss: object) -> None:
+    with engine.begin() as conn:  # an overlapping deploy job stamped it while this one ran
+        entry = data_migrations.DataMigration("9001_raced", _stamped_by_another_runner)
+        conn.exec_driver_sql(data_migrations._insert(engine), (entry.name, entry.sha256))
+
+
+def _missing_table(engine: sa.Engine, cvss: object) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE secret_named_table SET col = 1")
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_an_entry_another_runner_stamped_meanwhile_is_not_a_crash(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        _entries(
+            monkeypatch, data_migrations.DataMigration("9001_raced", _stamped_by_another_runner)
+        )
+        applied = data_migrations.run(engine, cvss=None)
+        assert [entry.name for entry in applied] == ["9001_raced"]
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_failed_entry_names_itself_never_its_statement(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        _entries(monkeypatch, data_migrations.DataMigration("9002_fails", _missing_table))
+        with pytest.raises(data_migrations.DataMigrationError) as failed:
+            data_migrations.run(engine, cvss=None)
+        assert "9002_fails" in str(failed.value)
+        assert "secret_named_table" not in str(failed.value)  # the statement stays in its cause
+        assert failed.value.__cause__ is not None
+
+
+@pytest.mark.integration
+def test_overlapping_runners_apply_an_entry_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    ran: list[str] = []
+
+    def slow(engine: sa.Engine, cvss: object) -> None:
+        ran.append("ran")
+        time.sleep(0.5)
+
+    with contract_db("postgres", tmp_path) as engine:
+        _entries(monkeypatch, data_migrations.DataMigration("9003_slow", slow))
+        errors: list[BaseException] = []
+
+        def deploy_job() -> None:
+            try:
+                data_migrations.run(engine, cvss=None)
+            except BaseException as error:
+                errors.append(error)
+
+        jobs = [threading.Thread(target=deploy_job) for _ in range(2)]
+        for job in jobs:
+            job.start()
+        for job in jobs:
+            job.join()
+
+        assert errors == [] and ran == ["ran"]  # the second job waited, then found it stamped

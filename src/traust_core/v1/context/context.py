@@ -1002,6 +1002,11 @@ class Context:
     def apply_data_migrations(self) -> list[data_migrations.DataMigration]:
         """Apply the data channel's pending entries after the db contract's upgrades - the
         operator's call, never an open's."""
+        if not data_migrations.channel_stamped(self._planable_store_engine()):
+            raise ConfigError(
+                "the store is not on the db contract's channel: bring it on with "
+                "apply_db_upgrades() first (the data channel applies after it)"
+            )
         if pending := self.pending_db_upgrades():
             raise ConfigError(
                 f"the store is behind the db contract ({data_migrations.upgrade_plan(pending)}): "

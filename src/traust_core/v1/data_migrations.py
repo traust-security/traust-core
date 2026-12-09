@@ -37,7 +37,7 @@ import contextlib
 import hashlib
 import inspect
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -246,22 +246,46 @@ def run(engine: Engine, *, cvss: AdvisoryCvssReader | None) -> list[DataMigratio
     """Apply pending entries; each commits its work, then its stamp. `cvss` reads the
     advisories' authority scores, so a restamped severity is the views' own."""
     applied: list[DataMigration] = []
-    with engine.begin() as conn:
-        conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
-    for entry in pending(engine):
-        entry.fn(engine, cvss)
+    with _one_runner(engine):
         with engine.begin() as conn:
-            conn.exec_driver_sql(
-                _insert(engine),
-                (entry.name, entry.sha256),
-            )
-        applied.append(entry)
+            conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
+        for entry in pending(engine):
+            try:
+                entry.fn(engine, cvss)
+                with engine.begin() as conn:
+                    conn.exec_driver_sql(_insert(engine), (entry.name, entry.sha256))
+            except Exception as error:
+                # the driver's text can carry the statement: the entry and the error's class
+                raise DataMigrationError(
+                    f"data migration {entry.name} failed ({type(error).__name__})"
+                ) from error
+            applied.append(entry)
     return applied
+
+
+@contextlib.contextmanager
+def _one_runner(engine: Engine) -> Iterator[None]:
+    """One data-channel runner per database: an overlapping deploy job waits, then finds the
+    entries stamped. A local store's opens are serialized in its process."""
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    with engine.connect() as conn:
+        conn.exec_driver_sql("SELECT pg_advisory_lock(hashtext('traust-core:data-channel'))")
+        conn.commit()
+        try:
+            yield
+        finally:
+            conn.exec_driver_sql("SELECT pg_advisory_unlock(hashtext('traust-core:data-channel'))")
+            conn.commit()
 
 
 def _insert(engine: Engine) -> str:
     placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
-    return f"INSERT INTO core_upgrade (name, sha256) VALUES ({placeholder}, {placeholder})"
+    return (
+        f"INSERT INTO core_upgrade (name, sha256) VALUES ({placeholder}, {placeholder}) "
+        "ON CONFLICT (name) DO NOTHING"
+    )
 
 
 _STAMP_TABLE = {Dialect.POSTGRES: "traust.db_upgrade", Dialect.SQLITE: "db_upgrade"}
@@ -392,8 +416,10 @@ def _stamp_verified(
                     f"SELECT name, sha256 FROM {stamp_table}"
                 ).fetchall()
             }
-        except Exception:
-            raise failure from None  # no table to confirm a winner: the stamping's own failure
+        except Exception as lookup:
+            # no table to confirm a winner: the stamping's own failure, its cause kept
+            failure.add_note(f"the stamp table could not be read back ({type(lookup).__name__})")
+            raise failure from failure.__cause__
         if verified and all(stamped.get(upgrade.name) == upgrade.sha256 for upgrade in verified):
             return []  # a concurrent open stamped the store first
         # an empty table after a crash reads as nothing enrolled, so the next

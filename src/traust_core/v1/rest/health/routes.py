@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.base import Dto
 from traust_core.v1.repositories.objects.probe import object_store_answers
 from traust_core.v1.repositories.sql import database_answers
@@ -71,6 +72,11 @@ def readyz(request: Request) -> JSONResponse | Ready:
     try:
         _check_database(ctx)
         checks["database"] = "ok"
+    except ConfigError as refusal:
+        # the open's refusal: it logged its own reason, so no traceback per probe
+        log.warning("readyz: the store refused to open (%s)", refusal)
+        checks["database"] = "failed"
+        ok = False
     except Exception:
         log.warning("readyz: database check failed", exc_info=True)
         checks["database"] = "failed"
