@@ -360,16 +360,51 @@ def channel_stamped(engine: Engine) -> bool:
 # A shipped script without a sentinel (a later core predates this map) is
 # never stamped here, only run. One column is a proof of presence, not of
 # shape: a store whose columns arrived by hand is its operator's to resolve.
-_CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, str, str, bool], ...] = (
-    ("0001_repository_disposition", "repository", "disposition", False),
-    ("0002_finding_state_columns", "decision", "folded_state", False),
-    ("0003_run_order_input", "run_order", "input_artifact_id", True),
-    ("0004_run_order_lease_generation", "run_order", "lease_generation", True),
-    ("0005_component_target_purl", "assessment", "target_purl", False),
-    ("0006_finding_current_validity", "finding", "current_validity", False),
-    ("0007_decision_challenged_cvss_vector", "decision", "challenged_cvss_vector", False),
-    ("0008_finding_current_cvss_score", "finding", "current_cvss_score", False),
-    ("0009_artifact_role", "artifact", "role", False),
+# A script that adds no column is proved by the object it creates instead
+# (its PostgreSQL constraint, its SQLite trigger).
+_Sentinel = Callable[[sa.Inspector, bool], bool]
+
+
+def _column(table: str, column: str, ops: bool = False) -> _Sentinel:
+    def carries(inspector: sa.Inspector, postgres: bool) -> bool:
+        schema = ("traust_ops" if ops else "traust") if postgres else None
+        qualified = table if postgres else (f"ops_{table}" if ops else table)
+        return inspector.has_table(qualified, schema=schema) and any(
+            c["name"] == column for c in inspector.get_columns(qualified, schema=schema)
+        )
+
+    return carries
+
+
+def _object(table: str, constraint: str, trigger: str) -> _Sentinel:
+    def carries(inspector: sa.Inspector, postgres: bool) -> bool:
+        if postgres:
+            checks = inspector.get_check_constraints(table, schema="traust")
+            return any(c["name"] == constraint for c in checks)
+        with inspector.bind.connect() as connection:
+            return bool(
+                connection.exec_driver_sql(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", (trigger,)
+                ).fetchone()
+            )
+
+    return carries
+
+
+_CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
+    ("0001_repository_disposition", _column("repository", "disposition")),
+    ("0002_finding_state_columns", _column("decision", "folded_state")),
+    ("0003_run_order_input", _column("run_order", "input_artifact_id", ops=True)),
+    ("0004_run_order_lease_generation", _column("run_order", "lease_generation", ops=True)),
+    ("0005_component_target_purl", _column("assessment", "target_purl")),
+    ("0006_finding_current_validity", _column("finding", "current_validity")),
+    ("0007_decision_challenged_cvss_vector", _column("decision", "challenged_cvss_vector")),
+    ("0008_finding_current_cvss_score", _column("finding", "current_cvss_score")),
+    ("0009_artifact_role", _column("artifact", "role")),
+    (
+        "0010_artifact_role_report",
+        _object("artifact", "chk_artifact_role_report", "artifact_role_report_update"),
+    ),
 )
 
 
@@ -385,23 +420,13 @@ class ChannelPlan:
 
 def _verified_prefix(engine: Engine, shipped: list[contracts.Upgrade]) -> list[contracts.Upgrade]:
     """The prefix of the shipped channel the store verifiably carries, in order."""
-    dialect = Dialect.of(engine)
-    postgres = dialect == Dialect.POSTGRES
+    postgres = Dialect.of(engine) == Dialect.POSTGRES
     inspector = sa.inspect(engine)
     by_name = {upgrade.name: upgrade for upgrade in shipped}
     verified: list[contracts.Upgrade] = []
-    for name, table, column, ops in _CHANNEL_PREFIX_SENTINELS:
+    for name, carries in _CHANNEL_PREFIX_SENTINELS:
         upgrade = by_name.get(name)
-        if upgrade is None:
-            break
-        schema = ("traust_ops" if ops else "traust") if postgres else None
-        qualified = table if postgres else (f"ops_{table}" if ops else table)
-        columns = (
-            inspector.get_columns(qualified, schema=schema)
-            if inspector.has_table(qualified, schema=schema)
-            else []
-        )
-        if not any(c["name"] == column for c in columns):
+        if upgrade is None or not carries(inspector, postgres):
             break
         verified.append(upgrade)
     return verified
