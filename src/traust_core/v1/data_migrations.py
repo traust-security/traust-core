@@ -254,11 +254,16 @@ def run(engine: Engine, *, cvss: AdvisoryCvssReader | None) -> list[DataMigratio
                 entry.fn(engine, cvss)
                 with engine.begin() as conn:
                     conn.exec_driver_sql(_insert(engine), (entry.name, entry.sha256))
+                    recorded = conn.exec_driver_sql(_stamp_of(engine), (entry.name,)).scalar_one()
             except Exception as error:
                 # the driver's text can carry the statement: the entry and the error's class
                 raise DataMigrationError(
                     f"data migration {entry.name} failed ({type(error).__name__})"
                 ) from error
+            if recorded != entry.sha256:  # another runner stamped another revision meanwhile
+                raise DataMigrationError(
+                    f"data migration {entry.name} was stamped with another revision while it ran"
+                )
             applied.append(entry)
     return applied
 
@@ -271,13 +276,29 @@ def _one_runner(engine: Engine) -> Iterator[None]:
         yield
         return
     with engine.connect() as conn:
-        conn.exec_driver_sql("SELECT pg_advisory_lock(hashtext('traust-core:data-channel'))")
-        conn.commit()
+        try:
+            conn.exec_driver_sql("SELECT pg_advisory_lock(hashtext('traust-core:data-channel'))")
+            conn.commit()
+        except Exception as error:
+            raise DataMigrationError(
+                f"could not take the data channel's runner lock ({type(error).__name__})"
+            ) from error
         try:
             yield
         finally:
-            conn.exec_driver_sql("SELECT pg_advisory_unlock(hashtext('traust-core:data-channel'))")
-            conn.commit()
+            try:
+                conn.exec_driver_sql(
+                    "SELECT pg_advisory_unlock(hashtext('traust-core:data-channel'))"
+                )
+                conn.commit()
+            except Exception as error:
+                # the broken connection's close releases the lock; the run's own outcome stands
+                log.warning("data channel: runner lock release failed (%s)", type(error).__name__)
+
+
+def _stamp_of(engine: Engine) -> str:
+    placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
+    return f"SELECT sha256 FROM core_upgrade WHERE name = {placeholder}"
 
 
 def _insert(engine: Engine) -> str:
@@ -417,9 +438,10 @@ def _stamp_verified(
                 ).fetchall()
             }
         except Exception as lookup:
-            # no table to confirm a winner: the stamping's own failure, its cause kept
+            # no table to confirm a winner: the stamping's own failure, its cause kept and the
+            # lookup chained behind it
             failure.add_note(f"the stamp table could not be read back ({type(lookup).__name__})")
-            raise failure from failure.__cause__
+            raise failure from (failure.__cause__ or lookup)
         if verified and all(stamped.get(upgrade.name) == upgrade.sha256 for upgrade in verified):
             return []  # a concurrent open stamped the store first
         # an empty table after a crash reads as nothing enrolled, so the next

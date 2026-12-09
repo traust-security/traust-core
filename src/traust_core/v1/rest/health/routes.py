@@ -73,8 +73,8 @@ def readyz(request: Request) -> JSONResponse | Ready:
         _check_database(ctx)
         checks["database"] = "ok"
     except ConfigError as refusal:
-        # the open's refusal: it logged its own reason, so no traceback per probe
-        log.warning("readyz: the store refused to open (%s)", refusal)
+        # the open's refusal: it logged its own warning with the reason, so DEBUG here
+        log.debug("readyz: the store refused to open (%s)", refusal)
         checks["database"] = "failed"
         ok = False
     except Exception:

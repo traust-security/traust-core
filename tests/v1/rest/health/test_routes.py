@@ -242,3 +242,5 @@ def test_readyz_logs_a_configured_store_that_refuses_to_open_without_a_traceback
     assert response.json()["checks"]["database"] == "failed"
     ours = [r for r in caplog.records if r.name == "traust_core.v1.rest.health.routes"]
     assert ours and not [r for r in ours if r.exc_info]  # a refusal names itself, no traceback
+    refusals = [r for r in ours if "refused to open" in r.getMessage()]
+    assert refusals and all(r.levelname == "DEBUG" for r in refusals)  # the open warned already

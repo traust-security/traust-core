@@ -527,6 +527,7 @@ def test_an_interrupted_enrollment_leaves_no_stamp_table(tmp_path: Path) -> None
         with pytest.raises(sqlite3.OperationalError, match="syntax error") as failed:
             _ = Context(Config(home=tmp_path)).database
         assert any("could not be read back" in note for note in failed.value.__notes__)
+        assert "no such table" in str(failed.value.__cause__)  # the lookup, chained behind it
     finally:
         data_migrations.contracts.stamp_table_statements = real_statements  # type: ignore[method-assign]
 

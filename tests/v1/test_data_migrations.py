@@ -288,3 +288,63 @@ def test_overlapping_runners_apply_an_entry_once(
             job.join()
 
         assert errors == [] and ran == ["ran"]  # the second job waited, then found it stamped
+
+
+def _stamped_with_another_revision(engine: sa.Engine, cvss: object) -> None:
+    with engine.begin() as conn:  # an older runner, without the lock, stamped another revision
+        conn.exec_driver_sql(data_migrations._insert(engine), ("9004_revised", "0" * 64))
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_stamp_of_another_revision_written_meanwhile_is_refused(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        entry = data_migrations.DataMigration("9004_revised", _stamped_with_another_revision)
+        _entries(monkeypatch, entry)
+        with pytest.raises(data_migrations.DataMigrationError, match="another revision"):
+            data_migrations.run(engine, cvss=None)
+
+
+class _LockConnection:
+    def __init__(self, failing: str) -> None:
+        self._failing = failing
+
+    def __enter__(self) -> _LockConnection:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def exec_driver_sql(self, statement: str) -> None:
+        if self._failing in statement:
+            raise RuntimeError("SELECT pg_advisory_lock(...) on a connection that went away")
+
+    def commit(self) -> None:
+        return None
+
+
+def _postgres_like(failing: str) -> sa.Engine:
+    from types import SimpleNamespace
+
+    connection = _LockConnection(failing)
+    return SimpleNamespace(  # type: ignore[return-value]
+        dialect=SimpleNamespace(name="postgresql"), connect=lambda: connection
+    )
+
+
+def test_a_runner_lock_that_cannot_be_taken_is_a_one_line_refusal() -> None:
+    with (
+        pytest.raises(data_migrations.DataMigrationError, match="runner lock") as refused,
+        data_migrations._one_runner(_postgres_like("pg_advisory_lock(")),
+    ):
+        pass
+    assert "pg_advisory_lock" not in str(refused.value)
+
+
+def test_a_failed_lock_release_never_hides_the_entrys_own_failure() -> None:
+    with (
+        pytest.raises(data_migrations.DataMigrationError, match="9005_entry"),
+        data_migrations._one_runner(_postgres_like("pg_advisory_unlock(")),
+    ):
+        raise data_migrations.DataMigrationError("data migration 9005_entry failed (Error)")
