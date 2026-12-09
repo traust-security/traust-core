@@ -4,7 +4,7 @@ ranked build of every authority's scores, and its read, parsed once per publicat
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -27,7 +27,7 @@ from tests.v1.services.test_advisory_names import (
     finding,
 )
 from traust_core.v1.errors import ConfigError, RepositoryError, ServiceError, ValidationError
-from traust_core.v1.models.cvss import AdvisoryCvss, CvssSource
+from traust_core.v1.models.cvss import AdvisoryCvss, CvssPublisher, CvssSource
 from traust_core.v1.models.feed_documents import AdvisoryCvssNotBuilt
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import FixedClock
@@ -232,7 +232,7 @@ def test_an_unchanged_rebuild_after_a_failed_read_serves_its_scores(
     world.service().refresh_advisory_documents()
     real = AdvisoryCvss.from_bytes
 
-    def flaky(raw: bytes) -> AdvisoryCvss:
+    def flaky(raw: bytes, publishers: Mapping[str, CvssPublisher] | None = None) -> AdvisoryCvss:
         raise ValidationError("not an advisory CVSS build (1 problem(s))")
 
     monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(flaky))
@@ -296,7 +296,7 @@ def test_an_unreadable_build_reads_as_unreadable_and_is_not_fresh(
     world.serve_log4shell()
     world.service().refresh_advisory_documents()
 
-    def corrupt(raw: bytes) -> AdvisoryCvss:
+    def corrupt(raw: bytes, publishers: Mapping[str, CvssPublisher] | None = None) -> AdvisoryCvss:
         raise ValidationError("not an advisory CVSS build (1 problem(s))")
 
     monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(corrupt))
@@ -383,9 +383,9 @@ def counting(monkeypatch: pytest.MonkeyPatch) -> Callable[[], int]:
     calls: list[int] = []
     real = AdvisoryCvss.from_bytes
 
-    def parse(raw: bytes) -> AdvisoryCvss:
+    def parse(raw: bytes, publishers: Mapping[str, CvssPublisher] | None = None) -> AdvisoryCvss:
         calls.append(1)
-        return real(raw)
+        return real(raw, publishers)
 
     monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(parse))
     return lambda: len(calls)

@@ -3,6 +3,7 @@ same on every door (views, census, rollup, trend, SARIF), through Context on SQL
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from datetime import timedelta
 from decimal import Decimal
@@ -14,10 +15,17 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import T0, Seed
+from traust_core.v1 import contracts
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import RepositoryError
 from traust_core.v1.models.assessment import Artifact
-from traust_core.v1.models.cvss import AdvisoryCvss, CvssScore, CvssSource, score_of
+from traust_core.v1.models.cvss import (
+    AdvisoryCvss,
+    CvssPublisher,
+    CvssScore,
+    CvssSource,
+    score_of,
+)
 from traust_core.v1.models.dependencies import AdvisoryMatch
 from traust_core.v1.models.findings import FindingView
 from traust_core.v1.models.insight import ViewFilter, ViewName
@@ -83,7 +91,11 @@ def reported(context: Context, *, severity: str | None = None, accepted: bool = 
 
 def publish(context: Context, scores: dict[UUID, tuple[CvssScore, ...]]) -> None:
     """A daily `advisory-cvss` build, as `refresh_advisory_cvss` stores it."""
-    raw = AdvisoryCvss(scores=scores).to_bytes()
+    publish_bytes(context, AdvisoryCvss(scores=scores).to_bytes())
+
+
+def publish_bytes(context: Context, raw: bytes) -> None:
+    """A stored `advisory-cvss` build's bytes, as they were written."""
     key = ObjectKey.parse(f"feeds/{ADVISORY_CVSS_FEED}/{sha256_hex(raw)}.json")
     ref = context.object_store.put(key, raw)
     with SqlTraustUnitOfWork(context.database) as uow:
@@ -308,3 +320,72 @@ def test_an_unscored_finding_stamps_no_score(context: Context) -> None:
     assert finding.id is not None
     assert view(context, finding.id).cvss_score is None
     assert stamped(context, finding.id) is None
+
+
+# ---- a vendor's statement (traust-contracts#214) ---------------------------------------------
+
+EXAMPLE_VENDOR = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
+
+
+def _records_validate(shown: FindingView) -> None:
+    """The finding's cvss block, as every view embedding Core's finding records serializes it,
+    fits the finding-records contract."""
+    assert shown.cvss is not None
+    assert contracts.is_view_value(
+        "finding-records", "finding_cvss", shown.cvss.model_dump(mode="json")
+    )
+
+
+def test_a_vendors_published_score_is_selected_and_its_records_fit_the_contract(
+    context: Context,
+) -> None:
+    advisory_id, finding_id = reported(context)
+    vendor = score_of(
+        CvssSource.VENDOR,
+        CRITICAL,
+        document=f"rh-cve:{CVE}",
+        scored_by=EXAMPLE_VENDOR.name,
+        publisher=EXAMPLE_VENDOR,
+    )
+    assert vendor is not None
+    publish(context, {advisory_id: (vendor,)})
+    shown = view(context, finding_id)
+    assert shown.cvss is not None and shown.cvss.selected is not None
+    assert (shown.cvss.selected.source, shown.cvss.selected.publisher) == (
+        CvssSource.VENDOR,
+        EXAMPLE_VENDOR,
+    )
+    assert [s.publisher for s in shown.cvss.authority_scores] == [EXAMPLE_VENDOR]
+    assert shown.effective_severity is Severity.CRITICAL
+    _records_validate(shown)
+    rollup = context.services().insight.build(ViewName.FINDINGS_ROLLUP, ViewFilter())  # checked
+    [top] = rollup.top  # type: ignore[attr-defined]
+    assert top.cvss_source is CvssSource.VENDOR
+
+
+def test_a_build_stored_with_the_red_hat_source_reads_as_the_declared_vendor(
+    context: Context,
+) -> None:
+    context.register_feeds()  # the shipped registry, whose vendor feed declares its publisher
+    declared = context.feed_sources.get("rh-cve").publisher
+    assert declared is not None
+    advisory_id, finding_id = reported(context)
+    legacy = {
+        "source": "red-hat",  # the vendor source's value before traust-contracts#214
+        "version": "3.1",
+        "vector": CRITICAL,
+        "score": "9.8",
+        "document": f"rh-cve:{CVE}",
+        "scored_by": "redhat",
+        "acquired_at": None,
+    }
+    body = {"scores": {str(advisory_id): [legacy]}, "unreadable": []}
+    publish_bytes(context, json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
+    shown = view(context, finding_id)
+    assert shown.cvss is not None and shown.cvss.selected is not None
+    assert (shown.cvss.selected.source, shown.cvss.selected.publisher) == (
+        CvssSource.VENDOR,
+        declared,
+    )
+    assert shown.effective_severity is Severity.CRITICAL
+    _records_validate(shown)

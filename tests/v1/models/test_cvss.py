@@ -1,4 +1,4 @@
-"""CVSS from every advisory source, ranked: NIST > GHSA > CNA > ADP > Red Hat > scanner."""
+"""CVSS from every advisory source, ranked: NIST > GHSA > CNA > ADP > vendor > scanner."""
 
 from __future__ import annotations
 
@@ -10,11 +10,14 @@ from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
+from pydantic import ValidationError as PydanticValidationError
 from referencing import Registry, Resource
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.cvss import (
+    AdvisoryCvss,
+    CvssPublisher,
     CvssScore,
     CvssSource,
     CvssStatement,
@@ -35,6 +38,8 @@ V31 = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 8.1
 V31_CRIT = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 9.8
 V30 = "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"  # 9.1
 V40 = "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+# the publisher a vendor's feed declares (`feeds.yaml` `publisher`)
+VENDOR = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
 
 
 def _raw(name: str) -> bytes:
@@ -54,7 +59,7 @@ def parse_osv(doc: Any) -> tuple[CvssScore, ...]:
 
 
 def parse_rh_cve(doc: Any) -> tuple[CvssScore, ...]:
-    return rh_cve_scores(json.dumps(doc).encode())
+    return rh_cve_scores(json.dumps(doc).encode(), publisher=VENDOR)
 
 
 def parse_cve_list(doc: Any) -> tuple[CvssScore, ...]:
@@ -62,7 +67,7 @@ def parse_cve_list(doc: Any) -> tuple[CvssScore, ...]:
 
 
 def parse_csaf(doc: Any, cve_id: str) -> tuple[CvssScore, ...]:
-    return csaf_scores(json.dumps(doc).encode(), cve_id)
+    return csaf_scores(json.dumps(doc).encode(), cve_id, publisher=VENDOR)
 
 
 def _by(scores: tuple[CvssScore, ...]) -> set[tuple[str, str, Decimal | None]]:
@@ -162,14 +167,65 @@ def test_a_cve_list_block_and_its_version_must_agree() -> None:
     assert parse_cve_list(_cve_list(**stated_wrong)) == ()
 
 
-def test_red_hats_two_documents() -> None:
-    assert _by(parse_rh_cve(_doc("rhcve-CVE-2021-44228.json"))) == {
-        ("red-hat", "3.1", Decimal("9.8"))
-    }
-    assert _by(parse_csaf(_doc("csaf-cve-2021-44228.json"), "CVE-2021-44228")) == {
-        ("red-hat", "3.1", Decimal("9.8"))
-    }
+def test_a_vendors_two_documents_are_its_statements_named_by_its_declared_publisher() -> None:
+    cve_wide = parse_rh_cve(_doc("rhcve-CVE-2021-44228.json"))
+    vex = parse_csaf(_doc("csaf-cve-2021-44228.json"), "CVE-2021-44228")
+    assert _by(cve_wide) == _by(vex) == {("vendor", "3.1", Decimal("9.8"))}
+    assert {(s.publisher, s.scored_by) for s in (*cve_wide, *vex)} == {(VENDOR, VENDOR.name)}
     assert parse_csaf(_doc("csaf-cve-2021-44228.json"), "CVE-2099-0001") == ()
+
+
+def test_a_vendor_document_whose_feed_declares_no_publisher_is_refused() -> None:
+    with pytest.raises(ValidationError, match="declares no publisher"):
+        rh_cve_scores(_raw("rhcve-CVE-2021-44228.json"))
+    with pytest.raises(ValidationError, match="declares no publisher"):
+        csaf_scores(_raw("csaf-cve-2021-44228.json"), "CVE-2021-44228")
+
+
+def test_only_a_vendors_statement_names_a_publisher() -> None:
+    with pytest.raises(PydanticValidationError):
+        CvssScore(source=CvssSource.VENDOR, version="3.1", vector=V31, score=None, document="x")
+    with pytest.raises(PydanticValidationError):
+        score_of(CvssSource.NIST, V31, document="nvd:CVE-2099-1", publisher=VENDOR)
+    with pytest.raises(PydanticValidationError):
+        CvssPublisher(name="Example Vendor PSIRT", namespace="vendor.example")  # not absolute
+
+
+def _legacy_build(advisory: str) -> bytes:
+    """An advisory CVSS build stored before traust-contracts#214, its vendor named `red-hat`."""
+    vendor = {
+        "source": "red-hat",
+        "version": "3.1",
+        "vector": V31_CRIT,
+        "score": "9.8",
+        "document": "rh-cve:CVE-2021-44228",
+        "scored_by": "redhat",
+        "acquired_at": None,
+    }
+    nist = vendor | {"source": "nist", "document": "nvd:CVE-2021-44228", "scored_by": "nvd"}
+    return json.dumps({"scores": {advisory: [nist, vendor]}, "unreadable": []}).encode()
+
+
+def test_a_stored_red_hat_build_reads_its_vendor_statements_as_vendor_with_the_publisher() -> None:
+    advisory = "00000000-0000-4000-8000-000000000001"
+    build = AdvisoryCvss.from_bytes(_legacy_build(advisory), {"rh-cve": VENDOR})
+    (nist, vendor) = next(iter(build.scores.values()))
+    assert nist.source is CvssSource.NIST and nist.publisher is None
+    assert (vendor.source, vendor.publisher, vendor.score) == (
+        CvssSource.VENDOR,
+        VENDOR,
+        Decimal("9.8"),
+    )
+    assert build.unreadable == ()
+
+
+def test_a_stored_red_hat_statement_no_feed_names_is_left_out_and_its_documents_unreadable() -> (
+    None
+):
+    advisory = "00000000-0000-4000-8000-000000000001"
+    build = AdvisoryCvss.from_bytes(_legacy_build(advisory))
+    assert [s.source for s in next(iter(build.scores.values()))] == [CvssSource.NIST]
+    assert build.unreadable == ("rh-cve-documents",)
 
 
 def test_every_document_together_ranks_nist_first_and_keeps_every_source() -> None:
@@ -181,13 +237,13 @@ def test_every_document_together_ranks_nist_first_and_keeps_every_source() -> No
     ]
     result = effective(every)
     assert result.source is CvssSource.NIST
-    # every document's statement kept, in ranking order: Red Hat's two documents both survive
+    # every document's statement kept, in ranking order: the vendor's two documents both survive
     assert [(s.source, s.document) for s in result.scores] == [
         (CvssSource.NIST, "nvd:CVE-2021-44228"),
         (CvssSource.GHSA, "osv:GHSA-jfh8-c2jp-5v3q"),
         (CvssSource.ADP, "nvd:CVE-2021-44228"),
-        (CvssSource.RED_HAT, "rh-cve:CVE-2021-44228"),
-        (CvssSource.RED_HAT, "csaf:CVE-2021-44228"),
+        (CvssSource.VENDOR, "rh-cve:CVE-2021-44228"),
+        (CvssSource.VENDOR, "csaf:CVE-2021-44228"),
     ]
 
 

@@ -272,6 +272,21 @@ def validate_view(name: str, document: JsonValue) -> None:
         )
 
 
+@cache
+def _view_definition_validator(name: str, definition: str) -> Draft202012Validator:
+    uri = view_schema(name).get("$id")
+    if not isinstance(uri, str):
+        raise ConfigError(f"traust-contracts view schema {name} has no $id")
+    ref = {"$ref": f"{uri}#/$defs/{definition}"}
+    return Draft202012Validator(ref, registry=_view_registry(), format_checker=FormatChecker())
+
+
+def is_view_value(name: str, definition: str, value: JsonValue) -> bool:
+    """Whether `value` fits one of a view schema's definitions (`#/$defs/<definition>`): a
+    value Core reads from outside, checked before a view would refuse it."""
+    return _view_definition_validator(name, definition).is_valid(value)
+
+
 def _violations(validator: Draft202012Validator, document: Any) -> list[SchemaViolation]:
     return sorted(validator.iter_errors(document), key=lambda e: list(e.absolute_path))
 

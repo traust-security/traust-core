@@ -21,7 +21,7 @@ PRECEDENCE: tuple[CvssSource, ...] = (
     CvssSource.GHSA,
     CvssSource.CNA,
     CvssSource.ADP,
-    CvssSource.RED_HAT,
+    CvssSource.VENDOR,
     CvssSource.SCANNER,
 )
 RANKED_VERSIONS: tuple[CvssVersion, ...] = ("3.1", "3.0")

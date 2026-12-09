@@ -42,6 +42,7 @@ from traust_core.v1.models.below_range import advisory_ids
 from traust_core.v1.models.common import Page, PageRequest, Provenance, TimeBucket
 from traust_core.v1.models.cvss import (
     AdvisoryCvss,
+    CvssPublisher,
     CvssScore,
     cve_list_scores,
     nvd_scores,
@@ -1796,7 +1797,10 @@ class ExposureService:
             raise ValidationError(f"{source}: {identifier}: the document names no record")
         if any(i.casefold() != identifier.casefold() for i in named):
             raise ValidationError(f"{source}: {identifier}: the document is {', '.join(named)}'s")
-        return _SCORES_OF[source](raw, acquired_at=entry.acquired_at)
+        publisher = self._feed_sources.get(source).publisher
+        if publisher is None:
+            return _SCORES_OF[source](raw, acquired_at=entry.acquired_at)
+        return _SCORES_OF[source](raw, acquired_at=entry.acquired_at, publisher=publisher)
 
     def advisories_for(self, finding_id: UUID) -> list[Advisory]:
         """The advisory a finding is about, canonical first, then every alias (CVE, GHSA, OSV
@@ -3732,19 +3736,38 @@ class AdvisoryCvssRead(Model):
     unreadable: bool = False
 
 
+def vendor_publishers(sources: ProviderRegistry[FeedSource]) -> dict[str, CvssPublisher]:
+    """The publisher each registered vendor source declares, by its scores' document kind: what
+    names a vendor statement a build stored before the `vendor` source was."""
+    return {
+        _DOCUMENT_PREFIX[name]: publisher
+        for name in sources.names()
+        if name in _DOCUMENT_PREFIX and (publisher := sources.get(name).publisher) is not None
+    }
+
+
 class AdvisoryCvssCache:
     """The latest advisory CVSS build, parsed once per publication (its snapshot): the Context
-    owns it, so it outlives per-request services. An unreadable one is kept until the next."""
+    owns it, so it outlives per-request services. An unreadable one is kept until the next.
+    `publishers`: the declared vendor publishers an older build's vendor statements take."""
 
-    def __init__(self) -> None:
+    def __init__(self, publishers: Callable[[], Mapping[str, CvssPublisher]] = dict) -> None:
         self._lock = threading.Lock()
-        self._by_publication: tuple[UUID, AdvisoryCvss | None] | None = None
+        self._by_publication: tuple[tuple[object, ...], AdvisoryCvss | None] | None = None
+        self._publishers = publishers
 
     def parse(self, publication_id: UUID, read: Callable[[], bytes]) -> AdvisoryCvss | None:
         """A store failure (`RepositoryError`) reads as no build and is never kept: the next
-        read retries. The read runs outside the lock, so a slow store blocks no other reader."""
+        read retries. The read runs outside the lock, so a slow store blocks no other reader.
+        Parsed once per publication and declared publishers: a feed registered later reads
+        an older build's vendor statements again."""
+        publishers = dict(self._publishers())
+        key = (
+            publication_id,
+            tuple(sorted((k, v.namespace, v.name) for k, v in publishers.items())),
+        )
         with self._lock:
-            if self._by_publication is not None and self._by_publication[0] == publication_id:
+            if self._by_publication is not None and self._by_publication[0] == key:
                 return self._by_publication[1]
         try:
             raw = read()
@@ -3758,12 +3781,12 @@ class AdvisoryCvssCache:
         except (NotFoundError, IntegrityError) as e:
             raw, lost = None, e
         with self._lock:
-            if self._by_publication is not None and self._by_publication[0] == publication_id:
+            if self._by_publication is not None and self._by_publication[0] == key:
                 return self._by_publication[1]  # another reader parsed it meanwhile
             try:
                 if raw is None:
                     raise lost
-                parsed: AdvisoryCvss | None = AdvisoryCvss.from_bytes(raw)
+                parsed: AdvisoryCvss | None = AdvisoryCvss.from_bytes(raw, publishers)
             except (ValidationError, NotFoundError, IntegrityError) as e:
                 log.error(
                     "advisory CVSS build %s is unreadable (%s); no authority scores until the next",
@@ -3771,7 +3794,7 @@ class AdvisoryCvssCache:
                     type(e).__name__,
                 )
                 parsed = None
-            self._by_publication = (publication_id, parsed)
+            self._by_publication = (key, parsed)
             return parsed
 
 
