@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from contextlib import AbstractContextManager
 from datetime import timedelta
+from typing import Protocol, Self
 from uuid import UUID
 
 from traust_core.v1.errors import ConflictError, IntegrityError, NotFoundError, ValidationError
@@ -70,10 +72,14 @@ def canonical_input(request: ReportRequest) -> bytes:
     return json.dumps(document.model_dump(mode="json"), sort_keys=True).encode()
 
 
+class ReportsUnitOfWork(UnitOfWork, Protocol):
+    def write(self) -> AbstractContextManager[Self]: ...
+
+
 class ReportService:
     def __init__(
         self,
-        uow: UnitOfWork,
+        uow: ReportsUnitOfWork,
         objects: ObjectStore,
         insight: InsightService,
         ops: OpsService,
@@ -212,7 +218,7 @@ class ReportService:
         name = f"{rendered.stem}.{document.format.suffix}"
         # the same bytes are one row: refill its key if a prune emptied it
         if (known := self._log.imported(digest)) is not None:
-            with self._uow as uow:
+            with self._uow.write() as uow:  # SQLite takes no advisory lock: write intent
                 # restores of one key never race: a retried order's renders can share a key
                 # from before digest keys, and the one that lands first keeps it
                 self._log.serialize_imported(f"{FILE_KIND}-key:{known.uri}")

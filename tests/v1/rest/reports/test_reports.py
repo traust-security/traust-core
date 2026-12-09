@@ -603,6 +603,63 @@ def test_a_pruned_shared_key_is_rebuilt_by_the_render_that_lands_first(
     assert context.object_store.read(ObjectKey.parse(legacy), rebuilt.digest) == b"one"
 
 
+def test_two_local_workers_restoring_one_pruned_shared_key_never_both_write(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    from traust_core.v1.errors import IntegrityError
+    from traust_core.v1.models.assessment import Artifact
+    from traust_core.v1.models.integrity import sha256_hex
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    queued = request(client, context, report="findings-rollup").json()
+    order = context.services().ops.get(queued["order_id"])
+    legacy = f"reports/{order.id}/findings-rollup.md"  # one order's two renders, one key, pruned
+    with SqlTraustUnitOfWork(context.database) as uow:
+        for body in (b"one", b"two"):
+            uow.artifacts.get_or_add(Artifact(digest=sha256_hex(body), kind="report", uri=legacy))
+        uow.commit()
+
+    def render(*_: object) -> SimpleNamespace:
+        return SimpleNamespace(body=threading.current_thread().name, stem="findings-rollup")
+
+    one_checked, two_checked = threading.Event(), threading.Event()
+    real = type(context.object_store).exists
+
+    def exists(self: object, key: ObjectKey) -> bool:
+        found = real(self, key)  # type: ignore[arg-type]
+        if str(key) == legacy and threading.current_thread().name == "one":
+            one_checked.set()
+            two_checked.wait(timeout=1)  # an unserialized "two" checks the same empty key now
+        elif str(key) == legacy:
+            two_checked.set()
+        return found
+
+    monkeypatch.setattr(type(context.services().insight), "render", render)
+    monkeypatch.setattr(type(context.object_store), "exists", exists)
+    outcomes: dict[str, object] = {}
+
+    def worker() -> None:
+        try:
+            outcomes[threading.current_thread().name] = context.services().reports.build(order)
+        except IntegrityError as error:
+            outcomes[threading.current_thread().name] = error
+
+    one = threading.Thread(target=worker, name="one")
+    one.start()
+    assert one_checked.wait(timeout=5)
+    two = threading.Thread(target=worker, name="two")
+    two.start()
+    one.join()
+    two.join()
+
+    assert isinstance(outcomes["one"], Artifact)  # landed first: it keeps the key
+    assert isinstance(outcomes["two"], IntegrityError)  # waited, then found the key taken
+    assert context.object_store.read(ObjectKey.parse(legacy), sha256_hex(b"one")) == b"one"
+
+
 def test_a_build_that_cannot_publish_its_file_fails_as_write_rejected(
     context: Context,
     client: TestClient,
