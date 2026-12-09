@@ -320,8 +320,6 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, str, str, bool], ...] = (
     ("0007_decision_challenged_cvss_vector", "decision", "challenged_cvss_vector", False),
     ("0008_finding_current_cvss_score", "finding", "current_cvss_score", False),
     ("0009_artifact_role", "artifact", "role", False),
-    ("0010_finding_package", "finding", "package_id", False),
-    ("0011_report_row_binding", "report_row_binding", "ordinal", False),
 )
 
 

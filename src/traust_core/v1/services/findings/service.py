@@ -68,7 +68,6 @@ from traust_core.v1.models.findings import (
     Occurrence,
     OccurrenceClaim,
     OccurrenceClaimReport,
-    ReportRowBinding,
     ReviewItem,
     SortDirection,
     SurfaceCoverage,
@@ -107,13 +106,12 @@ from traust_core.v1.services.findings.claims import FindingClaims, retained_clai
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
-from traust_core.v1.services.findings.identity import MoveKey, moved, primary_cwe
+from traust_core.v1.services.findings.identity import moved, primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
     CWE_IDENTIFIER,
     REBASELINE_MAPPING,
     FindingIntake,
-    ReportRows,
 )
 from traust_core.v1.services.findings.occurrence_claims import OccurrenceClaims
 from traust_core.v1.services.findings.precedents import FindingPrecedents
@@ -417,9 +415,7 @@ class FindingService:
         for assessment, artifact in self._reports.held(assessments):
             try:
                 report = self._reports.read(artifact)
-                rows = self.intake.row_findings(
-                    assessment, report, artifact_id=artifact.id, advisories=self._advisories
-                )
+                rows = self.intake.row_findings(assessment, report, advisories=self._advisories)
             except (ConflictError, IntegrityError):
                 # the stored report contradicts what intake admitted: someone must act
                 log.error(
@@ -556,138 +552,69 @@ class FindingService:
                 raise ConflictError(f"review item {review_item_id} is still pending")
             held = self._held(item)
             accepted = item.status == ReviewItemStatus.ACCEPTED
-            newest = next((m for *_, m, _ in reversed(held) if m is not None), None)
-            if accepted and newest is not None:
-                self.intake.rebaseline([newest], review_item_id)
-            findings: dict[Label, UUID] = {}
-            created: list[UUID] = []
-            # a report's recorded held rows settle in one intake, in row order, as recording
-            # admits rows: candidates of one finding share what each row states (its score).
-            # Rows held before contracts 0011 settle one by one, as they always did.
-            recorded: dict[tuple[UUID, UUID], list[tuple[FindingCandidate, int]]] = {}
-            for assessment_id, candidate, _, row in held:
+            if held and accepted:
+                self.intake.rebaseline([held[-1][2]], review_item_id)
+            # each audit's held rows settle in one intake, in row order, as recording admits
+            # rows: candidates of one finding share what each row states (its score)
+            by_audit: dict[UUID, list[FindingCandidate]] = {}
+            for assessment_id, candidate, _ in held:
                 if accepted:
                     candidate = candidate.model_copy(update={"finding_id": item.finding_id})
-                if row is None:
-                    taken = self.intake.accept(assessment_id, [candidate])
-                    findings |= taken.findings
-                    created += taken.created
-                else:
-                    recorded.setdefault((assessment_id, row.artifact_id), []).append(
-                        (candidate, row.ordinal)
-                    )
-            for (assessment_id, artifact_id), rows in recorded.items():
-                taken = self.intake.accept(
-                    assessment_id,
-                    [c for c, _ in rows],
-                    rows=ReportRows(artifact_id, tuple(o for _, o in rows)),
-                    settles=review_item_id,
-                )
+                by_audit.setdefault(assessment_id, []).append(candidate)
+            findings: dict[Label, UUID] = {}
+            created: list[UUID] = []
+            for assessment_id, candidates in by_audit.items():
+                taken = self.intake.accept(assessment_id, candidates)
                 findings |= taken.findings
                 created += taken.created
             uow.commit()
         return IntakeResult(findings=findings, created=tuple(dict.fromkeys(created)))
 
-    def _held(
-        self, item: ReviewItem
-    ) -> list[tuple[UUID, FindingCandidate, IdentityMove | None, ReportRowBinding | None]]:
-        """Every row still held under this review, oldest audit first, with the move it
-        proposes and its recorded row.
-
-        A row recorded as held (contracts 0011) is read from its recording: its report row
-        exactly, whatever a feed has changed since. Its move is the one its row proposes for
-        this finding now; None when it no longer proposes one, and the finding then keeps its
-        identity while the row is still admitted as the person decided.
-
-        An audit recorded before 0011 recorded no rows: holding opened the review before it
-        recorded its audit, so only audits recorded since the review opened can hold under
-        it, and an audit that already reports the finding holds nothing."""
+    def _held(self, item: ReviewItem) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
+        """Every row still held under this review, oldest audit first, in row order, with the
+        move it proposes. Holding opens the review before it records its audit, so only audits
+        recorded since the review opened can hold under it; an audit that already reports the
+        finding holds nothing. A row is identified as it was held: from what it states, never
+        from links a feed added since (`stated_only`)."""
         repository_id = self.intake.get(item.finding_id).repository_id
-        assert item.created_at is not None and item.id is not None
+        assert item.created_at is not None
         with self._uow as uow:
             reported = {o.assessment_id for o in uow.occurrences.list_for_finding(item.finding_id)}
-            rows = uow.report_row_bindings.list_held(item.id)
-            holding = (
-                {a.assessment_id for a in uow.artifacts.list_by_ids({r.artifact_id for r in rows})}
-                if rows
-                else set()
-            )
         refs = [r.id for r in self._inventory.list_refs(repository_id) if r.id]
         audits = [
             a
             for a in self._log.list_of(None, refs)
             if a.kind in REBASELINED_KINDS
             and a.created_at is not None
-            and (a.id in holding or (a.created_at >= item.created_at and a.id not in reported))
+            and a.created_at >= item.created_at
+            and a.id not in reported
         ]
         if not audits:
             return []
         schemas = {RECORDED_SCHEMAS[AssessmentKind(a.kind)] for a in audits}
         previous = self.all(FindingFilter(repository_id=repository_id))
-        held: list[tuple[UUID, FindingCandidate, IdentityMove | None, ReportRowBinding | None]] = []
+        held: list[tuple[UUID, FindingCandidate, IdentityMove]] = []
         for assessment, artifact in sorted(
             self._log.documents(audits, schemas),
             key=lambda pair: (pair[0].created_at, pair[0].occurred_at),
         ):
-            assert assessment.id is not None and artifact.id is not None
-            recorded = [r for r in rows if r.artifact_id == artifact.id]
-            if not recorded and self.intake.recorded_rows(artifact.id):
-                continue  # its rows were recorded, and none is held under this review
+            assert assessment.id is not None
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
             stated = REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id)
-            candidates = with_exposures(doc, stated, self._advisories)
-            keys: list[MoveKey] | None
-            try:
-                proposed = [
-                    m
-                    for m in self.intake.moves(previous, candidates)
-                    if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
-                ]
-                # the exact row a move is for: rows sharing a label are each their own
-                keys = self.intake.identities(candidates)
-            except ValidationError:
-                if not recorded:
-                    raise
-                # today's feed fails the whole report's identities (a new package link makes
-                # two rows of different kinds one finding): no move is proposed, and each held
-                # row settles from its own row, below
-                proposed, keys = [], None
-            if recorded:
-                by_key = {moved(m): m for m in proposed}
-                # the identity a held row had: from what it states, never a link added since
-                own = with_exposures(doc, stated, self._advisories, stated_only=True)
-                for row in sorted(recorded, key=lambda r: r.ordinal):
-                    if row.ordinal >= len(candidates):
-                        raise IntegrityError(
-                            f"report artifact {artifact.id}: held row {row.ordinal} is "
-                            f"recorded, but the report has {len(candidates)}"
-                        )
-                    n = row.ordinal
-                    today = (candidates[n],) if keys is not None else ()
-                    candidate = self._settled_as(repository_id, (*today, own[n], stated[n]))
-                    # a move only for the identity it was proposed for, today's
-                    proposes = keys is not None and candidate is today[0]
-                    move = by_key.get(keys[n]) if keys is not None and proposes else None
-                    held.append((assessment.id, candidate, move, row))
-                continue
-            by_row = dict(zip(keys, candidates, strict=True))
-            held += [(assessment.id, by_row[moved(m)], m, None) for m in proposed]
+            candidates = with_exposures(doc, stated, self._advisories, stated_only=True)
+            proposed = {
+                moved(m): m
+                for m in self.intake.moves(previous, candidates)
+                if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
+            }
+            # the exact row a move is for: rows sharing a label are each their own
+            keys = self.intake.identities(candidates)
+            held += [
+                (assessment.id, c, proposed[k])
+                for c, k in zip(candidates, keys, strict=True)
+                if k in proposed
+            ]
         return held
-
-    def _settled_as(
-        self, repository_id: UUID, choices: Sequence[FindingCandidate]
-    ) -> FindingCandidate:
-        """The first identity of a held row's that intake still takes: today's, else the one
-        it had when held (what it states, ignoring links a feed added since: a held npm row
-        stays npm when the advisory now names only PyPI), else its row as its report states
-        it. The row passed intake when it was held, so neither answer is ever rolled back."""
-        for choice in choices[:-1]:
-            try:
-                self.intake.check(repository_id, [choice])
-            except ValidationError:
-                continue
-            return choice
-        return choices[-1]
 
     def moves(
         self, repository_id: UUID, candidates: Sequence[FindingCandidate]

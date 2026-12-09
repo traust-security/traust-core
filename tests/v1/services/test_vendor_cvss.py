@@ -315,10 +315,12 @@ def test_another_distributions_image_never_inherits_the_vendors_score(
 V21 = VEX.with_name("csaf-2.1-example-vendor-CVE-2099-0101.json")
 
 
-def test_a_finding_matching_a_products_second_purl_is_shown_by_that_purl(
+def test_a_product_listing_alternative_purls_is_shown_by_the_first_naming_the_package(
     context: Any, ref: UUID
 ) -> None:
-    """Both the selected statement and the authority's own show the stream that matched."""
+    """Qualifiers aren't matched (D33): a product listing two module streams is the finding's
+    package whichever stream its row states, and both the selected statement and the
+    authority's own show it by the first purl naming that package."""
     stream = "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:{}"
     feeds = Feeds(context, "nvd", "vex")
     doc = json.loads(V21.read_text())
@@ -338,7 +340,7 @@ def test_a_finding_matching_a_products_second_purl_is_shown_by_that_purl(
     assert vendors
     for scope in (selected.product_scope, *(s.product_scope for s in vendors)):
         shown = {p.purl for p in scope.products.values() if p.purl}
-        assert stream.format(2) in shown and stream.format(1) not in shown
+        assert stream.format(1) in shown and stream.format(2) not in shown
 
 
 def test_a_malformed_vex_relationship_leaves_the_build_and_its_other_sources(

@@ -7,7 +7,7 @@ import logging
 import re
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -3727,15 +3727,55 @@ class StoredAdvisories:
     def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
         """The one ecosystem in which the stored advisory names `module`; None when it names
         the module in none or in more than one, so an ecosystem is never guessed."""
+        return _one_ecosystem(e for e, _ in self._links(advisory_id, module))
+
+    def kept(self, identifier: str, module: str) -> KeptAdvisory | None:
+        """What the store keeps under `identifier` for `module`, to read it as of a time (D31);
+        None when it keeps no such advisory."""
+        with self._uow as uow:
+            named = uow.advisories.find_by_identifier(identifier)
+        canonical = self.canonical(identifier)
+        if named is None or canonical is None or canonical.id is None:
+            return None
+        assert named.created_at is not None
+        return KeptAdvisory(named.created_at, canonical, self._links(canonical.id, module))
+
+    def _links(self, advisory_id: UUID, module: str) -> tuple[tuple[str, datetime], ...]:
+        """(ecosystem, when the link was kept) for each package of the advisory named `module`."""
         with self._uow as uow:
             links = uow.advisory_packages.list_for_advisory(advisory_id)
-            packages = uow.packages.list_by_ids({link.package_id for link in links})
-        ecosystems = {
-            p.ecosystem
-            for p in packages
-            if stored_name(p.ecosystem, p.name) == stored_name(p.ecosystem, module)
-        }
-        return ecosystems.pop() if len(ecosystems) == 1 else None
+            packages = {p.id: p for p in uow.packages.list_by_ids({k.package_id for k in links})}
+        found = []
+        for link in links:
+            package = packages[link.package_id]
+            if stored_name(package.ecosystem, package.name) == stored_name(
+                package.ecosystem, module
+            ):
+                assert link.created_at is not None
+                found.append((package.ecosystem, link.created_at))
+        return tuple(found)
+
+
+@dataclass(frozen=True, slots=True)
+class KeptAdvisory:
+    """An advisory as the store keeps it under one name, for one module: when that name was
+    kept, its canonical advisory, and when each link naming the module was kept. Advisories
+    and their links are append-only (contracts 0012), so what it held at a time is exact."""
+
+    named_at: datetime
+    canonical: Advisory
+    links: tuple[tuple[str, datetime], ...]
+
+    def canonical_as_of(self, at: datetime) -> Advisory | None:
+        return self.canonical if self.named_at <= at else None
+
+    def ecosystem_as_of(self, at: datetime) -> str | None:
+        return _one_ecosystem(e for e, kept in self.links if kept <= at)
+
+
+def _one_ecosystem(ecosystems: Iterable[str]) -> str | None:
+    found = set(ecosystems)
+    return found.pop() if len(found) == 1 else None
 
 
 def _exposure_candidate(
@@ -3877,16 +3917,17 @@ class StoredPackages:
     def filed(
         self, uow: TraustUnitOfWork, filed: Mapping[UUID, tuple[UUID, str | None]]
     ) -> dict[UUID, FindingPackage]:
-        """Each finding's package, from its stored (package id, purl), with one read of the
-        packages named; one whose ecosystem no vendor's product can name is absent."""
+        """Each finding's package, from its stored (package id, distribution), with one read of
+        the packages named; one whose ecosystem no vendor's product can name is absent."""
         if not filed:
             return {}
         stored = {p.id: p for p in uow.packages.list_by_ids({p for p, _ in filed.values()})}
         return {
             finding_id: found
-            for finding_id, (package_id, purl) in filed.items()
+            for finding_id, (package_id, distribution) in filed.items()
             if (package := stored.get(package_id)) is not None
-            and (found := FindingPackage.of(package.ecosystem, package.name, purl)) is not None
+            and (found := FindingPackage.of(package.ecosystem, package.name, distribution))
+            is not None
         }
 
 

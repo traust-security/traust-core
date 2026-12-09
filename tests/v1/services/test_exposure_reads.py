@@ -11,6 +11,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
+from tests.v1.conftest import lift_append_only_guards
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.services.findings.test_reads import service as finding_service
 from tests.v1.services.test_exposure_impact import (
@@ -157,7 +158,8 @@ def test_impacts_skip_analyses_naming_an_advisory_the_registry_never_kept(
         for day, (ref_id, case) in enumerate(zip(ids, (IN_RANGE, OUT), strict=True))
     ]
     assert len(exposure.impacts(ImpactFilter(), PageRequest()).items) == 2
-    with SqlTraustUnitOfWork(engine) as uow:  # the registry emptied after the fact
+    with SqlTraustUnitOfWork(engine) as uow:  # the registry emptied before 0012 guarded it
+        lift_append_only_guards(uow.connection, "advisory", "advisory_package")
         advisory = uow.advisories.table
         uow.connection.execute(sa.delete(advisory).where(advisory.c.alias_of_id.is_not(None)))
         uow.connection.execute(sa.delete(uow.advisory_packages.table))
@@ -247,11 +249,14 @@ def test_an_impact_naming_an_advisory_the_registry_lacks_is_skipped_with_a_warni
     skips the orphaned analyses with a warning instead of failing. Before the seed's
     graceful path this was an IntegrityError on the whole section."""
     exposure, recorded, _ = fleet(engine)
-    with SqlTraustUnitOfWork(engine) as uow:
+    with SqlTraustUnitOfWork(engine) as uow:  # renamed before 0012 guarded the registry
+        lift_append_only_guards(uow.connection, "advisory")
+        table = uow.advisories.table
         for alias in uow.advisories.list_aliases(recorded[0].advisory_id):
-            uow.advisories.update(alias.model_copy(update={"identifier": f"X-{alias.id}"}))
-        canonical = uow.advisories.get(recorded[0].advisory_id)
-        uow.advisories.update(canonical.model_copy(update={"identifier": "GHSA-gone-0000-0000"}))
+            renamed = table.update().where(table.c.id == alias.id)
+            uow.connection.execute(renamed.values(identifier=f"X-{alias.id}"))
+        canonical = table.update().where(table.c.id == recorded[0].advisory_id)
+        uow.connection.execute(canonical.values(identifier="GHSA-gone-0000-0000"))
         uow.commit()
     with caplog.at_level(logging.WARNING, logger="traust_core.v1.services.exposure"):
         page = exposure.impacts(ImpactFilter(), PageRequest())

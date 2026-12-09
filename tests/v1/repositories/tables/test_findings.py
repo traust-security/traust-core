@@ -597,6 +597,38 @@ def test_claim_candidate_query_is_distinct_and_requires_retained_artifact(seed: 
     assert seed.uow.decisions.list_finding_ids_with_claims() == [first.id]
 
 
+def test_rebaseline_moves_are_the_baseline_rewrites_recording_from_and_to(seed: Seed) -> None:
+    """Contracts 0013: Core's own `baseline_rewrite` of a settled move, oldest first; a
+    person's `baseline_rewrite` and a claim's carry no move."""
+    finding, other = seed.finding(), seed.finding()
+    move = {"from_fingerprint_algo": "v3", "to_fingerprint_algo": "v3"}
+    seed.decision(finding, reason="baseline_rewrite", validity=None)
+    seed.decision(finding, reason="baseline_rewrite", artifact_id=seed.artifact().id)
+    first = seed.decision(
+        finding,
+        reason="baseline_rewrite",
+        validity=None,
+        actor="machine:traust-core-rebaseline",
+        from_fingerprint="fp-a",
+        to_fingerprint="fp-b",
+        **move,
+    )
+    apart()
+    second = seed.decision(
+        other,
+        reason="baseline_rewrite",
+        validity=None,
+        actor="machine:traust-core-rebaseline",
+        from_fingerprint="fp-c",
+        to_fingerprint="fp-d",
+        **move,
+    )
+    found = seed.uow.decisions.list_moves()
+    assert [d.id for d in found] == [first.id, second.id]
+    assert (found[0].from_fingerprint, found[0].to_fingerprint) == ("fp-a", "fp-b")
+    assert seed.uow.decisions.get(second.id) == second
+
+
 def test_external_refs_of_many_findings_read_in_bounded_batches(seed: Seed) -> None:
     """A whole scope's finding ids in one call (the remediation index's batched walk): the
     read stays under the bind limit and keeps its global (created_at, id) order."""
@@ -718,37 +750,32 @@ def test_finding_census_counts_group_per_repository(seed: Seed) -> None:
 
 
 def test_a_finding_saves_and_reads_its_package_facts(seed: Seed) -> None:
-    """Contracts 0009's columns: off the finding's serialized form, but saved and read back."""
+    """Contracts 0011's columns: off the finding's serialized form, but saved and read back."""
     u = seed.uow
-    package = seed.package(ecosystem="npm", name="example-widget")
-    fork = seed.finding(package_id=package.id, purl="pkg:npm/example-widget", fork=True)
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    fork = seed.finding(package_id=package.id, distribution="vendor-a", fork=True)
     plain = seed.finding()
     got = u.findings.get(fork.id)
-    assert (got.package_id, got.purl, got.fork) == (package.id, "pkg:npm/example-widget", True)
+    assert (got.package_id, got.distribution, got.fork) == (package.id, "vendor-a", True)
     assert (u.findings.get(plain.id).package_id, u.findings.get(plain.id).fork) == (None, False)
     assert "fork" not in got.model_dump() and "package_id" not in got.model_dump(mode="json")
+    assert "distribution" not in got.model_dump(mode="json")
     rows = {row[0]: row[6:] for row in u.findings.census_for_repositories([fork.repository_id])}
-    assert rows[fork.id] == (package.id, "pkg:npm/example-widget")
+    assert rows[fork.id] == (package.id, "vendor-a")
 
 
-def test_record_package_fills_only_what_a_finding_lacks(seed: Seed) -> None:
+def test_record_package_fills_only_a_finding_filed_without_one(seed: Seed) -> None:
     u = seed.uow
     package = seed.package(ecosystem="rpm", name="example-lib")
     other = seed.package(ecosystem="rpm", name="example-other")
     bare = seed.finding()
     named = seed.finding(package_id=package.id)
-    stated = seed.finding(package_id=package.id, purl="pkg:rpm/example/example-lib")
     apart()
-    u.findings.record_package(bare.id, package.id, None)
-    u.findings.record_package(named.id, package.id, "pkg:rpm/example/example-lib")
-    u.findings.record_package(named.id, other.id, "pkg:rpm/example/example-other")  # not its own
-    u.findings.record_package(stated.id, package.id, "pkg:rpm/other-distro/example-lib")
-    got = {f.id: f for f in u.findings.list_by_ids([bare.id, named.id, stated.id])}
-    assert (got[bare.id].package_id, got[bare.id].purl) == (package.id, None)
-    assert (got[named.id].package_id, got[named.id].purl) == (
-        package.id,
-        "pkg:rpm/example/example-lib",
-    )
-    assert got[stated.id].purl == "pkg:rpm/example/example-lib"  # never replaced
-    assert got[stated.id].updated_at == stated.updated_at  # an unchanged row isn't touched
-    assert got[named.id].updated_at > named.updated_at  # a filled one is stamped
+    u.findings.record_package(bare.id, package.id, "vendor-a")
+    u.findings.record_package(named.id, other.id, "vendor-b")  # never another package
+    u.findings.record_package(named.id, package.id, "vendor-b")  # nor a distribution later
+    got = {f.id: f for f in u.findings.list_by_ids([bare.id, named.id])}
+    assert (got[bare.id].package_id, got[bare.id].distribution) == (package.id, "vendor-a")
+    assert (got[named.id].package_id, got[named.id].distribution) == (package.id, None)
+    assert got[named.id].updated_at == named.updated_at  # an unchanged row isn't touched
+    assert got[bare.id].updated_at > bare.updated_at  # a filled one is stamped

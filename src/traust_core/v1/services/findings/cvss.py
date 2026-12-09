@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from decimal import Decimal
-from functools import lru_cache
 
 from traust_core.v1.models.cvss import (
     CvssProductScope,
@@ -18,7 +17,7 @@ from traust_core.v1.models.cvss import (
     score_of,
     severity_of,
 )
-from traust_core.v1.models.purl import PURL_ECOSYSTEMS, Purl, package_key
+from traust_core.v1.models.purl import PURL_ECOSYSTEMS, package_key
 from traust_core.v1.models.values import canonical_decimal
 from traust_core.v1.models.vocabulary import Ecosystem
 
@@ -33,8 +32,8 @@ PRECEDENCE: tuple[CvssSource, ...] = (
 RANKED_VERSIONS: tuple[CvssVersion, ...] = ("3.1", "3.0")
 # used only when no source has a 3.x score (owner, 2026-11-19, revising D2)
 FALLBACK_VERSION: CvssVersion = "4.0"
-# Distro packages carry the distribution as their purl namespace: their name alone, without
-# the finding's own purl, can't tell one distribution's package from another's.
+# Distro packages carry the distribution as their purl namespace: their name alone can't tell
+# one distribution's package from another's (D33).
 _NAMESPACED = frozenset({Ecosystem.RPM, Ecosystem.DEB, Ecosystem.APK})
 
 
@@ -93,38 +92,25 @@ def matched(scope: CvssProductScope, package: FindingPackage | None) -> frozense
 
 
 def matched_purls(scope: CvssProductScope, package: FindingPackage | None) -> dict[str, str]:
-    """Each product one of whose own package URLs is the finding's package, with the first of
-    them that is. With the finding's own purl, the same type, namespace, name and the identity
-    qualifiers both state; without one, the same ecosystem and name, except where a namespace
-    names the distribution. A CPE names a platform, so it never matches a package."""
+    """Each product one of whose own package URLs is the finding's package URL identity (D33),
+    with the first of them that is: a purl type of the finding's ecosystem, its name (any
+    namespace that is part of it included) and, for a distro package, its distribution as the
+    namespace. Qualifiers are never matched. A CPE names a platform, so it never matches."""
     if package is None:
         return {}
-    named = scope.packages
-    if package.purl is not None:
-        if (own := _purl(package.purl)) is None:
-            return {}
-        found = named.get((own.type, package_key(own.type, own.package_id)), ())
-        stating = [
-            (p, t) for purl, p, t in found if purl.namespace == own.namespace and _agree(own, purl)
-        ]
-    elif package.ecosystem in _NAMESPACED:
+    distro = package.ecosystem in _NAMESPACED
+    if distro and package.distribution is None:
         return {}
-    else:
-        stating = [
-            (product_id, text)
-            for kind, ecosystem in PURL_ECOSYSTEMS.items()
-            if ecosystem is package.ecosystem
-            for _, product_id, text in named.get((kind, package_key(kind, package.name)), ())
-        ]
     first: dict[str, str] = {}
-    for product_id, text in stating:
-        first.setdefault(product_id, text)
+    for kind, ecosystem in PURL_ECOSYSTEMS.items():
+        if ecosystem is not package.ecosystem:
+            continue
+        for purl, product_id, text in scope.packages.get(
+            (kind, package_key(kind, package.name)), ()
+        ):
+            if not distro or purl.namespace == package.distribution:
+                first.setdefault(product_id, text)
     return first
-
-
-def _agree(own: Purl, product: Purl) -> bool:
-    stated = dict(own.qualifiers)
-    return all(stated[key] == value for key, value in product.qualifiers if key in stated)
 
 
 def conflicting(scores: Sequence[CvssScore]) -> bool:
@@ -148,12 +134,6 @@ def conflicting(scores: Sequence[CvssScore]) -> bool:
 
 def _authority(score: CvssScore) -> tuple[CvssSource, str | None]:
     return score.source, score.publisher.namespace if score.publisher is not None else None
-
-
-# a finding's own purl, read for each scoped statement it is matched against
-@lru_cache(maxsize=1 << 12)
-def _purl(text: str) -> Purl | None:
-    return Purl.try_parse(text)
 
 
 def _highest(scores: Sequence[CvssScore]) -> CvssScore | None:

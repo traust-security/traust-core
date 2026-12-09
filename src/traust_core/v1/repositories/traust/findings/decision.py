@@ -13,7 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from traust_core.v1.errors import RepositoryError
 from traust_core.v1.models.common import RecordBudget
-from traust_core.v1.models.findings import Decision, validity_spellings
+from traust_core.v1.models.findings import MOVE_FIELDS, Decision, validity_spellings
 from traust_core.v1.models.vocabulary import ActorKind, DecisionReason, Severity, Validity
 from traust_core.v1.repositories.tables import (
     TRAUST,
@@ -54,6 +54,10 @@ DECISION = TableSpec(
         sa.Column("folded_unverified", sa.Boolean, nullable=True),
         text_column("folded_policy_version", nullable=True),
         text_column("challenged_cvss_vector", nullable=True),
+        text_column("from_fingerprint_algo", nullable=True),
+        text_column("from_fingerprint", nullable=True),
+        text_column("to_fingerprint_algo", nullable=True),
+        text_column("to_fingerprint", nullable=True),
     ),
     append_only=True,
 )
@@ -88,6 +92,10 @@ class DecisionRepository(RecordRepository[Decision], Protocol):
 
     def list_finding_ids_with_claims(self) -> list[UUID]: ...
 
+    def list_moves(self) -> list[Decision]:
+        """Every settled rebaseline's move (a `baseline_rewrite` recording from and to)."""
+        ...
+
     def list_finding_ids_with_validity(self, validity: Validity) -> list[UUID]:
         """Findings any decision ever judged `validity`: the candidates for that folded answer."""
         ...
@@ -114,6 +122,7 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
             "folded_proven",
             "folded_unverified",
             "folded_policy_version",
+            *MOVE_FIELDS,
         ):
             values[column] = getattr(record, column)
         return values
@@ -266,6 +275,15 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
             .distinct()
         )
         return list(self._execute("findings with retained claims", stmt).scalars())
+
+    def list_moves(self) -> list[Decision]:
+        c = self.table.c
+        stmt = (
+            sa.select(self.table)
+            .where(c.reason == DecisionReason.BASELINE_REWRITE, c.from_fingerprint.is_not(None))
+            .order_by(c.created_at, c.id)
+        )
+        return [self._to_record(row) for row in self._execute("rebaseline moves", stmt).mappings()]
 
     def list_finding_ids_for_review(self) -> list[UUID]:
         c = self.table.c

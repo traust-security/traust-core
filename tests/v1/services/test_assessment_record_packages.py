@@ -1,5 +1,6 @@
-"""Report intake records a dependency finding's package (contracts 0009): the stored package,
-its version-less purl, and whether the dependency is a fork, which is its own finding."""
+"""Report intake records a dependency finding's package (contracts 0011): the stored package,
+a distro package's distribution (its purl's namespace), and whether the dependency is a fork,
+which is its own finding. No purl is stored: qualifiers stay in the report."""
 
 from __future__ import annotations
 
@@ -63,16 +64,14 @@ def _package(context: Any, package_id: UUID | None) -> tuple[str, str]:
     return stored.ecosystem, stored.name
 
 
-def test_a_dependency_finding_records_its_package_and_version_less_purl(
-    context: Any, ref: UUID
-) -> None:
+def test_a_dependency_finding_records_its_package_and_no_purl(context: Any, ref: UUID) -> None:
     _store_advisory(context, ADVISORY)
     (found,) = _filed(
         context, ref, _widget("W-1", "package.json", purl="pkg:npm/Example-Widget@1.0.0")
     )
     assert found.fingerprint_algo == "exposure-v1"
     assert _package(context, found.package_id) == ("npm", "example-widget")
-    assert (found.purl, found.fork) == ("pkg:npm/example-widget", False)  # canonical form
+    assert (found.distribution, found.fork) == (None, False)  # npm names no distribution
 
 
 def test_a_dependency_finding_stating_no_purl_records_its_package_alone(
@@ -81,12 +80,12 @@ def test_a_dependency_finding_stating_no_purl_records_its_package_alone(
     _store_advisory(context, ADVISORY)
     (found,) = _filed(context, ref, _widget("W-1", "package.json"))
     assert _package(context, found.package_id) == ("npm", "example-widget")
-    assert (found.purl, found.fork) == (None, False)
+    assert (found.distribution, found.fork) == (None, False)
 
 
 def test_a_finding_with_no_dependency_records_no_package(context: Any, ref: UUID) -> None:
     (found,) = _filed(context, ref, finding("ROOT-1", "Dockerfile"))
-    assert (found.package_id, found.purl, found.fork) == (None, None, False)
+    assert (found.package_id, found.distribution, found.fork) == (None, None, False)
 
 
 def test_a_fork_and_an_import_of_one_package_are_two_findings(context: Any, ref: UUID) -> None:
@@ -200,7 +199,7 @@ def test_an_unstored_advisorys_dependency_still_records_its_stated_package(
     )
     assert forked.fingerprint_algo != "exposure-v1" and forked.advisory_id is None
     assert _package(context, forked.package_id) == ("npm", "example-widget")
-    assert (forked.purl, forked.fork) == ("pkg:npm/example-widget", True)
+    assert (forked.distribution, forked.fork) == (None, True)
     with pytest.raises(ValidationError, match="names another package"):
         _filed(context, ref, _widget("W-2", "package.json", purl="pkg:npm/example-gadget"))
 
@@ -215,7 +214,7 @@ def test_a_purl_with_no_ecosystem_names_it_before_the_advisory_is_stored(
     (found,) = _filed(context, ref, entry)
     assert found.advisory_id is None
     assert _package(context, found.package_id) == ("npm", "example-widget")
-    assert found.purl == "pkg:npm/example-widget"
+    assert found.distribution is None
     other = _widget("W-2", "package.json", purl="pkg:npm/example-gadget")
     other["dependency"].pop("ecosystem")
     with pytest.raises(ValidationError, match="names another package"):
@@ -228,7 +227,7 @@ def test_a_purl_naming_no_known_ecosystem_with_none_stated_records_no_package(
     entry = _widget("W-1", "package.json", purl="pkg:generic/example-widget")
     entry["dependency"].pop("ecosystem")
     (found,) = _filed(context, ref, entry)
-    assert (found.package_id, found.purl) == (None, None)
+    assert (found.package_id, found.distribution) == (None, None)
 
 
 def _path_fingerprint(context: Any, found: Any, path: str, *, fork: bool) -> str:
@@ -308,28 +307,17 @@ def _distro(label: str, path: str, **more: Any) -> dict[str, Any]:
     return entry
 
 
-def test_a_later_filing_fills_in_the_purl_the_first_didnt_state(context: Any, ref: UUID) -> None:
+def test_a_later_filing_never_replaces_the_package_a_finding_was_filed_against(
+    context: Any, ref: UUID
+) -> None:
     _store_advisory(context, ADVISORY)
     (first,) = _filed(context, ref, _widget("W-1", "package.json"))
-    assert first.purl is None
     (again,) = _filed(
         context, ref, _widget("W-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
     )
     assert again.id == first.id  # one identity: an npm purl names nothing its name doesn't
-    assert (again.package_id, again.purl) == (first.package_id, "pkg:npm/example-widget")
-    assert again.updated_at is not None and first.updated_at is not None
-    assert again.updated_at >= first.updated_at
-    (third,) = _filed(
-        context, ref, _widget("W-1", "package.json", purl="pkg:npm/example-widget?os=linux")
-    )
-    assert third.id == first.id
-    assert third.purl == "pkg:npm/example-widget"  # a stated purl is never replaced
-
-
-def _distribution_of(finding: Any) -> str | None:
-    from traust_core.v1.models.purl import Purl
-
-    return Purl.parse(finding.purl).distribution if finding.purl else None
+    assert (again.package_id, again.distribution) == (first.package_id, None)
+    assert again.updated_at == first.updated_at  # nothing to fill in
 
 
 def test_one_distributions_package_is_never_another_distributions_finding(
@@ -337,8 +325,8 @@ def test_one_distributions_package_is_never_another_distributions_finding(
 ) -> None:
     """traust-contracts#214: `pkg:rpm/example/example-lib` and `pkg:rpm/example-b/example-lib`
     share a name but not a distribution, so one advisory reaching both is two findings, each
-    recording its own purl, whether two images file them or one report does; and a filing
-    stating no purl, whose distribution is unknown, is neither's."""
+    recording its own distribution, whether two images file them or one report does; and a
+    filing stating no purl, whose distribution is unknown, is neither's."""
     _store_advisory(context, ADVISORY)
     (bare,) = _filed(context, ref, _distro("R-1", "Containerfile"))
     (own,) = _filed(
@@ -349,9 +337,10 @@ def test_one_distributions_package_is_never_another_distributions_finding(
     )
     assert len({bare.id, own.id, other.id}) == 3
     assert {f.fingerprint_algo for f in (bare, own, other)} == {"exposure-v1"}
-    assert (own.purl, other.purl) == (
-        "pkg:rpm/example/example-lib",
-        "pkg:rpm/example-b/example-lib",
+    assert (bare.distribution, own.distribution, other.distribution) == (
+        None,
+        "example",
+        "example-b",
     )
     assert own.package_id == other.package_id == bare.package_id  # one package row, by name
     both = _filed(
@@ -367,14 +356,14 @@ def test_a_distro_finding_filed_before_its_package_is_refiled_by_one_distributio
     context: Any, ref: UUID
 ) -> None:
     """A finding Core filed before it recorded a finding's package (keyed with no distribution)
-    is the first distribution's to refile, once: it records that distribution's purl, and
+    is the first distribution's to refile, once: it records that distribution, and
     another distribution in the same report, or later, files its own finding."""
     _store_advisory(context, ADVISORY)
     (legacy,) = _filed(context, ref, _distro("R-1", "Containerfile"))
-    with SqlTraustUnitOfWork(context.database) as uow:  # as 0010 leaves an existing row
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
         table = uow.findings.table
         uow.connection.execute(
-            table.update().where(table.c.id == legacy.id).values(package_id=None, purl=None)
+            table.update().where(table.c.id == legacy.id).values(package_id=None)
         )
         uow.commit()
     first = _filed(
@@ -383,10 +372,10 @@ def test_a_distro_finding_filed_before_its_package_is_refiled_by_one_distributio
         _distro("A-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-1"),
         _distro("B-1", "Containerfile", purl="pkg:rpm/example-b/example-lib@1.0-1"),
     )
-    by = {_distribution_of(f): f for f in first}
+    by = {f.distribution: f for f in first}
     assert set(by) == {"example", "example-b"}
     assert by["example"].id == legacy.id
-    assert by["example"].purl == "pkg:rpm/example/example-lib"
+    assert _package(context, by["example"].package_id) == ("rpm", "example-lib")
     assert by["example-b"].id != legacy.id
     later = _filed(
         context,
@@ -394,7 +383,7 @@ def test_a_distro_finding_filed_before_its_package_is_refiled_by_one_distributio
         _distro("A-1", "Containerfile", purl="pkg:rpm/example-b/example-lib@1.0-2"),
         _distro("B-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-2"),
     )
-    assert {_distribution_of(f): f.id for f in later} == {
+    assert {f.distribution: f.id for f in later} == {
         "example": legacy.id,
         "example-b": by["example-b"].id,
     }
@@ -405,16 +394,14 @@ def test_a_finding_filed_before_packages_were_recorded_gains_its_package_when_fi
 ) -> None:
     _store_advisory(context, ADVISORY)
     (found,) = _filed(context, ref, _widget("W-1", "package.json"))
-    with SqlTraustUnitOfWork(context.database) as uow:  # as 0009 leaves an existing row
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
         table = uow.findings.table
-        uow.connection.execute(
-            table.update().where(table.c.id == found.id).values(package_id=None, purl=None)
-        )
+        uow.connection.execute(table.update().where(table.c.id == found.id).values(package_id=None))
         uow.commit()
     (again,) = _filed(context, ref, _widget("W-1", "package.json", purl="pkg:npm/example-widget"))
     assert again.id == found.id
     assert _package(context, again.package_id) == ("npm", "example-widget")
-    assert again.purl == "pkg:npm/example-widget"
+    assert again.distribution is None
 
 
 def test_an_impact_analysis_files_the_import_never_the_fork() -> None:
@@ -440,7 +427,7 @@ def test_a_mixed_case_action_and_its_lower_case_purl_are_one_package(
     entry = _widget("A-1", ".github/workflows/ci.yml", purl="pkg:github/Example-Org/setup-widget")
     entry["dependency"] |= {"module": "Example-Org/setup-widget", "ecosystem": "actions"}
     (found,) = _filed(context, ref, entry)
-    assert found.purl == "pkg:github/example-org/setup-widget"
+    assert found.distribution is None
     assert _package(context, found.package_id) == ("actions", "Example-Org/setup-widget")
 
 
@@ -454,7 +441,7 @@ def test_a_maven_purl_naming_another_case_is_another_artifact(
         _filed(context, ref, entry)
     entry["dependency"]["purl"] = "pkg:maven/org.example/Widget@1.0"
     (found,) = _filed(context, ref, entry)
-    assert found.purl == "pkg:maven/org.example/Widget"
+    assert _package(context, found.package_id) == ("maven", "org.example:Widget")
 
 
 def test_a_dependency_of_another_shape_is_refused_never_read_as_no_package() -> None:
@@ -500,11 +487,8 @@ def test_rows_sharing_a_label_are_each_their_own_dependency(
     with SqlTraustUnitOfWork(context.database) as uow:
         occurrences = uow.occurrences.list_for_assessment(assessment.id)
         found = [uow.findings.get(o.finding_id) for o in occurrences]
-    filed = {(f.fork, _package(context, f.package_id)[1], f.purl) for f in found}
-    assert filed == {
-        (False, "example-widget", "pkg:npm/example-widget"),
-        (True, "example-gadget", None),
-    }
+    filed = {(f.fork, _package(context, f.package_id)[1]) for f in found}
+    assert filed == {(False, "example-widget"), (True, "example-gadget")}
     stamped = _stamped(context, [f.id for f in found])
     assert set(stamped) == {f.id for f in found} and None not in stamped.values()
 

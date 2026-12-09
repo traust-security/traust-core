@@ -39,7 +39,7 @@ def finding_packages(
     if cvss is None:
         return {}
     return cvss.packages.filed(
-        uow, {f.id: (f.package_id, f.purl) for f in findings if f.id and f.package_id}
+        uow, {f.id: (f.package_id, f.distribution) for f in findings if f.id and f.package_id}
     )
 
 

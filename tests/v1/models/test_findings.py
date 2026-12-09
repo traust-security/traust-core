@@ -702,3 +702,35 @@ def test_tied_people_refuting_take_the_later_statement() -> None:
     h.by(ALICE, 2, FP, evidence_grade="E0")
     h.by(BOB, 2, "not_affected", evidence_grade="E0")  # same occurrence time, stated later
     assert h.fold().validity == "not_affected"
+
+
+def test_a_rebaseline_moves_statement_key_covers_its_move_and_time_only_when_it_has_one() -> None:
+    """Core's own `baseline_rewrite` of a settled move is a statement of that move at its time:
+    another move, or the same at another time, is another statement; a decision recording no
+    move keeps the key it always had (contracts 0013 adds the columns)."""
+    from traust_core.v1.models.findings import REBASELINER, Decision, statement_key
+
+    plain = Decision(
+        finding_id=FINDING,
+        reason="baseline_rewrite",
+        actor="human:a@example.com",
+        statement_key="k",
+        occurred_at=T0,
+    )
+    move = plain.model_copy(
+        update={
+            "actor": REBASELINER,
+            "from_fingerprint_algo": "v3",
+            "from_fingerprint": "fp-a",
+            "to_fingerprint_algo": "v3",
+            "to_fingerprint": "fp-b",
+        }
+    )
+    assert statement_key(plain) == statement_key(
+        plain.model_copy(update={"occurred_at": T0 + timedelta(days=1)})
+    )
+    assert statement_key(move) != statement_key(move.model_copy(update={"to_fingerprint": "fp-c"}))
+    assert statement_key(move) != statement_key(
+        move.model_copy(update={"occurred_at": T0 + timedelta(days=1)})
+    )
+    assert statement_key(move) == statement_key(move.model_copy(update={"rationale": "retried"}))

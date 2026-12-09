@@ -534,16 +534,10 @@ class AssessmentReports:
         self._publisher = publisher
 
     def report(self, assessment_id: UUID) -> ReportArtifact | None:
-        held = self.report_of(assessment_id)
-        return None if held is None else held[1]
-
-    def report_of(self, assessment_id: UUID) -> tuple[Artifact, ReportArtifact] | None:
-        """The report the assessment holds, with the artifact row that holds it (its rows'
-        recorded findings are keyed by that artifact)."""
         audit = self._log.get(assessment_id)
         for _, row in self._log.documents([audit], [ReportArtifact.schema]):
             assert row.id is not None
-            return row, self._publisher.read(row.id, ReportArtifact)
+            return self._publisher.read(row.id, ReportArtifact)
         return None
 
     def held(self, assessments: Iterable[Assessment]) -> list[tuple[Assessment, Artifact]]:

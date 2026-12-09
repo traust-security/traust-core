@@ -1065,7 +1065,7 @@ def _reachable(shown: CvssMatchedScope) -> set[str]:
 @pytest.mark.parametrize("reverse", [False, True])
 def test_repeated_definitions_listing_the_same_purls_keep_each_one(reverse: bool) -> None:
     """Two definitions of one product listing the same two streams, in either order, agree:
-    both streams match, a third doesn't."""
+    both are kept, and the product is its distribution's package (D33), never another's."""
     stream = "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:{}"
     listed = [stream.format(1), stream.format(2)]
 
@@ -1086,11 +1086,11 @@ def test_repeated_definitions_listing_the_same_purls_keep_each_one(reverse: bool
         *listed
     }
 
-    def finding(n: int) -> FindingPackage:
-        return FindingPackage(ecosystem="rpm", name="example-lib", purl=stream.format(n))
+    def finding(distribution: str) -> FindingPackage:
+        return FindingPackage(ecosystem="rpm", name="example-lib", distribution=distribution)
 
-    assert covers(scope, finding(1)) and covers(scope, finding(2))
-    assert not covers(scope, finding(3))
+    assert covers(scope, finding("example"))
+    assert not covers(scope, finding("example-b"))
 
 
 def test_a_paths_later_nodes_stay_in_the_build_and_out_of_the_view() -> None:

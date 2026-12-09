@@ -34,12 +34,12 @@ FINDING = TableSpec(
         text_column("kind", nullable=True),
         text_column("title"),
         uuid_column("package_id", nullable=True),
-        text_column("purl", nullable=True),
+        text_column("distribution", nullable=True),
         sa.Column("fork", sa.Boolean, nullable=False),
     ),
 )
 # stored columns the finding's serialized form leaves out (`Finding`), written all the same
-_PACKAGE_FACTS = ("package_id", "purl", "fork")
+_PACKAGE_FACTS = ("package_id", "distribution", "fork")
 
 
 class FindingRepository(MutableRecordRepository[Finding], Protocol):
@@ -52,8 +52,8 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
     def list_for_repository(self, repository_id: UUID) -> list[Finding]: ...
     def list_for_repositories(self, repository_ids: Collection[UUID]) -> list[Finding]: ...
     def census_for_repositories(self, repository_ids: Collection[UUID]) -> list[CensusFinding]:
-        """(id, repository_id, kind, title, created_at, advisory_id, package_id, purl) per
-        finding, newest first in bounded batches: the census counts states, severities and
+        """(id, repository_id, kind, title, created_at, advisory_id, package_id, distribution)
+        per finding, newest first in bounded batches: the census counts states, severities and
         labels without a model per row, in the order the views' own fold counts."""
         ...
 
@@ -105,9 +105,9 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         """Write the fold's state, effective severity, decided, validity and score onto the row."""
         ...
 
-    def record_package(self, finding_id: UUID, package_id: UUID, purl: str | None) -> None:
-        """Fill in the package a later filing states (contracts 0009): only a row with no purl,
-        filed against no package or this one; `updated_at` stamped, as no trigger does."""
+    def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> None:
+        """Fill in the package a later filing states (contracts 0011): only a row filed against
+        no package; `updated_at` stamped, as no trigger does."""
         ...
 
 
@@ -115,16 +115,12 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
     spec = FINDING
     record = Finding
 
-    def record_package(self, finding_id: UUID, package_id: UUID, purl: str | None) -> None:
+    def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> None:
         c = self.table.c
         stmt = (
             sa.update(self.table)
-            .where(
-                c.id == finding_id,
-                c.purl.is_(None),
-                c.package_id.is_(None) | (c.package_id == package_id),
-            )
-            .values(package_id=package_id, purl=purl, updated_at=db_now())
+            .where(c.id == finding_id, c.package_id.is_(None))
+            .values(package_id=package_id, distribution=distribution, updated_at=db_now())
         )
         self._execute(f"record package of finding {finding_id}", stmt)
 
@@ -200,8 +196,8 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
         return self._many_in("list for repositories", self.table.c.repository_id, repository_ids)
 
     def census_for_repositories(self, repository_ids: Collection[UUID]) -> list[CensusFinding]:
-        """(id, repository_id, kind, title, created_at, advisory_id, package_id, purl) per
-        finding, newest first in bounded batches: the census counts states, severities and
+        """(id, repository_id, kind, title, created_at, advisory_id, package_id, distribution)
+        per finding, newest first in bounded batches: the census counts states, severities and
         labels without a model per row, in the order the views' own fold counts."""
         c = self.table.c
         found: list[CensusFinding] = []
@@ -215,7 +211,7 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
                     c.created_at,
                     c.advisory_id,
                     c.package_id,
-                    c.purl,
+                    c.distribution,
                 )
                 .where(c.repository_id.in_(batch))
                 .order_by(c.created_at.desc(), c.id.desc())

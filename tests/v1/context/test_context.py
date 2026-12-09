@@ -601,10 +601,12 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
     assert "role" not in {c["name"] for c in probe.get_columns("artifact")}
 
     applied = context.apply_db_upgrades(allow_destructive=True)
-    assert [upgrade.name for upgrade in applied][-3:] == [
+    assert [upgrade.name for upgrade in applied][-5:] == [
         "0009_artifact_role",
-        "0010_finding_package",
-        "0011_report_row_binding",
+        "0010_artifact_role_report",
+        "0011_finding_package",
+        "0012_advisory_append_only",
+        "0013_decision_rebaseline_move",
     ]
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()

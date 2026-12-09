@@ -19,6 +19,7 @@ from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from traust_core.v1.models.common import CodeSpan, RepoPath
 from traust_core.v1.models.findings import (
+    REBASELINER,
     CweId,
     Finding,
     FindingCandidate,
@@ -31,7 +32,7 @@ from traust_core.v1.models.identity import IdentitySource, Principal, Role
 from traust_core.v1.models.integrity import Fingerprint, sha256_hex
 from traust_core.v1.models.vocabulary import ActorKind, Severity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
-from traust_core.v1.services.findings import IdentityPolicy
+from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 
 REPO = uuid4()
 
@@ -213,7 +214,17 @@ def test_a_moved_finding_keeps_its_id_and_history(engine: Engine, services: Any)
     assert (taken.findings[again.label], taken.created) == (finding_id, ())
     assert services.findings.moves(repo, [again]) == []
     decision = services.findings.review.get(attested).resolved_by_decision_id
-    assert [d.id for d in services.findings.history(finding_id)] == [decision]
+    person, recorded = services.findings.history(finding_id)
+    assert person.id == decision
+    with SqlTraustUnitOfWork(engine) as uow:  # no view shows the move: the store does
+        move_record = uow.decisions.get(recorded.id)
+    # core's own record of the move: the identity left and the one taken (D31)
+    assert (move_record.actor, move_record.reason) == (REBASELINER, "baseline_rewrite")
+    assert (move_record.to_fingerprint_algo, move_record.to_fingerprint) == (
+        move.fingerprint_algo,
+        move.fingerprint,
+    )
+    assert move_record.from_fingerprint not in (None, move.fingerprint)
 
 
 def test_rebaseline_event_never_logs_unvalidated_fingerprints(
@@ -300,3 +311,42 @@ def test_baseline_mapping_decisions_are_not_retained_claim_corrections(
     )
     (moved,) = services.findings.intake.rebaseline([move], accepted.id)
     assert moved.id == finding_id and moved.fingerprint == move.fingerprint
+
+
+def test_a_settled_moves_record_is_proved_in_the_ledger_with_its_move(
+    engine: Engine, services: Any
+) -> None:
+    """Core's `baseline_rewrite` of the move is appended to the repository's ledger layer in
+    the move's transaction, its from and to in its bytes; a decision with no move keeps the
+    bytes it always had (no move keys)."""
+    import json
+
+    from traust_core.v1.services.exposure import StoredPackages
+    from traust_core.v1.services.ledger import LedgerConfig, LedgerService
+
+    repo, finding_id = audited(engine, services, ("a/db.go", "a/h.go"))
+    (move,) = services.findings.moves(repo, [reaudit(repo, ("a/db.go", "a/h.go", "a/q.go"))])
+    attested = attest(services, finding_id)
+    with SqlTraustUnitOfWork(engine) as uow:
+        before = uow.findings.get(finding_id).fingerprint
+        intake = FindingIntake(
+            uow,
+            IdentityPolicy(),
+            TaxonomyPolicy(),
+            ledger=lambda batch: LedgerService(batch, LedgerConfig()),
+            packages=StoredPackages(),
+        )
+        intake.rebaseline([move], attested)
+        uow.commit()
+    with SqlTraustUnitOfWork(engine) as uow:
+        decisions = uow.decisions.list_for_finding(finding_id)
+        [recorded] = [d for d in decisions if d.actor == REBASELINER]
+        [person] = [d for d in decisions if d.actor != REBASELINER]
+        event = uow.events.find_by_decision(recorded.id)
+        LedgerService(uow, LedgerConfig()).append_decision(person, repo, sign=False)
+        uow.commit()
+        plain = uow.events.find_by_decision(person.id)
+    assert event is not None and plain is not None
+    proved = json.loads(event.event_payload)
+    assert (proved["from_fingerprint"], proved["to_fingerprint"]) == (before, move.fingerprint)
+    assert not {"from_fingerprint", "to_fingerprint"} & set(json.loads(plain.event_payload))

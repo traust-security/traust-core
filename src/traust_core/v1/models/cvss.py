@@ -380,19 +380,19 @@ def _renamed_vendor(
 
 
 class FindingPackage(Model):
-    """The package a finding is filed against (its stored package and version-less purl): what
-    a vendor's product scope is matched with."""
+    """The package URL identity a finding is filed against (D33): its stored package and, for a
+    distro package, its distribution. What a vendor's product scope is matched with."""
 
     ecosystem: Ecosystem
     name: str
-    purl: str | None = None
+    distribution: str | None = None
 
     @classmethod
-    def of(cls, ecosystem: str, name: str, purl: str | None) -> FindingPackage | None:
+    def of(cls, ecosystem: str, name: str, distribution: str | None) -> FindingPackage | None:
         """A stored package's; None for an ecosystem outside the vocabulary (SBOM intake stores
         any), which no vendor's product names."""
         try:
-            return cls(ecosystem=Ecosystem(ecosystem), name=name, purl=purl)
+            return cls(ecosystem=Ecosystem(ecosystem), name=name, distribution=distribution)
         except ValueError:
             return None
 

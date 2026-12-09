@@ -120,7 +120,7 @@ from traust_core.v1.services.cloud_config import CloudConfigCitations
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.identity import moved
-from traust_core.v1.services.findings.intake import FindingIntake, ReportRows
+from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.service import FindingService
 from traust_core.v1.services.fuzz import FuzzHarnessReferences
@@ -136,8 +136,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# The documents whose findings rows intake admits one by one, so it records each row's finding
-# (contracts report_row_binding): a report and a vuln scan, the two a rebaseline review holds.
+# The documents whose findings rows each bind their admitted finding (D31, computed from the
+# stored document): a report and a vuln scan, the two a rebaseline review holds.
 _ROW_SCHEMAS = frozenset({ReportArtifact.schema, VulnFindingsArtifact.schema})
 
 AUDIT_LINT = Lint(
@@ -820,11 +820,8 @@ class AssessmentService:
         """`_record` and the findings the document states, refused before anything is written.
         With `hold_moves`, a candidate that reports a recorded finding under another identity
         waits for its rebaseline review (`FindingService.hold_moves`) instead of being admitted.
-        A report's or a vuln scan's candidates are its findings rows, in order: intake records
-        each row's finding, or the review holding it, with the findings it admits. A replay of
-        such a document is read and never checked against today's feed: what its recording
-        bound (its recorded rows, or, recorded before contracts 0011, as such a report is
-        read), with nothing admitted, held or bound again."""
+        A replay of a report or a vuln scan is read and never checked against today's feed:
+        its rows bound as recorded (`row_findings`), with nothing admitted or held again."""
         if self._intake is None:
             raise ConfigError(f"recording {assessment.kind} findings needs finding intake")
         if hold_moves and self._findings is None:
@@ -839,32 +836,24 @@ class AssessmentService:
             replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
             if replayed is not None and doc.schema in _ROW_SCHEMAS:
                 recorded, report = replayed
-                assert report.id is not None
-                return recorded, report, self._replayed_rows(recorded, report.id, doc, candidates)
+                return recorded, report, self._replayed(recorded, doc)
             candidates = with_exposures(doc, candidates, self._advisories)
             self._intake.check(repository_id, candidates)
-            recorded, report = replayed or self._write(doc, assessment, artifact)
-            assert recorded.id is not None and report.id is not None
-            if doc.schema not in _ROW_SCHEMAS:
-                taken = self._intake.accept(recorded.id, candidates)
-                uow.commit()
-                return recorded, report, taken
-            ordinals = tuple(range(len(candidates)))
-            held: dict[int, UUID] = {}
-            if hold_moves:
+            if hold_moves and replayed is None:
+                # Before the audit row: its review then predates it, which is how settling
+                # finds the audits it holds (`FindingService._held`).
                 assert self._findings is not None
                 reviews = {
-                    moved(m): item
-                    for m, item in self._findings.hold_moves(repository_id, candidates)
+                    moved(m) for m, _ in self._findings.hold_moves(repository_id, candidates)
                 }
                 if reviews:  # the exact rows held: another row sharing a label is still admitted
                     keys = self._intake.identities(candidates)
-                    held = {n: reviews[k] for n, k in enumerate(keys) if k in reviews}
-                    ordinals = tuple(n for n in ordinals if n not in held)
-                    candidates = [candidates[n] for n in ordinals]
-            taken = self._intake.accept(
-                recorded.id, candidates, rows=ReportRows(report.id, ordinals, held)
-            )
+                    candidates = [
+                        c for c, k in zip(candidates, keys, strict=True) if k not in reviews
+                    ]
+            recorded, report = replayed or self._write(doc, assessment, artifact)
+            assert recorded.id is not None
+            taken = self._intake.accept(recorded.id, candidates)
             uow.commit()
         return recorded, report, taken
 
@@ -886,38 +875,22 @@ class AssessmentService:
             stated.update(f for f in matched if f is not None)
         self._decisions.require_challengeable(repository_id, named - stated)
 
-    def _replayed_rows(
-        self,
-        recorded: Assessment,
-        artifact_id: UUID,
-        doc: AssessmentArtifact,
-        candidates: Sequence[FindingCandidate],
-    ) -> IntakeResult:
-        """What a replayed report or vuln scan bound, read and never written: each recorded
-        row's finding (a held row binds none until settled), or, for a report recorded before
-        contracts 0011, its rows as such a report is read (`_replayed`)."""
+    def _replayed(self, recorded: Assessment, doc: AssessmentArtifact) -> IntakeResult:
+        """What a replayed report or vuln scan admitted, read and never written: its rows bound
+        as recorded (`FindingIntake.row_findings`); a held row binds none until settled."""
         assert self._intake is not None
-        rows = self._intake.recorded_rows(artifact_id)
-        if not rows:
-            return self._replayed(recorded, doc)
+        rows = self._intake.row_findings(
+            recorded,
+            cast(ReportArtifact | VulnFindingsArtifact, doc),
+            advisories=self._advisories,
+        )
         return IntakeResult(
             findings={
-                candidates[row.ordinal].label: row.finding_id
-                for row in sorted(rows, key=lambda r: r.ordinal)
-                if row.finding_id is not None
+                Label(entry.id): finding_id
+                for entry, finding_id in zip(doc.findings, rows, strict=True)
+                if finding_id is not None
             }
         )
-
-    def _replayed(self, recorded: Assessment, doc: AssessmentArtifact) -> IntakeResult:
-        """What a replayed report recorded before contracts 0011 admitted, read and never
-        written: its rows bound as such a report is read (`FindingIntake.bindings`)."""
-        assert self._intake is not None
-        if doc.schema != ReportArtifact.schema:
-            return IntakeResult(findings={})
-        bound = self._intake.bindings(
-            recorded, cast(ReportArtifact, doc), advisories=self._advisories
-        )
-        return IntakeResult(findings=bound.findings)
 
     def _prepare_record(
         self,
@@ -1520,15 +1493,10 @@ class AssessmentService:
                 raise ConfigError(
                     "intake bindings need finding intake and reads (Context wires them)"
                 )
-            if self._reports is None:
-                raise ConfigError("reading an audit's report needs the publisher")
-            held = self._reports.report_of(assessment_id)
-            if held is None:
+            doc = self.report(assessment_id)
+            if doc is None:
                 raise NotFoundError(f"assessment {assessment_id} has no report artifact")
-            artifact, doc = held
-            return self._intake.bindings(
-                assessment, doc, artifact_id=artifact.id, strict=True, advisories=self._advisories
-            )
+            return self._intake.bindings(assessment, doc, strict=True, advisories=self._advisories)
 
     def observation_target(
         self, *, repository_id: UUID | None = None, repo_url: str | None = None

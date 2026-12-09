@@ -17,6 +17,7 @@ from traust_core.v1.models.cvss import (
     CvssSource,
     FindingPackage,
     csaf_scores,
+    cvss_computed_score,
     scanner_score,
     score_of,
 )
@@ -41,8 +42,9 @@ EXAMPLE_VEX = (
 VENDOR = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
 OTHER_VENDOR = CvssPublisher(name="Other Vendor", namespace="urn:example:other-vendor")
 WIDGET = FindingPackage(ecosystem="npm", name="example-widget")
-GADGET = FindingPackage(ecosystem="npm", name="example-gadget", purl="pkg:npm/example-gadget")
+GADGET = FindingPackage(ecosystem="npm", name="example-gadget")
 UNSCORED = FindingPackage(ecosystem="npm", name="example-unscored")
+OPENSSL = FindingPackage(ecosystem="rpm", name="openssl", distribution="example")
 
 
 def _score(
@@ -233,7 +235,7 @@ def test_selection_passes_the_package_through() -> None:
 @pytest.mark.parametrize(
     ("purl", "package", "matches"),
     [
-        # with the finding's own purl: the same type, namespace and canonical name
+        # the purl type of the finding's ecosystem and its canonical name (D33)
         ("pkg:npm/example-widget", WIDGET, True),
         ("pkg:npm/Example-Widget", WIDGET, True),  # npm names compare lower-case
         ("pkg:npm/example-widget@1.2.3", GADGET, False),
@@ -241,30 +243,13 @@ def test_selection_passes_the_package_through() -> None:
         ("pkg:npm/%40scope/widget", FindingPackage(ecosystem="npm", name="@scope/widget"), True),
         ("pkg:pypi/example-widget", WIDGET, False),  # another ecosystem
         # a versioned product purl matches the version-less finding
-        (
-            "pkg:npm/example-gadget@4.0.0",
-            FindingPackage(ecosystem="npm", name="example-gadget", purl="pkg:npm/example-gadget"),
-            True,
-        ),
-        # a distribution's package is told apart by its namespace, so needs the finding's purl
+        ("pkg:npm/example-gadget@4.0.0", GADGET, True),
+        # a distribution's package is told apart by its namespace, so needs its distribution
         ("pkg:rpm/example/openssl", FindingPackage(ecosystem="rpm", name="openssl"), False),
-        (
-            "pkg:rpm/example/openssl?arch=src",
-            FindingPackage(ecosystem="rpm", name="openssl", purl="pkg:rpm/example/openssl"),
-            True,
-        ),
-        (
-            "pkg:rpm/other-distro/openssl",
-            FindingPackage(ecosystem="rpm", name="openssl", purl="pkg:rpm/example/openssl"),
-            False,
-        ),
-        (
-            "pkg:rpm/example/openssl?arch=x86_64",
-            FindingPackage(
-                ecosystem="rpm", name="openssl", purl="pkg:rpm/example/openssl?arch=aarch64"
-            ),
-            False,  # an identity qualifier both state disagrees
-        ),
+        ("pkg:rpm/example/openssl?arch=src", OPENSSL, True),
+        ("pkg:rpm/other-distro/openssl", OPENSSL, False),
+        ("pkg:rpm/example/openssl?arch=x86_64&distro=example-9", OPENSSL, True),  # qualifiers
+        ("pkg:deb/example/openssl", OPENSSL, False),  # another type
         ("not a purl", WIDGET, False),
     ],
 )
@@ -363,8 +348,6 @@ MAVEN = "pkg:maven/org.example/Widget"
     [
         (FindingPackage(ecosystem="maven", name="org.example:Widget"), True),
         (FindingPackage(ecosystem="maven", name="org.example:widget"), False),
-        (FindingPackage(ecosystem="maven", name="org.example:widget", purl=MAVEN.lower()), False),
-        (FindingPackage(ecosystem="maven", name="org.example:Widget", purl=MAVEN), True),
     ],
 )
 def test_a_case_sensitive_purl_type_never_matches_another_case(
@@ -381,22 +364,19 @@ LIB = "pkg:rpm/example/example-lib"
 @pytest.mark.parametrize(
     ("package", "selected"),
     [
-        (FindingPackage(ecosystem="rpm", name="example-lib", purl=f"{LIB}?arch=x86_64"), "7.5"),
-        (FindingPackage(ecosystem="rpm", name="example-lib", purl=LIB), "7.5"),
-        (FindingPackage(ecosystem="rpm", name="example-lib", purl=f"{LIB}?arch=aarch64"), None),
+        (FindingPackage(ecosystem="rpm", name="example-lib", distribution="example"), "7.5"),
+        (FindingPackage(ecosystem="rpm", name="example-lib", distribution="example-b"), None),
+        (FindingPackage(ecosystem="rpm", name="example-lib"), None),  # no distribution
         (WIDGET, "9.8"),  # through two paths: the highest
         (GADGET, None),  # its only score is another party's, quoted
-        (
-            FindingPackage(ecosystem="docker", name="example-image", purl="pkg:oci/example-image"),
-            None,
-        ),
+        (FindingPackage(ecosystem="docker", name="example-image"), None),
     ],
 )
 def test_a_csaf_21_documents_scores_select_for_their_own_packages(
     package: FindingPackage, selected: str | None
 ) -> None:
     """The image is a path's platform node, never its component, so its score isn't the
-    image's; the library's alternative purls name one package, never another architecture."""
+    image's; the library is its distribution's package whatever its qualifiers (D33)."""
     chosen = effective(csaf_scores(V21_VEX.read_bytes(), "CVE-2099-0101"), package).chosen
     assert (chosen.score if chosen is not None else None) == (
         Decimal(selected) if selected is not None else None
@@ -420,7 +400,7 @@ def test_a_scope_is_indexed_once_however_many_findings_it_is_selected_for() -> N
         for _ in range(50):
             effective(scores, WIDGET)
             effective(scores, GADGET)
-    assert parsed.call_count <= stated + 1  # each scope's purls once, and the gadget's own
+    assert parsed.call_count <= stated  # each scope's purls once
 
 
 def test_a_long_shared_chain_is_indexed_in_proportion_to_its_products() -> None:
@@ -472,7 +452,7 @@ def test_a_scopes_index_is_released_with_its_build() -> None:
     [
         (FindingPackage(ecosystem="nuget", name="Example.Widget"), True),
         (FindingPackage(ecosystem="nuget", name="example.widget"), True),
-        (FindingPackage(ecosystem="nuget", name="x", purl="pkg:nuget/EXAMPLE.Widget"), True),
+        (FindingPackage(ecosystem="nuget", name="EXAMPLE.widget"), True),
         (FindingPackage(ecosystem="nuget", name="Example.Gadget"), False),
     ],
 )
@@ -492,9 +472,36 @@ def test_each_of_a_products_alternative_purls_matches() -> None:
         }
     )
 
-    def finding(purl: str) -> FindingPackage:
-        return FindingPackage(ecosystem="rpm", name="example-lib", purl=purl)
+    def finding(distribution: str) -> FindingPackage:
+        return FindingPackage(ecosystem="rpm", name="example-lib", distribution=distribution)
 
-    assert covers(scope, finding(f"{lib}&rpmmod=s:2"))
-    assert covers(scope, finding(f"{lib}&rpmmod=s:1"))
-    assert not covers(scope, finding(f"{lib}&rpmmod=s:3"))
+    assert covers(scope, finding("example"))  # either module stream: qualifiers aren't matched
+    assert not covers(scope, finding("example-b"))
+
+
+HIGH = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+LOW = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
+LIBEXAMPLE = "pkg:rpm/vendor-a/libexample"
+
+
+@pytest.mark.parametrize(("distribution", "vendors"), [("vendor-a", True), ("vendor-b", False)])
+def test_a_vendor_product_matches_on_type_name_and_distribution_never_qualifiers(
+    distribution: str, vendors: bool
+) -> None:
+    """D33: vendor-a scores its x86_64 build higher than its aarch64 one. A vendor-a finding
+    on libexample matches both and takes the higher; a vendor-b finding matches neither and
+    follows the normal order."""
+    x86 = _score(
+        CvssSource.VENDOR, HIGH, product_scope=_scope(("x", f"{LIBEXAMPLE}?arch=x86_64", None))
+    )
+    arm = _score(
+        CvssSource.VENDOR, LOW, product_scope=_scope(("a", f"{LIBEXAMPLE}?arch=aarch64", None))
+    )
+    nist = _score(CvssSource.NIST, V31)
+    package = FindingPackage(ecosystem="rpm", name="libexample", distribution=distribution)
+    chosen = effective([arm, nist, x86], package).chosen
+    assert chosen is not None
+    expected = x86 if vendors else nist
+    assert (chosen.source, chosen.vector) == (expected.source, expected.vector)
+    assert chosen.score == cvss_computed_score(expected.vector)
+    assert cvss_computed_score(HIGH) > cvss_computed_score(LOW)  # type: ignore[operator]

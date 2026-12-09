@@ -284,14 +284,35 @@ def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
         yield eng
 
 
+def lift_append_only_guards(connection: Any, *tables: str) -> None:
+    """A throwaway store's append-only guards lifted from `tables`: a test standing in for rows
+    changed before contracts 0012 guarded them."""
+    if connection.dialect.name == "sqlite":
+        listed = ", ".join(f"'{t}'" for t in tables)
+        guards = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+            f"AND tbl_name IN ({listed}) AND name LIKE '%reject%'"
+        ).scalars()
+        for name in list(guards):
+            connection.exec_driver_sql(f"DROP TRIGGER {name}")
+    else:
+        for table in tables:
+            connection.exec_driver_sql(f"ALTER TABLE traust.{table} DISABLE TRIGGER USER")
+
+
 def drop_since_artifact_role(connection: Any) -> None:
     """A SQLite store back to its shape before contracts 0009 (the artifact role): every later
-    script's shape goes first (0011's row bindings, 0010's finding package), then the role."""
+    script's shape goes first (0013's rebaseline move, 0012's advisory guards, 0011's finding
+    package), then the role."""
+    lift_append_only_guards(connection, "advisory", "advisory_package")
     for statement in (
-        "DROP TABLE report_row_binding",
+        "ALTER TABLE decision DROP COLUMN to_fingerprint",
+        "ALTER TABLE decision DROP COLUMN to_fingerprint_algo",
+        "ALTER TABLE decision DROP COLUMN from_fingerprint",
+        "ALTER TABLE decision DROP COLUMN from_fingerprint_algo",
         "DROP INDEX idx_finding_package",
         "ALTER TABLE finding DROP COLUMN fork",
-        "ALTER TABLE finding DROP COLUMN purl",
+        "ALTER TABLE finding DROP COLUMN distribution",
         "ALTER TABLE finding DROP COLUMN package_id",
         "ALTER TABLE artifact DROP COLUMN role",
     ):

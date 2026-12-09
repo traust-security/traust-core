@@ -361,7 +361,7 @@ def test_db_upgrade_pre_channel_destructive_remainder_needs_acknowledgement(
 
     code, out = run(["--config", str(config), "db", "upgrade", "--apply", "--allow-destructive"])
     assert code == 0
-    assert "applied 3 upgrade(s)" in out  # 0009 and the two additive scripts after it
+    assert "applied 5 upgrade(s)" in out  # 0009 and the four scripts after it
     assert "0009_artifact_role" in out
     probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
     assert "role" in {c["name"] for c in probe.get_columns("artifact")}

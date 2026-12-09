@@ -8,7 +8,6 @@ from collections.abc import Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
 from threading import Thread
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -392,12 +391,9 @@ def interrupted_orders(monkeypatch: pytest.MonkeyPatch) -> list[RunOrder]:
     accept = FindingIntake.accept
 
     def fail(
-        self: FindingIntake,
-        assessment_id: UUID,
-        candidates: Sequence[FindingCandidate],
-        **rows: Any,
+        self: FindingIntake, assessment_id: UUID, candidates: Sequence[FindingCandidate]
     ) -> IntakeResult:
-        taken = accept(self, assessment_id, candidates, **rows)
+        taken = accept(self, assessment_id, candidates)
         with self._uow as uow:
             assessment = uow.assessments.get(assessment_id)
             assert assessment.run_order_id is not None
@@ -408,9 +404,6 @@ def interrupted_orders(monkeypatch: pytest.MonkeyPatch) -> list[RunOrder]:
             assert {row.finding_id for row in occurrences} == set(taken.created)
             (attached,) = uow.artifacts.list_for_assessment(assessment_id)
             assert uow.artifacts.find(None, attached.digest) is not None
-            assert attached.id is not None  # each row's finding is written with it
-            recorded = uow.report_row_bindings.list_for_artifacts([attached.id])
-            assert {row.finding_id for row in recorded} == set(taken.created)
             interrupted.append(order)
         raise ValidationError("intake failed after writing")
 

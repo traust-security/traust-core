@@ -391,10 +391,12 @@ either way):
    products it lists (`CvssScore.product_scope`: the scored product ids and every product their
    relationships reach, each with its purl, CPE and relationship). It applies when a scored
    product, or what it is a component of through `product_reference` (never the platform end),
-   has a package URL naming the finding's package (`FindingPackage`, from `finding.package_id`
-   and `finding.purl`): with the finding's purl, the same type, namespace, canonical name and the
-   identity qualifiers both state; without it, the same ecosystem and canonical name, except for
-   distribution packages (rpm, deb, apk), whose namespace names the distribution. Names compare
+   has a package URL naming the package URL identity the finding is filed against (D33,
+   `FindingPackage`, from `finding.package_id` and `finding.distribution`): a purl type of the
+   finding's ecosystem, its canonical name (any namespace that is part of it included) and, for
+   a distribution package (rpm, deb, apk), its distribution as the namespace; a distro finding
+   with no distribution matches nothing. Qualifiers (an architecture, a distro release, a
+   classifier) are never matched. Names compare
    casefolded only for case-insensitive purl types (`github`, `githubactions`, `npm`, `pypi`,
    `oci`, `apk`, `nuget`); a Maven artifact keeps its case (`Purl.names`, the one comparison
    intake uses too). Unversioned purls match. A scope indexes its packages, and which products
@@ -481,29 +483,43 @@ as the contract checks a publisher's namespace (RFC 3986). A score listing no
 - **Unscored.** No usable 3.x or 4.0 score anywhere is `None`, never 0.
 
 **A finding's package.** Intake records a dependency finding's package from the report's or
-scan's `finding.dependency` block (contracts `0009`): `finding.package_id` (the one `package` row
-for its ecosystem and canonical name, added when none exists), `finding.purl` (the stated purl,
-canonical and version-less; one that doesn't parse or names another package is refused) and
-`finding.fork` (`dependency.fork`; absent means an import). The package is recorded whether or not
-the advisory is stored, when the block names its ecosystem, the stored advisory settles it, or
-(when it doesn't) the purl's own type names it. A report's rows bind together: a row binds the
-exposure its filing gave it (`with_exposures`), else its reported fingerprint's finding, else
-the one admitted exposure finding whose stored advisory, package and fork are the row's, so a
-later feed never unbinds it; a path finding only an exposure row's fingerprint also names goes
-to its one claimant, and an ambiguous one to none. Recording checks the purl; reading a recorded report back (its
-identity, its bindings) never does. A later filing of the finding fills in a package or purl the
-first didn't state, never replacing one. A distro package (`rpm`, `deb`, `apk`) is one
+scan's `finding.dependency` block (contracts `0011`): `finding.package_id` (the one `package` row
+for its ecosystem and canonical name, added when none exists), `finding.distribution` (a distro
+package's purl namespace; no purl is stored, and one that doesn't parse or names another package
+is refused) and `finding.fork` (`dependency.fork`; absent means an import). The package is
+recorded whether or not the advisory is stored, when the block names its ecosystem, the stored
+advisory settles it, or (when it doesn't) the purl's own type names it.
+
+**A row's finding (D31) is computed, never stored.** `row_findings` reads the stored document
+and never today's feed: a row's base is its own fingerprint (`v3`, unchanged), matched against
+the finding's current fingerprint and every identity it had before (a retained claim's, or the
+`from` of each settled rebaseline); its child is the one admitted exposure finding whose stored
+advisory, package, distribution and fork are the row's stated dependency (advisory as written,
+ecosystem, module, purl, fork) as the store held it when that finding was admitted (the
+advisory then kept under that name; for an ecosystem the row leaves out, its purl's, else the
+one its advisory's links then named). The child, else the base. `advisory` and
+`advisory_package` are append-only (contracts `0012`), so "as of admission" is exact. Every read
+binds rows this way: the `intake_bindings` doors, a finding's page row, a replay of a report or
+vuln scan (read before any feed is), and settlement. Recording checks the purl; reading a
+recorded report back (its identity, its bindings) never does. A later filing of the finding
+fills in a package the first didn't state, never replacing one. A distro package (`rpm`, `deb`, `apk`) is one
 distribution's: its exposure key adds the distribution its purl names (`pkg:rpm/vendor-a/x`), so
 another distribution's package of the same name is another finding and never takes the first
 one's vendor score (contracts#214), and a filing stating no purl is neither's. A key naming no
 distribution keeps the identity it had. A distro finding filed before Core recorded a finding's
-package (no package, no purl) is the first distribution's to refile, once per intake; every
+package (no package) is the first distribution's to refile, once per intake; every
 other distribution files its own. A fork whose block names no ecosystem and no purl of a
-known one is refused, whatever the stored advisory settles (contracts `0009` records a fork
+known one is refused, whatever the stored advisory settles (contracts `0011` records a fork
 only with its package). A held rebaseline move is the exact row (`move_key`: label and
-identity), so another row sharing its label is still admitted. A producer's stamp on a fork row may be the
+identity), so another row sharing its label is still admitted. The review is opened before the
+audit is written, so settling finds the audits recorded since; a held row is identified as it
+was held, from what it states (`with_exposures(stated_only=True)`), never from links added
+since. A settled move is recorded by Core's own `baseline_rewrite` decision
+(`REBASELINER`, contracts `0013`: `from_fingerprint_algo`, `from_fingerprint`,
+`to_fingerprint_algo`, `to_fingerprint`; its `statement_key` covers them and its time), beside
+the person's decision, so a finding keeps every fingerprint it has had. A producer's stamp on a fork row may be the
 recipe without the marker, as the pinned report schema states it (`FindingIntake.stamps`); the
-row is filed under its own identity. A finding filed before `0009` gains its package only
+row is filed under its own identity. A finding filed before `0011` gains its package only
 when a report files it again: there is no backfill. An impact analysis files the import; a
 report's fork of the package stays its own finding. Both identities include the marker, only for
 a fork (the exposure key, and the path recipe when the advisory isn't stored), so a fork and an
@@ -1120,8 +1136,8 @@ checks do not redefine historical imports or third-party scanner intake.
 `AssessmentIntakeBindings` (`{"findings": {"<original label>": "<native UUID>"}}`),
 with no `created` history. For secure-code assessments, the read verifies the retained
 report's digest, derives its candidates through the same report model, and resolves
-them through the finding-intake identity owner. Only matches with an occurrence
-on this assessment are returned; a row held for rebaseline has no binding until
+them through the finding-intake identity owner (`row_findings`). Only matches with an
+occurrence on this assessment are returned; a row held for rebaseline has no binding until
 admitted. An occurrence that no report row identifies is an integrity error.
 
 For triage assessments, `AssessmentService` delegates to

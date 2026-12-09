@@ -497,7 +497,7 @@ class ExposureKey(Model):
 
 
 class StatedPackage(Model):
-    """The package a filing's `finding.dependency` block names (contracts 0009): what intake
+    """The package a filing's `finding.dependency` block names (contracts 0011): what intake
     records the finding against, whether or not its advisory is stored."""
 
     ecosystem: pydantic.StrictStr | None = None
@@ -771,9 +771,10 @@ class Finding(Entity):
     fingerprint: str
     kind: FindingKind | str | None = Field(default=None, union_mode="left_to_right")
     title: str
-    # the package it is filed against (contracts 0009); no finding view carries them
+    # the un-hashed inputs of its exposure identity (contracts 0011): its package, a distro
+    # package's distribution (its package URL namespace) and the fork marker; no view carries them
     package_id: UUID | None = Field(default=None, exclude=True)
-    purl: str | None = Field(default=None, exclude=True)
+    distribution: str | None = Field(default=None, exclude=True)
     fork: bool = Field(default=False, exclude=True)
 
 
@@ -811,23 +812,6 @@ class LocationHash(AppendOnly):
     location_id: UUID
     algorithm: str
     digest: str
-
-
-class ReportRowBinding(AppendOnly):
-    """The finding intake admitted a report row as (contracts 0011): the row is its report
-    artifact and its position in the report's findings array. A row a re-audit holds for its
-    rebaseline review names that review and no finding until settling binds it, once."""
-
-    artifact_id: UUID
-    ordinal: int = Field(ge=0)
-    finding_id: UUID | None = None
-    review_item_id: UUID | None = None
-
-    @pydantic.model_validator(mode="after")
-    def _bound_or_held(self) -> Self:
-        if self.finding_id is None and self.review_item_id is None:
-            raise ValueError("a report row binds a finding or is held by a review")
-        return self
 
 
 class Cwe(Entity):
@@ -881,6 +865,12 @@ class Decision(AppendOnly):
     # an admitted challenged vector (D13): a machine's proposal, a person's countersign of a
     # pending one (D17) or core's re-application on a new published Base vector (D18)
     challenged_cvss_vector: str | None = None
+    # a settled rebaseline's move (contracts 0013), on core's own `baseline_rewrite`: the
+    # identity the finding left and the one it took. Storage and the ledger only, no view
+    from_fingerprint_algo: str | None = Field(default=None, exclude=True)
+    from_fingerprint: str | None = Field(default=None, exclude=True)
+    to_fingerprint_algo: str | None = Field(default=None, exclude=True)
+    to_fingerprint: str | None = Field(default=None, exclude=True)
 
     # The state projection: stamped at insert, never updated, storage only
     # (serialization-excluded; the repository writes them at insert).
@@ -892,8 +882,8 @@ class Decision(AppendOnly):
     folded_policy_version: str | None = Field(default=None, exclude=True)
 
 
-# (id, repository_id, kind, title, created_at, advisory_id, package_id, purl): a finding's
-# census columns, read without a model per row
+# (id, repository_id, kind, title, created_at, advisory_id, package_id, distribution): a
+# finding's census columns, read without a model per row
 CensusFinding = tuple[UUID, UUID, str | None, str, datetime, UUID | None, UUID | None, str | None]
 
 
@@ -1031,6 +1021,9 @@ class Restatement(Model):
 RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
 # core's own actor for a D18 re-application of an admitted challenged vector
 REAPPLIER = "machine:traust-core-rating"
+# core's own actor for a settled rebaseline's move (its `baseline_rewrite` from -> to)
+REBASELINER = "machine:traust-core-rebaseline"
+MOVE_FIELDS = ("from_fingerprint_algo", "from_fingerprint", "to_fingerprint_algo", "to_fingerprint")
 _JUDGED = (
     "finding_id",
     "assessment_id",
@@ -1047,7 +1040,9 @@ def statement_key(decision: Decision) -> StatementKey:
     judged = {k: str(v) if (v := getattr(decision, k)) is not None else None for k in _JUDGED}
     if decision.challenged_cvss_vector is not None:  # only when set: historical keys never move
         judged["challenged_cvss_vector"] = decision.challenged_cvss_vector
-    if decision.actor == REAPPLIER:  # each re-application is its own transition, at its time
+    if decision.from_fingerprint is not None:  # a move, only when set: historical keys never move
+        judged |= {k: getattr(decision, k) for k in MOVE_FIELDS}
+    if decision.actor in (REAPPLIER, REBASELINER):  # each is its own transition, at its time
         judged["occurred_at"] = decision.occurred_at.astimezone(UTC).isoformat("T", "milliseconds")
     if decision.reason == DecisionReason.BASELINE_REWRITE:
         judged["artifact_id"] = str(decision.artifact_id) if decision.artifact_id else None
