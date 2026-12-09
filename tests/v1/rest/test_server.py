@@ -416,7 +416,8 @@ def test_db_upgrade_names_what_it_ran_when_another_open_stamped_first(
     config = local(tmp_path)
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:  # the store before 0009, not even the channel
-        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        for statement in _BEFORE_ROLE:
+            connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
     engine.dispose()
     enroll = data_migrations.bring_store_on_channel
@@ -432,4 +433,4 @@ def test_db_upgrade_names_what_it_ran_when_another_open_stamped_first(
     assert exit_code.value.code == 0
     out = capsys.readouterr().out
     assert "on the channel: 0 script(s) stamped as applied (verified): nothing" in out
-    assert "applied 1 upgrade(s): 0009_artifact_role" in out
+    assert "applied 2 upgrade(s): 0009_artifact_role, 0010_artifact_role_report" in out

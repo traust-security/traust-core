@@ -625,14 +625,18 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
 ) -> None:
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:  # the store before 0009, not even the channel
-        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        for statement in _BEFORE_ROLE:
+            connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
     engine.dispose()
     context = Context(Config(home=tmp_path))
 
     pending = context.pending_db_upgrades()
 
-    assert [upgrade.name for upgrade in pending] == ["0009_artifact_role"]
+    assert [upgrade.name for upgrade in pending] == [
+        "0009_artifact_role",
+        "0010_artifact_role_report",
+    ]
     assert pending[0].destructive  # the reason is visible before the apply refuses
     assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
     probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
