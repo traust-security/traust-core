@@ -67,7 +67,9 @@ class CvssScore(Model):
 
 
 class CvssStatement(Model):
-    """One source's statement as a view shows it: its score with FIRST's band beside it."""
+    """One source's statement as a view shows it: its score with FIRST's band beside it.
+    `publisher` and `product_scope` (traust-contracts#214) name a vendor's statement and the
+    products it scores; no source here is a vendor's, so both are always null."""
 
     source: CvssSource
     version: CvssVersion
@@ -77,6 +79,8 @@ class CvssStatement(Model):
     scored_by: str | None
     document: str
     acquired_at: datetime | None
+    publisher: None = None
+    product_scope: None = None
 
     @classmethod
     def of(cls, stated: CvssScore) -> Self:
@@ -84,7 +88,7 @@ class CvssStatement(Model):
         return cls(**stated.model_dump(), band=band)
 
     def stated(self) -> CvssScore:
-        return CvssScore(**self.model_dump(exclude={"band"}))
+        return CvssScore(**self.model_dump(exclude={"band", "publisher", "product_scope"}))
 
     @pydantic.field_serializer("score", when_used="json")
     def _score(self, value: Decimal | None) -> str | None:

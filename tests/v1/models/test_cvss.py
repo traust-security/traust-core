@@ -9,11 +9,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
 
+from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.cvss import (
     CvssScore,
     CvssSource,
+    CvssStatement,
+    SelectedCvss,
     csaf_scores,
     cve_list_scores,
     cvss_base_score,
@@ -446,3 +451,38 @@ def test_a_secondary_metric_from_nist_is_neither_nists_nor_an_adps() -> None:
 def test_a_30_vector_rounds_as_30_does() -> None:
     assert cvss_base_score(V30) == 9.1
     assert cvss_base_score("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:Q/C:H/I:H/A:H") is None
+
+
+def _finding_records_def(name: str) -> Draft202012Validator:
+    """A validator for one `$defs` entry of the finding-records view contract, beside every
+    view it references."""
+    views = contracts.schema_dir().parents[1] / "views_schema" / "v1"
+    registry: Registry = Registry().with_resources(
+        (str(view["$id"]), Resource.from_contents(view))
+        for view in (
+            contracts.view_schema(p.name.removesuffix(".schema.json"))
+            for p in sorted(views.glob("*.schema.json"))
+        )
+    )
+    uri = contracts.view_schema("finding-records")["$id"]
+    return Draft202012Validator({"$ref": f"{uri}#/$defs/{name}"}, registry=registry)
+
+
+@pytest.mark.parametrize(
+    ("source", "document"),
+    [(CvssSource.NIST, "nvd:CVE-2099-1"), (CvssSource.SCANNER, "occurrence:x")],
+)
+def test_a_statement_and_its_selection_carry_the_contracts_null_publisher_and_scope(
+    source: CvssSource, document: str
+) -> None:
+    # traust-contracts#214: every statement names `publisher` and `product_scope`, null for
+    # every source but a vendor's
+    stated = score_of(source, V31, document=document)
+    assert stated is not None
+    statement = CvssStatement.of(stated)
+    selected = SelectedCvss(**statement.model_dump())
+    for name, shown in (("cvss_statement", statement), ("selected_cvss", selected)):
+        body = shown.model_dump(mode="json")
+        assert body["publisher"] is None and body["product_scope"] is None
+        assert list(_finding_records_def(name).iter_errors(body)) == []
+    assert statement.stated() == stated
