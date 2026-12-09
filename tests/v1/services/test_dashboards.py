@@ -554,9 +554,11 @@ def test_accepted_risk_sums_a_countersigned_lowering_at_its_effective_score(
     with contract_db(backend, tmp_path) as engine:
         with SqlTraustUnitOfWork(engine) as uow:
             s = Seed(uow)
-            audit = s.assessment(s.repository_ref(s.repository()), occurred_at=T0)
+            audit = s.assessment(s.repository_ref(repository := s.repository()), occurred_at=T0)
             lowered, other = (
-                s.finding(title=title, fingerprint=hashlib.sha256(title.encode()).hexdigest())
+                s.finding(
+                    repository, title=title, fingerprint=hashlib.sha256(title.encode()).hexdigest()
+                )
                 for title in ("Lowered", "Accepted as published")
             )
             for finding, vector in ((lowered, NVD), (other, ACCEPTED_AS_PUBLISHED)):

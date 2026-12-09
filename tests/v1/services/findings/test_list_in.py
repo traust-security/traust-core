@@ -531,14 +531,15 @@ def test_the_top_critical_and_high_windows_order_by_the_effective_score(
     findings = service(engine)
     window = FindingWindow(column="cvss", direction="desc")
 
-    def lane(severity: Severity) -> list[UUID | None]:
+    def lane(severity: Severity, limit: int = 10) -> list[UUID | None]:
         cut = FindingSetFilter(
             repository_ids=(repository.id,), as_of=as_of, exposure="open", severity=(severity,)
         )
-        return [v.finding.id for v in findings.list_in(cut, PageRequest(limit=10), window).items]
+        return [v.finding.id for v in findings.list_in(cut, PageRequest(limit=limit), window).items]
 
     published, effective = cvss_computed_score(NVD), cvss_computed_score(CORRECTED)
     assert severity_of(NVD) == Severity.CRITICAL and severity_of(CORRECTED) == Severity.HIGH
     assert effective < cvss_computed_score(HIGH_AS_PUBLISHED) < published
     assert lane(Severity.CRITICAL) == []
     assert lane(Severity.HIGH) == [high.id, lowered.id]
+    assert lane(Severity.HIGH, limit=1) == [high.id]  # the cutoff selects by it too
