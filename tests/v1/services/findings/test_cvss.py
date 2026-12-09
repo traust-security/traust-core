@@ -248,6 +248,7 @@ def test_selection_passes_the_package_through() -> None:
         ("pkg:rpm/example/openssl", FindingPackage(ecosystem="rpm", name="openssl"), False),
         ("pkg:rpm/example/openssl?arch=src", OPENSSL, True),
         ("pkg:rpm/other-distro/openssl", OPENSSL, False),
+        ("pkg:rpm/Example/openssl", OPENSSL, True),  # a distro namespace ignores case
         ("pkg:rpm/example/openssl?arch=x86_64&distro=example-9", OPENSSL, True),  # qualifiers
         ("pkg:deb/example/openssl", OPENSSL, False),  # another type
         ("not a purl", WIDGET, False),

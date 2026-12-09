@@ -108,7 +108,7 @@ def matched_purls(scope: CvssProductScope, package: FindingPackage | None) -> di
         for purl, product_id, text in scope.packages.get(
             (kind, package_key(kind, package.name)), ()
         ):
-            if not distro or purl.namespace == package.distribution:
+            if not distro or purl.distribution == package.distribution:
                 first.setdefault(product_id, text)
     return first
 

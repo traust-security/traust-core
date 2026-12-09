@@ -805,3 +805,18 @@ def test_a_filing_that_loses_a_race_for_a_package_less_finding_is_refused(
     with SqlTraustUnitOfWork(context.database) as uow:
         assert uow.findings.get(legacy.id).package_id is None  # the refused filing wrote nothing
         assert len(uow.occurrences.list_for_finding(legacy.id)) == 1
+
+
+def test_a_distro_namespace_in_another_case_is_the_same_distribution(
+    context: Any, ref: UUID
+) -> None:
+    """The PURL spec makes an rpm, deb or apk vendor namespace case-insensitive: two filings
+    whose purls differ only in its case are one finding, recorded in lower case."""
+    _store_advisory(context, ADVISORY)
+    (upper,) = _filed(
+        context, ref, _distro("R-1", "Containerfile", purl="pkg:rpm/Example/example-lib@1.0-1")
+    )
+    (lower,) = _filed(
+        context, ref, _distro("R-2", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-2")
+    )
+    assert upper.id == lower.id and upper.distribution == "example"

@@ -92,8 +92,11 @@ class Purl:
     def distribution(self) -> str | None:
         """The distribution a distro package URL names, its namespace (`pkg:rpm/vendor-a/x`),
         which the package's name leaves out; None for every other type, whose namespace is part
-        of the name (a Maven group, an npm scope)."""
-        return self.namespace if self.ecosystem in _VENDOR_NAMESPACE else None
+        of the name (a Maven group, an npm scope). Lower case: the PURL spec makes the rpm, deb
+        and apk vendor namespace case-insensitive."""
+        if self.ecosystem not in _VENDOR_NAMESPACE or self.namespace is None:
+            return None
+        return self.namespace.lower()
 
     @property
     def versionless(self) -> str:
