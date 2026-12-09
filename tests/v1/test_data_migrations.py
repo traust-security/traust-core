@@ -306,9 +306,16 @@ def test_a_stamp_of_another_revision_written_meanwhile_is_refused(
             data_migrations.run(engine, cvss=None)
 
 
+class _CommitFailed(RuntimeError):
+    pass
+
+
 class _LockConnection:
-    def __init__(self, failing: str) -> None:
+    def __init__(self, failing: str, *, commit_fails: bool = False) -> None:
         self._failing = failing
+        self._commit_fails = commit_fails
+        self.locked = False
+        self.invalidated = False
 
     def __enter__(self) -> _LockConnection:
         return self
@@ -317,20 +324,26 @@ class _LockConnection:
         return None
 
     def exec_driver_sql(self, statement: str) -> None:
-        if self._failing in statement:
+        if self._failing and self._failing in statement:
             raise RuntimeError("SELECT pg_advisory_lock(...) on a connection that went away")
+        if "pg_advisory_lock(" in statement:
+            self.locked = True
 
     def commit(self) -> None:
+        if self._commit_fails:
+            raise _CommitFailed("commit failed after the lock was taken")
+
+    def close(self) -> None:
         return None
 
     def invalidate(self) -> None:
         self.invalidated = True
 
 
-def _postgres_like(failing: str) -> sa.Engine:
+def _postgres_like(failing: str = "", *, commit_fails: bool = False) -> sa.Engine:
     from types import SimpleNamespace
 
-    connection = _LockConnection(failing)
+    connection = _LockConnection(failing, commit_fails=commit_fails)
     return SimpleNamespace(  # type: ignore[return-value]
         dialect=SimpleNamespace(name="postgresql"), connect=lambda: connection
     )
@@ -345,11 +358,24 @@ def test_a_runner_lock_that_cannot_be_taken_is_a_one_line_refusal() -> None:
     assert "pg_advisory_lock" not in str(refused.value)
 
 
-def test_a_lock_whose_commit_fails_ends_its_session() -> None:
+def test_a_lock_statement_that_fails_ends_its_session() -> None:
     engine = _postgres_like("pg_advisory_lock(")
     with pytest.raises(data_migrations.DataMigrationError), data_migrations._one_runner(engine):
         pass
-    assert getattr(engine.connect(), "invalidated", False)  # never pooled holding the lock
+    assert engine.connect().invalidated  # never pooled holding the lock
+
+
+def test_a_lock_whose_commit_fails_ends_its_session() -> None:
+    engine = _postgres_like(commit_fails=True)
+    connection = engine.connect()
+    with (
+        pytest.raises(data_migrations.DataMigrationError, match="runner lock") as refused,
+        data_migrations._one_runner(engine),
+    ):
+        pass
+    assert connection.locked  # the lock was held when its commit failed
+    assert isinstance(refused.value.__cause__, _CommitFailed)
+    assert connection.invalidated  # never pooled holding the lock
 
 
 def test_a_failed_lock_release_never_hides_the_entrys_own_failure() -> None:
@@ -364,7 +390,7 @@ def test_a_failed_lock_release_ends_the_session_instead_of_pooling_the_lock() ->
     engine = _postgres_like("pg_advisory_unlock(")
     with data_migrations._one_runner(engine):
         pass
-    assert getattr(engine.connect(), "invalidated", False)  # its close releases the lock
+    assert engine.connect().invalidated  # its close releases the lock
 
 
 def test_a_database_gone_before_the_lock_is_a_one_line_refusal() -> None:
