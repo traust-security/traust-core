@@ -435,3 +435,98 @@ def test_a_rebuild_never_overwrites_another_renders_file(
     services.reports.build(order)
 
     assert context.object_store.read(ObjectKey.parse(retry.uri), retry.digest) == b"two"
+
+
+def test_a_rebuild_whose_order_keyed_file_holds_another_render_fails(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from traust_core.v1.errors import IntegrityError
+    from traust_core.v1.models.assessment import Artifact
+    from traust_core.v1.models.integrity import sha256_hex
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    queued = request(client, context, report="findings-rollup").json()
+    services = context.services()
+    order = services.ops.get(queued["order_id"])
+    legacy = f"reports/{order.id}/findings-rollup.md"  # the key before files were digest-keyed
+    with SqlTraustUnitOfWork(context.database) as uow:  # two renders of one order, one key
+        uow.artifacts.get_or_add(Artifact(digest=sha256_hex(b"one"), kind="report", uri=legacy))
+        uow.commit()
+    context.object_store.put(ObjectKey.parse(legacy), b"two")
+    rendered = SimpleNamespace(body="one", stem="findings-rollup")
+    monkeypatch.setattr(type(services.insight), "render", lambda *_: rendered)
+
+    with pytest.raises(IntegrityError):  # never a ready build whose download fails its digest
+        services.reports.build(order)
+    assert context.object_store.read(ObjectKey.parse(legacy), sha256_hex(b"two")) == b"two"
+
+
+def test_a_manifest_that_fails_its_digest_is_rebuilt_not_a_conflict(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.errors import IntegrityError
+
+    seed_critical(context)
+    first = request(client, context, report="findings-rollup").json()
+    build_next(context)
+    services = context.services()
+
+    def corrupt(*_: object, **__: object) -> None:
+        raise IntegrityError("run manifest: sha256 mismatch")
+
+    monkeypatch.setattr(type(services.ops), "manifests_of", corrupt)
+    again = request(client, context, report="findings-rollup")
+    assert again.status_code == 202 and again.json()["order_id"] != first["order_id"]
+
+
+def test_a_request_tries_only_the_newest_few_builds_for_a_file(
+    context: Context, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_core.v1.repositories.objects.store import ObjectKey
+
+    seed_critical(context)
+    orders = []
+    for refresh in (False, True, True, True, True):
+        orders.append(request(client, context, report="findings-rollup", refresh=refresh).json())
+        build_next(context)
+    keys = {_file_key(context, client, order["order_id"]) for order in orders}
+    for key in keys:
+        context.object_store.delete(ObjectKey.parse(key))
+    services = context.services()
+    real = type(services.ops).manifests_of
+    read: list[object] = []
+
+    def counted(self: object, orders: object) -> object:
+        read.append(orders)
+        return real(self, orders)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(type(services.ops), "manifests_of", counted)
+    again = request(client, context, report="findings-rollup")
+
+    assert again.status_code == 202
+    assert len(read) <= 3  # five lost files cost three manifest reads, not five
+
+
+def test_a_restore_the_store_refuses_is_never_logged_as_restored(
+    context: Context,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from traust_core.v1.errors import RepositoryError
+
+    seed_critical(context)
+    request(client, context, report="findings-rollup")
+    (stored,) = list(context.object_store.list("reports/inputs/"))
+    context.object_store.delete(stored)
+
+    def full(*_: object, **__: object) -> None:
+        raise RepositoryError("the volume is full")
+
+    monkeypatch.setattr(type(context.object_store), "put", full)
+    with caplog.at_level("WARNING"):
+        failed = request(client, context, report="findings-rollup")
+    assert failed.status_code >= 500
+    assert not [r for r in caplog.records if "restored" in r.getMessage()]

@@ -424,9 +424,39 @@ def test_find_open_whole_repo_is_null_stays_indexed(engine: sa.Engine, explained
     fast(stmt, "idx_ops_run_order_asset_state", 5)
 
 
-def test_a_reports_builds_for_its_input_by_index(explained: Profile) -> None:
+def _seed_report_builds(engine: sa.Engine, builds: int = 200) -> UUID:
+    """One report input with its builds, so the lookup fetches and orders real hits."""
+    digest = "c" * 64
+    with engine.begin() as conn:
+        found = conn.exec_driver_sql(
+            "SELECT id FROM traust.artifact WHERE assessment_id IS NULL AND digest = %s",
+            (digest,),
+        ).first()
+        if found is not None:
+            return UUID(str(found[0]))
+        input_id = conn.exec_driver_sql(
+            "INSERT INTO traust.artifact (digest, kind, uri) "
+            "VALUES (%s, 'report-input', %s) RETURNING id",
+            (digest, f"reports/inputs/{digest}.json"),
+        ).scalar_one()
+        conn.exec_driver_sql(
+            "INSERT INTO traust_ops.run_order "
+            "(asset, state, priority, requested_by, input_artifact_id) "
+            "SELECT 'report', CASE WHEN n % 5 = 0 THEN 'failed' ELSE 'succeeded' END, 100, "
+            "'human:perf', %s FROM generate_series(1, %s) AS n",
+            (input_id, builds),
+        )
+        conn.exec_driver_sql("ANALYZE traust_ops.run_order")
+    return UUID(str(input_id))
+
+
+def test_a_reports_builds_for_its_input_by_index(engine: sa.Engine, explained: Profile) -> None:
     built = (OrderState.SUCCEEDED, OrderState.DEGRADED)
-    (listed,) = explained(
-        lambda uow: uow.run_orders.list_with_input("report", UUID(int=1), built, 10)
-    )
+    input_id = _seed_report_builds(engine)
+
+    def lookup(uow: SqlTraustUnitOfWork) -> None:
+        found = uow.run_orders.list_with_input("report", input_id, built, 10)
+        assert len(found) == 10  # a full page of real builds, newest first
+
+    (listed,) = explained(lookup)
     fast(listed, "idx_ops_run_order_input", 5)

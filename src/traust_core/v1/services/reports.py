@@ -12,7 +12,7 @@ import threading
 from datetime import timedelta
 from uuid import UUID
 
-from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
+from traust_core.v1.errors import ConflictError, IntegrityError, NotFoundError, ValidationError
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import sha256_hex
@@ -45,7 +45,7 @@ FILE_KIND = "report"
 _PRIORITY = 100  # lower runs sooner; reports queue behind the engine's work
 _IN_FLIGHT = frozenset({OrderState.PLANNED, OrderState.QUEUED, OrderState.LEASED})
 _BUILT = frozenset({OrderState.SUCCEEDED, OrderState.DEGRADED})
-_SERVABLE = 10  # the newest builds tried for a stored file: retention prunes older ones first
+_SERVABLE = 3  # newest builds tried for a file: retention prunes the oldest first
 _STATUS = {
     OrderState.PLANNED: ReportStatus.QUEUED,
     OrderState.AWAITING_APPROVAL: ReportStatus.QUEUED,
@@ -157,8 +157,8 @@ class ReportService:
         overwritten."""
         key = ObjectKey.parse(stored.uri)
         if not self._objects.exists(key):
-            log.warning("%s %s lost its bytes; restored", stored.kind, stored.id)
             self._objects.put(key, body)
+            log.warning("%s %s lost its bytes; restored", stored.kind, stored.id)
 
     def get(self, order_id: UUID) -> Report:
         """One build: its request, its status, and its file once ready."""
@@ -209,6 +209,9 @@ class ReportService:
         # the same bytes are one row: refill its key if a prune emptied it
         if (known := self._log.imported(digest)) is not None:
             self._restore(known, body)
+            if not known.uri.startswith(f"reports/{digest}/"):
+                # an order-keyed file from before digest keys can hold that order's other render
+                self._objects.read(ObjectKey.parse(known.uri), digest)
             return known
         # keyed by digest: a retried order's other render never shares a key with this one
         ref = self._objects.put(ObjectKey.parse(f"reports/{digest}/{name}"), body)
@@ -228,6 +231,9 @@ class ReportService:
             outputs = self._ops.manifests_of([order])[order.id].outputs  # type: ignore[index]
         except NotFoundError:
             log.warning("report order %s lost its run manifest", order.id)
+            return None
+        except IntegrityError:
+            log.warning("report order %s has a run manifest that fails its digest", order.id)
             return None
         files = [a for a in self._log.list_artifacts_by_ids(outputs) if a.kind == FILE_KIND]
         if not files or not self._objects.exists(ObjectKey.parse(files[0].uri)):
