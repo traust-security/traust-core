@@ -281,9 +281,9 @@ def _one_runner(engine: Engine) -> Iterator[None]:
         conn.exec_driver_sql("SELECT pg_advisory_lock(hashtext('traust-core:data-channel'))")
         conn.commit()
     except Exception as error:
-        if conn is not None:
+        if conn is not None:  # the lock may be held already: end the session, never pool it
             with contextlib.suppress(Exception):
-                conn.close()
+                conn.invalidate()
         raise DataMigrationError(
             f"could not take the data channel's runner lock ({type(error).__name__})"
         ) from error

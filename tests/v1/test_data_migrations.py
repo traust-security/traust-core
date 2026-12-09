@@ -345,6 +345,13 @@ def test_a_runner_lock_that_cannot_be_taken_is_a_one_line_refusal() -> None:
     assert "pg_advisory_lock" not in str(refused.value)
 
 
+def test_a_lock_whose_commit_fails_ends_its_session() -> None:
+    engine = _postgres_like("pg_advisory_lock(")
+    with pytest.raises(data_migrations.DataMigrationError), data_migrations._one_runner(engine):
+        pass
+    assert getattr(engine.connect(), "invalidated", False)  # never pooled holding the lock
+
+
 def test_a_failed_lock_release_never_hides_the_entrys_own_failure() -> None:
     with (
         pytest.raises(data_migrations.DataMigrationError, match="9005_entry"),
