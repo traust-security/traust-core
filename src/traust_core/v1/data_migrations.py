@@ -37,7 +37,7 @@ import contextlib
 import hashlib
 import inspect
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -45,7 +45,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from traust_core.v1 import contracts
-from traust_core.v1.errors import ConfigError
+from traust_core.v1.errors import ConfigError, StoreRefused
 from traust_core.v1.repositories.sql import Dialect, on_driver_connection
 
 if TYPE_CHECKING:
@@ -196,10 +196,11 @@ def run_data_channel(engine: Engine, *, local: bool, cvss: AdvisoryCvssReader | 
             names,
             extra={"operation": "store.bootstrap", "outcome": "refused_pending_data"},
         )
-        raise ConfigError(
+        raise StoreRefused(
             f"the database is behind the data channel ({len(waiting)} pending: {names}): "
             "a configured database's data migrations are its deployment's - apply them "
-            "through traust_core.v1.data_migrations.run with its owners"
+            "with `traust-server db upgrade --apply` (Context.apply_data_migrations()) "
+            "with its owners"
         )
 
 
@@ -245,22 +246,73 @@ def run(engine: Engine, *, cvss: AdvisoryCvssReader | None) -> list[DataMigratio
     """Apply pending entries; each commits its work, then its stamp. `cvss` reads the
     advisories' authority scores, so a restamped severity is the views' own."""
     applied: list[DataMigration] = []
-    with engine.begin() as conn:
-        conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
-    for entry in pending(engine):
-        entry.fn(engine, cvss)
+    with _one_runner(engine):
         with engine.begin() as conn:
-            conn.exec_driver_sql(
-                _insert(engine),
-                (entry.name, entry.sha256),
-            )
-        applied.append(entry)
+            conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
+        for entry in pending(engine):
+            try:
+                entry.fn(engine, cvss)
+                with engine.begin() as conn:
+                    conn.exec_driver_sql(_insert(engine), (entry.name, entry.sha256))
+                    recorded = conn.exec_driver_sql(_stamp_of(engine), (entry.name,)).scalar_one()
+            except Exception as error:
+                # the driver's text can carry the statement: the entry and the error's class
+                raise DataMigrationError(
+                    f"data migration {entry.name} failed ({type(error).__name__})"
+                ) from error
+            if recorded != entry.sha256:  # another runner stamped another revision meanwhile
+                raise DataMigrationError(
+                    f"data migration {entry.name} was stamped with another revision while it ran"
+                )
+            applied.append(entry)
     return applied
+
+
+@contextlib.contextmanager
+def _one_runner(engine: Engine) -> Iterator[None]:
+    """One data-channel runner per database: an overlapping deploy job waits, then finds the
+    entries stamped. A local store's opens are serialized in its process."""
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    conn: sa.Connection | None = None
+    try:
+        conn = engine.connect()
+        conn.exec_driver_sql("SELECT pg_advisory_lock(hashtext('traust-core:data-channel'))")
+        conn.commit()
+    except Exception as error:
+        if conn is not None:  # the lock may be held already: end the session, never pool it
+            with contextlib.suppress(Exception):
+                conn.invalidate()
+        raise DataMigrationError(
+            f"could not take the data channel's runner lock ({type(error).__name__})"
+        ) from error
+    with conn:
+        try:
+            yield
+        finally:
+            try:
+                conn.exec_driver_sql(
+                    "SELECT pg_advisory_unlock(hashtext('traust-core:data-channel'))"
+                )
+                conn.commit()
+            except Exception as error:
+                # end the session, never pool it holding the lock; the stamped entries stand
+                conn.invalidate()
+                log.warning("data channel: runner lock release failed (%s)", type(error).__name__)
+
+
+def _stamp_of(engine: Engine) -> str:
+    placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
+    return f"SELECT sha256 FROM core_upgrade WHERE name = {placeholder}"
 
 
 def _insert(engine: Engine) -> str:
     placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
-    return f"INSERT INTO core_upgrade (name, sha256) VALUES ({placeholder}, {placeholder})"
+    return (
+        f"INSERT INTO core_upgrade (name, sha256) VALUES ({placeholder}, {placeholder}) "
+        "ON CONFLICT (name) DO NOTHING"
+    )
 
 
 _STAMP_TABLE = {Dialect.POSTGRES: "traust.db_upgrade", Dialect.SQLITE: "db_upgrade"}
@@ -381,7 +433,7 @@ def _stamp_verified(
                 f"VALUES ('{upgrade.name}', '{upgrade.sha256}')"
             )
         dbapi.execute("COMMIT")  # type: ignore[attr-defined]
-    except Exception:
+    except Exception as failure:
         with contextlib.suppress(Exception):  # rollback is best-effort
             dbapi.execute("ROLLBACK")  # type: ignore[attr-defined]
         try:
@@ -391,8 +443,11 @@ def _stamp_verified(
                     f"SELECT name, sha256 FROM {stamp_table}"
                 ).fetchall()
             }
-        except Exception:
-            raise  # no table, nothing read as enrolled: the failure stands alone
+        except Exception as lookup:
+            # no table to confirm a winner: the stamping's own failure, its cause kept and the
+            # lookup chained behind it
+            failure.add_note(f"the stamp table could not be read back ({type(lookup).__name__})")
+            raise failure from (failure.__cause__ or lookup)
         if verified and all(stamped.get(upgrade.name) == upgrade.sha256 for upgrade in verified):
             return []  # a concurrent open stamped the store first
         # an empty table after a crash reads as nothing enrolled, so the next
@@ -456,7 +511,7 @@ def run_channel(engine: Engine, *, local: bool) -> list[contracts.Upgrade]:
                 "count": len(pending),
             },
         )
-        raise ConfigError(
+        raise StoreRefused(
             f"the database is behind the db contract ({len(pending)} upgrade(s) pending: "
             f"{upgrade_plan(pending)}): a configured database's upgrades are its "
             "deployment's - plan them with Context.pending_db_upgrades(), apply with "
