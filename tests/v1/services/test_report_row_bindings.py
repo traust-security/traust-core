@@ -319,3 +319,101 @@ def test_held_rows_of_one_finding_settle_together_and_keep_the_stated_score(
             o for o in uow.occurrences.list_for_assessment(again.id) if o.finding_id == old
         ]
     assert occurrence.cvss_vector == vector
+
+
+def _bindings(context: Any, assessment_id: UUID) -> list[tuple[int, UUID | None, UUID | None]]:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [artifact] = uow.artifacts.list_for_assessment(assessment_id)
+        rows = uow.report_row_bindings.list_for_artifacts([artifact.id])
+    return sorted((r.ordinal, r.finding_id, r.review_item_id) for r in rows)
+
+
+@pytest.mark.parametrize("recorded_rows", [True, False], ids=["rows", "before-0011"])
+def test_an_exact_retry_is_never_refused_by_a_feed_change(
+    context: Any, ref: UUID, recorded_rows: bool
+) -> None:
+    """R states an npm purl and no ecosystem, so it is filed as the advisory's npm exposure.
+    The feed then names the module in PyPI only, which today's intake would refuse for R's
+    purl. Recording the identical report again returns the same assessment, with its rows
+    and occurrences unchanged and no review, whether its rows were recorded or not."""
+    container = AssessmentKind.CONTAINER
+    advisory_id = _store_advisory(context, ADVISORY)
+    row = _widget("R-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
+    row["dependency"].pop("ecosystem")
+    first = record(context, report(row), ref, container)
+    (finding_id,) = before = _occurrences(context, first.id)
+    if not recorded_rows:
+        _forget_rows(context, first.id)
+    rows = _bindings(context, first.id)
+    _link_packages(context, advisory_id, ("pypi", "example-widget"))
+
+    again = record(context, report(row), ref, container)
+    assert again.id == first.id
+    assert _occurrences(context, first.id) == before
+    assert _bindings(context, first.id) == rows
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.review_items.list_for_finding(finding_id) == []
+
+
+@pytest.mark.parametrize("decision", [AttestationDecision.CONFIRM, AttestationDecision.REJECT])
+def test_a_feed_making_a_held_row_a_siblings_finding_never_blocks_its_review(
+    context: Any, ref: UUID, decision: AttestationDecision
+) -> None:
+    """H (a weakness, no ecosystem) is filed by its path, then held at a second manifest too,
+    while its sibling S (a vulnerability, npm) is admitted as the advisory's npm exposure. The
+    feed then names the module in npm, so today H would be S's finding, with another kind: the
+    report's identities no longer agree. Either answer still settles H's own row, and only it:
+    confirmed onto the reviewed finding, rejected as its own, never S's."""
+    container = AssessmentKind.CONTAINER
+    advisory_id = _store_advisory(context, ADVISORY)
+    held = _widget("H-1", "package.json") | {"kind": "weakness"}
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    moved = held | {"locations": [*held["locations"], {"path": "web/package.json"}]}
+    sibling = _widget("S-1", "tools/package.json") | {"kind": "vulnerability"}
+    again = record(context, report(moved, sibling), ref, container)
+    (exposure,) = _occurrences(context, again.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [item] = [
+            i for i in uow.review_items.list_for_finding(old) if i.reason == "rebaseline_mapping"
+        ]
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+
+    _answer(context, item.id, old, decision)
+    bound, admitted = _rows(context, again)
+    assert admitted == exposure
+    assert bound is not None and bound != exposure
+    assert (bound == old) is (decision is AttestationDecision.CONFIRM)
+    assert _occurrences(context, again.id) == {bound, exposure}
+
+
+def test_a_rejected_move_never_lands_a_held_row_on_the_reviewed_finding(
+    context: Any, ref: UUID
+) -> None:
+    """F is filed by its path before its advisory is kept. Once it is, a re-audit at the same
+    path is the advisory's npm exposure (its purl's ecosystem) and is held as F's move. The
+    feed then names the module in PyPI only. Rejecting the move admits the row as the npm
+    exposure it was held as, never onto F."""
+    container = AssessmentKind.CONTAINER
+    row = _widget("H-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
+    row["dependency"].pop("ecosystem")
+    first = record(context, report(row), ref, container)
+    (old,) = _occurrences(context, first.id)
+    advisory_id = _store_advisory(context, ADVISORY)
+    reaudited = row | {"title": f"{ADVISORY} in example-widget, re-audited"}
+    again = record(context, report(reaudited), ref, container)
+    assert _occurrences(context, again.id) == set()  # held for its review
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [item] = [
+            i for i in uow.review_items.list_for_finding(old) if i.reason == "rebaseline_mapping"
+        ]
+    _link_packages(context, advisory_id, ("pypi", "example-widget"))
+
+    _answer(context, item.id, old, AttestationDecision.REJECT)
+    [bound] = _rows(context, again)
+    assert bound is not None and bound != old
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = uow.findings.get(bound)
+        assert found.fingerprint_algo == "exposure-v1" and found.advisory_id == advisory_id
+        assert found.purl == "pkg:npm/example-widget"

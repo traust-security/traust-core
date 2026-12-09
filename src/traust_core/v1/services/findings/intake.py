@@ -618,7 +618,11 @@ class FindingIntake:
         # The move's alias URLs resolve once for the whole batch (Qodo #474:
         # per-candidate resolution rescans the upstream edge per finding).
         prior = self._inventory.prior_urls(repo.id) if repo.id is not None else ()
-        keys = [self._fingerprint(repo, c, examiner, prior=prior) for c in candidates]
+        # a finding filed before its package was is refiled by one distribution per intake
+        claimed: dict[tuple[str, str], str] = {}
+        keys = [
+            self._fingerprint(repo, c, examiner, prior=prior, claimed=claimed) for c in candidates
+        ]
         placed: dict[Fingerprint, dict[tuple[str, int | None], str]] = {}
         claims: dict[Fingerprint, dict[tuple[str, int | None, str], str]] = {}
         kinds: dict[Fingerprint, FindingKind] = {}
@@ -655,6 +659,7 @@ class FindingIntake:
         examiner: str,
         *,
         prior: tuple[str, ...] | None = None,
+        claimed: dict[tuple[str, str], str] | None = None,
     ) -> Fingerprint:
         if candidate.repository_id != repo.id:
             raise ValidationError(
@@ -688,7 +693,52 @@ class FindingIntake:
                 )
             return Fingerprint(confirmed.fingerprint_algo, confirmed.fingerprint)
         current = self._identity_key(repo.url, candidate)
-        return self._moved_identity(repo, candidate, current, prior=prior)
+        key = self._moved_identity(repo, candidate, current, prior=prior)
+        return self._undistributed(repo, candidate, key, prior=prior, claimed=claimed)
+
+    def _undistributed(
+        self,
+        repo: Repository,
+        candidate: FindingCandidate,
+        key: Fingerprint,
+        *,
+        prior: tuple[str, ...] | None,
+        claimed: dict[tuple[str, str], str] | None,
+    ) -> Fingerprint:
+        """A distro package's exposure, whose key names its distribution, refiling a finding
+        filed before Core recorded a finding's package (keyed with no distribution, and no
+        package recorded): the first distribution to refile it takes it, and records its
+        package (owner 2026-12-08: no backfill), once per intake (`claimed`). It is that
+        distribution's from then on; any other distribution's package is its own finding, and
+        so is any finding Core filed with its package (contracts#214: one distribution's
+        package is never another's)."""
+        exposure = candidate.exposure
+        if exposure is None or exposure.distribution is None or repo.id is None:
+            return key
+        with self._uow as uow:
+            if uow.findings.find_by_fingerprint(repo.id, key.algo, key.value) is not None:
+                return key
+            bare = candidate.model_copy(
+                update={"exposure": exposure.model_copy(update={"distribution": None})}
+            )
+            legacy = self._moved_identity(
+                repo, bare, self._identity_key(repo.url, bare), prior=prior
+            )
+            found = uow.findings.find_by_fingerprint(repo.id, legacy.algo, legacy.value)
+        if found is None:
+            return key
+        if found.purl is not None:
+            filed = Purl.try_parse(found.purl)
+            if filed is None or filed.distribution != exposure.distribution:
+                return key  # another distribution's, since it refiled it
+        elif found.package_id is not None:
+            return key  # filed by Core with its package, and no distribution: never a distro's
+        taken = (legacy.algo, legacy.value)
+        if claimed is not None and claimed.setdefault(taken, exposure.distribution) != (
+            exposure.distribution
+        ):
+            return key  # another row of this intake, of another distribution, refiles it
+        return legacy
 
     def _identity_key(self, url: str, candidate: FindingCandidate) -> Fingerprint:
         """The candidate's identity under one repository URL."""
@@ -994,13 +1044,15 @@ def _stated_exposure(
     advisories: StoredAdvisories,
 ) -> UUID | None:
     """The one admitted exposure finding that is this row's advisory, package and fork, as
-    stored; None when none is, or several are (a row is never bound to a guess)."""
+    stored, and its distribution when the row's purl names one; None when none is, or several
+    are (a row is never bound to a guess)."""
     stated = row.package
     canonical = advisories.canonical(advisory) if stated is not None and exposed else None
     if stated is None or canonical is None:
         return None
     purl = Purl.try_parse(stated.purl) if stated.purl else None
     ecosystem = stated.ecosystem or (purl.ecosystem.value if purl and purl.ecosystem else None)
+    distribution = purl.distribution if purl is not None else None
     found = [
         finding_id
         for finding_id, (finding, package) in exposed.items()
@@ -1008,8 +1060,15 @@ def _stated_exposure(
         and bool(finding.fork) == row.fork
         and ecosystem in (None, package.ecosystem.value)
         and package.name == exposures.stored_name(package.ecosystem.value, stated.module)
+        and distribution in (None, _distribution(package.purl))
     ]
     return found[0] if len(found) == 1 else None
+
+
+def _distribution(purl: str | None) -> str | None:
+    """The distribution a stored or stated purl names (`Purl.distribution`)."""
+    parsed = Purl.try_parse(purl) if purl else None
+    return parsed.distribution if parsed is not None else None
 
 
 def _names_its_package(stated: StatedPackage | None) -> bool:

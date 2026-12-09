@@ -492,7 +492,13 @@ the one admitted exposure finding whose stored advisory, package and fork are th
 later feed never unbinds it; a path finding only an exposure row's fingerprint also names goes
 to its one claimant, and an ambiguous one to none. Recording checks the purl; reading a recorded report back (its
 identity, its bindings) never does. A later filing of the finding fills in a package or purl the
-first didn't state, never replacing one. A fork whose block names no ecosystem and no purl of a
+first didn't state, never replacing one. A distro package (`rpm`, `deb`, `apk`) is one
+distribution's: its exposure key adds the distribution its purl names (`pkg:rpm/vendor-a/x`), so
+another distribution's package of the same name is another finding and never takes the first
+one's vendor score (contracts#214), and a filing stating no purl is neither's. A key naming no
+distribution keeps the identity it had. A distro finding filed before Core recorded a finding's
+package (no package, no purl) is the first distribution's to refile, once per intake; every
+other distribution files its own. A fork whose block names no ecosystem and no purl of a
 known one is refused, whatever the stored advisory settles (contracts `0009` records a fork
 only with its package). A held rebaseline move is the exact row (`move_key`: label and
 identity), so another row sharing its label is still admitted. A producer's stamp on a fork row may be the

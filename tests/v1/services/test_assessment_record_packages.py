@@ -310,19 +310,94 @@ def _distro(label: str, path: str, **more: Any) -> dict[str, Any]:
 
 def test_a_later_filing_fills_in_the_purl_the_first_didnt_state(context: Any, ref: UUID) -> None:
     _store_advisory(context, ADVISORY)
-    (first,) = _filed(context, ref, _distro("R-1", "Containerfile"))
+    (first,) = _filed(context, ref, _widget("W-1", "package.json"))
     assert first.purl is None
     (again,) = _filed(
-        context, ref, _distro("R-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-1")
+        context, ref, _widget("W-1", "package.json", purl="pkg:npm/example-widget@1.0.0")
     )
-    assert again.id == first.id  # one identity: the purl is no part of it
-    assert (again.package_id, again.purl) == (first.package_id, "pkg:rpm/example/example-lib")
+    assert again.id == first.id  # one identity: an npm purl names nothing its name doesn't
+    assert (again.package_id, again.purl) == (first.package_id, "pkg:npm/example-widget")
     assert again.updated_at is not None and first.updated_at is not None
     assert again.updated_at >= first.updated_at
     (third,) = _filed(
-        context, ref, _distro("R-1", "Containerfile", purl="pkg:rpm/other-distro/example-lib")
+        context, ref, _widget("W-1", "package.json", purl="pkg:npm/example-widget?os=linux")
     )
-    assert third.purl == "pkg:rpm/example/example-lib"  # a stated purl is never replaced
+    assert third.id == first.id
+    assert third.purl == "pkg:npm/example-widget"  # a stated purl is never replaced
+
+
+def _distribution_of(finding: Any) -> str | None:
+    from traust_core.v1.models.purl import Purl
+
+    return Purl.parse(finding.purl).distribution if finding.purl else None
+
+
+def test_one_distributions_package_is_never_another_distributions_finding(
+    context: Any, ref: UUID
+) -> None:
+    """traust-contracts#214: `pkg:rpm/example/example-lib` and `pkg:rpm/example-b/example-lib`
+    share a name but not a distribution, so one advisory reaching both is two findings, each
+    recording its own purl, whether two images file them or one report does; and a filing
+    stating no purl, whose distribution is unknown, is neither's."""
+    _store_advisory(context, ADVISORY)
+    (bare,) = _filed(context, ref, _distro("R-1", "Containerfile"))
+    (own,) = _filed(
+        context, ref, _distro("R-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-1")
+    )
+    (other,) = _filed(
+        context, ref, _distro("R-1", "Containerfile", purl="pkg:rpm/example-b/example-lib@1.0-1")
+    )
+    assert len({bare.id, own.id, other.id}) == 3
+    assert {f.fingerprint_algo for f in (bare, own, other)} == {"exposure-v1"}
+    assert (own.purl, other.purl) == (
+        "pkg:rpm/example/example-lib",
+        "pkg:rpm/example-b/example-lib",
+    )
+    assert own.package_id == other.package_id == bare.package_id  # one package row, by name
+    both = _filed(
+        context,
+        ref,
+        _distro("A-1", "Containerfile", purl="pkg:rpm/example-b/example-lib@1.0-2"),
+        _distro("B-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-2"),
+    )
+    assert {f.id for f in both} == {own.id, other.id}
+
+
+def test_a_distro_finding_filed_before_its_package_is_refiled_by_one_distribution(
+    context: Any, ref: UUID
+) -> None:
+    """A finding Core filed before it recorded a finding's package (keyed with no distribution)
+    is the first distribution's to refile, once: it records that distribution's purl, and
+    another distribution in the same report, or later, files its own finding."""
+    _store_advisory(context, ADVISORY)
+    (legacy,) = _filed(context, ref, _distro("R-1", "Containerfile"))
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0010 leaves an existing row
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update().where(table.c.id == legacy.id).values(package_id=None, purl=None)
+        )
+        uow.commit()
+    first = _filed(
+        context,
+        ref,
+        _distro("A-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-1"),
+        _distro("B-1", "Containerfile", purl="pkg:rpm/example-b/example-lib@1.0-1"),
+    )
+    by = {_distribution_of(f): f for f in first}
+    assert set(by) == {"example", "example-b"}
+    assert by["example"].id == legacy.id
+    assert by["example"].purl == "pkg:rpm/example/example-lib"
+    assert by["example-b"].id != legacy.id
+    later = _filed(
+        context,
+        ref,
+        _distro("A-1", "Containerfile", purl="pkg:rpm/example-b/example-lib@1.0-2"),
+        _distro("B-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-2"),
+    )
+    assert {_distribution_of(f): f.id for f in later} == {
+        "example": legacy.id,
+        "example-b": by["example-b"].id,
+    }
 
 
 def test_a_finding_filed_before_packages_were_recorded_gains_its_package_when_filed_again(

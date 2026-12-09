@@ -256,30 +256,60 @@ def test_a_vex_document_for_another_cve_scores_nothing_and_says_so(context: Any,
     assert built.unreadable == (f"vex:{CVE}",)
 
 
-def test_a_distro_package_takes_its_vendor_score_once_a_filing_states_its_purl(
-    context: Any, ref: UUID
-) -> None:
+def _distro_vex(context: Any) -> None:
+    """The vendor scores its own distribution's `example-lib` (`pkg:rpm/example/...`)."""
     feeds = Feeds(context, "nvd", "vex")
     doc = json.loads(VEX.read_text())
     gadget = doc["product_tree"]["branches"][0]["branches"][2]["product"]
     gadget["product_identification_helper"]["purl"] = "pkg:rpm/example/example-lib?arch=src"
     feeds.serve(vex=json.dumps(doc).encode())
     _store_advisory(context, CVE)
-    distro = {"ecosystem": "rpm"}
-    (bare,) = _views(context, ref, _dependency("R-1", "Containerfile", "example-lib", **distro))
-    assert bare.cvss.selected.source is CvssSource.NIST  # a name alone can't tell distros apart
-    (stated,) = _views(
-        context,
-        ref,
-        _dependency(
-            "R-1", "Containerfile", "example-lib", purl="pkg:rpm/example/example-lib@1-1", **distro
-        ),
-    )
-    assert stated.finding.id == bare.finding.id
+
+
+def _distro(label: str, distribution: str | None) -> dict[str, Any]:
+    purl = {"purl": f"pkg:rpm/{distribution}/example-lib@1-1"} if distribution else {}
+    return _dependency(label, "Containerfile", "example-lib", ecosystem="rpm", **purl)
+
+
+def test_a_distro_package_takes_its_vendor_score_only_from_a_filing_stating_its_purl(
+    context: Any, ref: UUID
+) -> None:
+    """A name alone can't tell distributions apart: a filing stating no purl follows the normal
+    order, and is not the finding a filing stating the vendor's distribution is."""
+    _distro_vex(context)
+    (bare,) = _views(context, ref, _distro("R-1", None))
+    assert bare.cvss.selected.source is CvssSource.NIST
+    (stated,) = _views(context, ref, _distro("R-1", "example"))
+    assert stated.finding.id != bare.finding.id
     assert (stated.cvss.selected.source, stated.cvss.selected.score) == (
         CvssSource.VENDOR,
         Decimal("4.4"),
     )
+
+
+def test_another_distributions_image_never_inherits_the_vendors_score(
+    context: Any, ref: UUID
+) -> None:
+    """traust-contracts#214: two images report the advisory's `example-lib`, one from the
+    vendor's distribution and one from another's (`pkg:rpm/example-b/...`). They are two
+    findings: the vendor's score is selected for its own package only, and the other image's
+    package follows the normal order, whichever image files first and in one report too."""
+    _distro_vex(context)
+    (other,) = _views(context, ref, _distro("R-1", "example-b"))
+    (own,) = _views(context, ref, _distro("R-1", "example"))
+    assert other.finding.id != own.finding.id
+    assert other.cvss.selected.source is CvssSource.NIST
+    assert (own.cvss.selected.source, own.cvss.selected.score) == (
+        CvssSource.VENDOR,
+        Decimal("4.4"),
+    )
+    for view in (own, other):
+        _within_contract(view)
+    both = _views(context, ref, _distro("A-1", "example"), _distro("B-1", "example-b"))
+    assert {v.finding.id: v.cvss.selected.source for v in both} == {
+        own.finding.id: CvssSource.VENDOR,
+        other.finding.id: CvssSource.NIST,
+    }
 
 
 V21 = VEX.with_name("csaf-2.1-example-vendor-CVE-2099-0101.json")

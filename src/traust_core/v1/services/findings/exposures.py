@@ -27,10 +27,16 @@ def stored_name(ecosystem: str, module: str) -> str:
 
 
 def exposure_key(
-    advisory: Advisory, ecosystem: str, module: str, *, fork: bool = False
+    advisory: Advisory,
+    ecosystem: str,
+    module: str,
+    *,
+    fork: bool = False,
+    distribution: str | None = None,
 ) -> ExposureKey:
     """The key both an impact analysis and a report use, the package spelled as core stores it;
-    a fork of the package (`fork`) is keyed apart from an import of it."""
+    a fork of the package (`fork`), and a distro package of another `distribution`, are keyed
+    apart."""
     assert advisory.id is not None
     return ExposureKey(
         advisory_id=advisory.id,
@@ -38,7 +44,21 @@ def exposure_key(
         ecosystem=ecosystem,
         package=stored_name(ecosystem, module),
         fork=fork,
+        distribution=distribution,
     )
+
+
+def stated_distribution(candidate: FindingCandidate, ecosystem: str) -> str | None:
+    """The distribution the candidate's stated purl names for its package in `ecosystem`
+    (`pkg:rpm/vendor-a/x`: `vendor-a`); None when it states none, or names another package,
+    which intake refuses."""
+    stated = candidate.package
+    purl = Purl.try_parse(stated.purl) if stated is not None and stated.purl else None
+    if stated is None or purl is None or purl.ecosystem is None:
+        return None
+    if purl.ecosystem.value != ecosystem or not purl.names(stored_name(ecosystem, stated.module)):
+        return None
+    return purl.distribution
 
 
 def purl_ecosystem(candidate: FindingCandidate) -> str | None:
@@ -54,6 +74,8 @@ def with_exposures(
     doc: AssessmentArtifact,
     candidates: Sequence[FindingCandidate],
     advisories: StoredAdvisories | None,
+    *,
+    stated_only: bool = False,
 ) -> list[FindingCandidate]:
     """A report or vuln-scan finding whose `dependency` names a stored advisory and its module
     is identified as the dependency finding an impact analysis files for it. An omitted
@@ -62,7 +84,10 @@ def with_exposures(
     keep stays fingerprinted as reported.
     Recording and the settling of held moves both call this, so a candidate has one identity
     in either. `candidates` are the document's findings, in row order: each is identified by
-    its own row's dependency, never by another row sharing its label."""
+    its own row's dependency, never by another row sharing its label. A distro package's key
+    names the distribution its purl states. `stated_only` takes the ecosystem only from what
+    the row states (its ecosystem, else its purl's), never from the advisory's links: the
+    identity a held row had, whatever links a feed has added since."""
     if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
         # a report's and a vuln-scan's findings state `dependency` (traust-contracts#190)
         return list(candidates)
@@ -80,7 +105,9 @@ def with_exposures(
             continue
         canonical = advisories.canonical(dependency.advisory)
         ecosystem = str(dependency.ecosystem) if dependency.ecosystem else None
-        if ecosystem is None and canonical is not None and canonical.id is not None:
+        if ecosystem is None and stated_only:
+            ecosystem = purl_ecosystem(candidate)
+        elif ecosystem is None and canonical is not None and canonical.id is not None:
             # the advisory's ecosystem stands, so intake refuses a purl contradicting it
             asked = (canonical.id, dependency.module)
             if asked not in settled:
@@ -89,6 +116,12 @@ def with_exposures(
         if canonical is None or ecosystem is None:
             out.append(candidate)
             continue
-        key = exposure_key(canonical, ecosystem, dependency.module, fork=candidate.fork)
+        key = exposure_key(
+            canonical,
+            ecosystem,
+            dependency.module,
+            fork=candidate.fork,
+            distribution=stated_distribution(candidate, ecosystem),
+        )
         out.append(candidate.model_copy(update={"exposure": key}))
     return out

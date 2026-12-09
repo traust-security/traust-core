@@ -821,7 +821,10 @@ class AssessmentService:
         With `hold_moves`, a candidate that reports a recorded finding under another identity
         waits for its rebaseline review (`FindingService.hold_moves`) instead of being admitted.
         A report's or a vuln scan's candidates are its findings rows, in order: intake records
-        each row's finding, or the review holding it, with the findings it admits."""
+        each row's finding, or the review holding it, with the findings it admits. A replay of
+        such a document is read and never checked against today's feed: what its recording
+        bound (its recorded rows, or, recorded before contracts 0011, as such a report is
+        read), with nothing admitted, held or bound again."""
         if self._intake is None:
             raise ConfigError(f"recording {assessment.kind} findings needs finding intake")
         if hold_moves and self._findings is None:
@@ -830,27 +833,25 @@ class AssessmentService:
             raise ConfigError(
                 "recording findings needs assessment and intake to share a unit of work"
             )
-        candidates = with_exposures(doc, candidates, self._advisories)
         with self._uow as uow:
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
-            self._intake.check(repository_id, candidates)
+            # the one lookup of this recording: a replay is told apart before any feed is read
             replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
-            recorded, report = self._record(doc, assessment, artifact)
+            if replayed is not None and doc.schema in _ROW_SCHEMAS:
+                recorded, report = replayed
+                assert report.id is not None
+                return recorded, report, self._replayed_rows(recorded, report.id, doc, candidates)
+            candidates = with_exposures(doc, candidates, self._advisories)
+            self._intake.check(repository_id, candidates)
+            recorded, report = replayed or self._write(doc, assessment, artifact)
             assert recorded.id is not None and report.id is not None
             if doc.schema not in _ROW_SCHEMAS:
                 taken = self._intake.accept(recorded.id, candidates)
                 uow.commit()
                 return recorded, report, taken
-            rows = self._intake.recorded_rows(report.id)
-            if replayed is not None and not rows:
-                # a replay of a report recorded before its rows were (contracts 0011): its
-                # rows are never admitted, held or bound again from today's feed
-                uow.commit()
-                return recorded, report, self._replayed(recorded, doc)
             ordinals = tuple(range(len(candidates)))
             held: dict[int, UUID] = {}
-            if hold_moves and not rows:
-                # a replay keeps the rows its recording held or admitted (`accept`)
+            if hold_moves:
                 assert self._findings is not None
                 reviews = {
                     moved(m): item
@@ -884,6 +885,28 @@ class AssessmentService:
             )
             stated.update(f for f in matched if f is not None)
         self._decisions.require_challengeable(repository_id, named - stated)
+
+    def _replayed_rows(
+        self,
+        recorded: Assessment,
+        artifact_id: UUID,
+        doc: AssessmentArtifact,
+        candidates: Sequence[FindingCandidate],
+    ) -> IntakeResult:
+        """What a replayed report or vuln scan bound, read and never written: each recorded
+        row's finding (a held row binds none until settled), or, for a report recorded before
+        contracts 0011, its rows as such a report is read (`_replayed`)."""
+        assert self._intake is not None
+        rows = self._intake.recorded_rows(artifact_id)
+        if not rows:
+            return self._replayed(recorded, doc)
+        return IntakeResult(
+            findings={
+                candidates[row.ordinal].label: row.finding_id
+                for row in sorted(rows, key=lambda r: r.ordinal)
+                if row.finding_id is not None
+            }
+        )
 
     def _replayed(self, recorded: Assessment, doc: AssessmentArtifact) -> IntakeResult:
         """What a replayed report recorded before contracts 0011 admitted, read and never
@@ -998,11 +1021,23 @@ class AssessmentService:
         assessment: Assessment,
         artifact: ArtifactRef | StagedArtifact[AssessmentArtifact],
     ) -> tuple[Assessment, Artifact]:
-        digest = sha256_hex(doc.payload)
         with self._uow as uow:
-            existing = self._recorded(assessment, doc.schema, (digest,))
+            existing = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
             if existing is not None:
                 return existing
+            written = self._write(doc, assessment, artifact)
+            uow.commit()
+        return written
+
+    def _write(
+        self,
+        doc: AssessmentArtifact,
+        assessment: Assessment,
+        artifact: ArtifactRef | StagedArtifact[AssessmentArtifact],
+    ) -> tuple[Assessment, Artifact]:
+        """`_record` once its lookup found no recording of the document."""
+        digest = sha256_hex(doc.payload)
+        with self._uow as uow:
             if isinstance(artifact, StagedArtifact):
                 if self._publisher is None:
                     raise ConfigError("recording staged bytes needs the original publisher")

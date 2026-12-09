@@ -143,8 +143,12 @@ class IdentityPolicy:
 
     def exposure_key(self, repo: str, key: ExposureKey) -> Fingerprint:
         """A dependency finding: the same advisory reaching the same package is one finding,
-        whatever the manifest or line it was seen at; a fork of the package is another one."""
+        whatever the manifest or line it was seen at; a fork of the package is another one, and
+        so is another distribution's package of the same name."""
         parts = [canon_repo(repo), key.advisory, key.ecosystem, key.package]
+        if key.distribution is not None:
+            # a key naming no distribution keeps the identity it had before they were told apart
+            parts.append(f"distribution:{key.distribution}")
         # an import keeps the identity it had before forks were told apart
         payload = "|".join([*parts, "fork"] if key.fork else parts)
         return Fingerprint(EXPOSURE_ALGO, hashlib.sha256(payload.encode("utf-8")).hexdigest())

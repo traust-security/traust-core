@@ -484,13 +484,16 @@ class RiskRating(Model):
 
 class ExposureKey(Model):
     """A finding a known advisory reaches is identified by (repository, advisory, package), and
-    whether the package is forked or vendored code (`fork`): its fix differs from an import's."""
+    whether the package is forked or vendored code (`fork`): its fix differs from an import's.
+    A distro package's key names its distribution too, where its package URL does
+    (`distribution`, traust-contracts#214): one distribution's package is never another's."""
 
     advisory_id: UUID
     advisory: str
     ecosystem: str
     package: str
     fork: bool = False
+    distribution: str | None = None
 
 
 class StatedPackage(Model):

@@ -107,7 +107,7 @@ from traust_core.v1.services.findings.claims import FindingClaims, retained_clai
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
-from traust_core.v1.services.findings.identity import moved, primary_cwe
+from traust_core.v1.services.findings.identity import MoveKey, moved, primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
     CWE_IDENTIFIER,
@@ -634,40 +634,60 @@ class FindingService:
             if not recorded and self.intake.recorded_rows(artifact.id):
                 continue  # its rows were recorded, and none is held under this review
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
-            candidates = with_exposures(
-                doc,
-                REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id),
-                self._advisories,
-            )
-            proposed = [
-                m
-                for m in self.intake.moves(previous, candidates)
-                if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
-            ]
-            # the exact row a move is for: rows sharing a label are each their own
-            keys = self.intake.identities(candidates)
+            stated = REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id)
+            candidates = with_exposures(doc, stated, self._advisories)
+            keys: list[MoveKey] | None
+            try:
+                proposed = [
+                    m
+                    for m in self.intake.moves(previous, candidates)
+                    if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
+                ]
+                # the exact row a move is for: rows sharing a label are each their own
+                keys = self.intake.identities(candidates)
+            except ValidationError:
+                if not recorded:
+                    raise
+                # today's feed fails the whole report's identities (a new package link makes
+                # two rows of different kinds one finding): no move is proposed, and each held
+                # row settles from its own row, below
+                proposed, keys = [], None
             if recorded:
                 by_key = {moved(m): m for m in proposed}
-                stated = REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id)
+                # the identity a held row had: from what it states, never a link added since
+                own = with_exposures(doc, stated, self._advisories, stated_only=True)
                 for row in sorted(recorded, key=lambda r: r.ordinal):
                     if row.ordinal >= len(candidates):
                         raise IntegrityError(
                             f"report artifact {artifact.id}: held row {row.ordinal} is "
                             f"recorded, but the report has {len(candidates)}"
                         )
-                    candidate, move = candidates[row.ordinal], by_key.get(keys[row.ordinal])
-                    try:
-                        self.intake.check(repository_id, [candidate])
-                    except ValidationError:
-                        # the row passed intake when it was held; today's feed refuses the
-                        # identity it would take now (a package another ecosystem's), so it
-                        # settles as its report states it, and proposes no move
-                        candidate, move = stated[row.ordinal], None
+                    n = row.ordinal
+                    today = (candidates[n],) if keys is not None else ()
+                    candidate = self._settled_as(repository_id, (*today, own[n], stated[n]))
+                    # a move only for the identity it was proposed for, today's
+                    proposes = keys is not None and candidate is today[0]
+                    move = by_key.get(keys[n]) if keys is not None and proposes else None
                     held.append((assessment.id, candidate, move, row))
                 continue
             by_row = dict(zip(keys, candidates, strict=True))
             held += [(assessment.id, by_row[moved(m)], m, None) for m in proposed]
         return held
+
+    def _settled_as(
+        self, repository_id: UUID, choices: Sequence[FindingCandidate]
+    ) -> FindingCandidate:
+        """The first identity of a held row's that intake still takes: today's, else the one
+        it had when held (what it states, ignoring links a feed added since: a held npm row
+        stays npm when the advisory now names only PyPI), else its row as its report states
+        it. The row passed intake when it was held, so neither answer is ever rolled back."""
+        for choice in choices[:-1]:
+            try:
+                self.intake.check(repository_id, [choice])
+            except ValidationError:
+                continue
+            return choice
+        return choices[-1]
 
     def moves(
         self, repository_id: UUID, candidates: Sequence[FindingCandidate]
