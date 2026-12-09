@@ -491,14 +491,12 @@ recorded whether or not the advisory is stored, when the block names its ecosyst
 advisory settles it, or (when it doesn't) the purl's own type names it.
 
 **A row's finding (D31) is computed, never stored.** `row_findings` reads the stored document
-and never today's feed: a row's base is its own fingerprint (`v3`, unchanged), matched against
-the finding's current fingerprint and every identity it had before (a retained claim's, or the
-`from` of each settled rebaseline); its child is the one admitted exposure finding whose stored
-advisory, package, distribution and fork are the row's stated dependency (advisory as written,
-ecosystem, module, purl, fork) as the store held it when that finding was admitted (the
-advisory then kept under that name; for an ecosystem the row leaves out, its purl's, else the
-one its advisory's links then named). The child, else the base. `advisory` and
-`advisory_package` are append-only (contracts `0012`), so "as of admission" is exact. Every read
+and never today's feed. A row's child is the exposure its stated dependency was filed under,
+read as the store held it when its audit was recorded (`with_exposures(as_of=...)`); its base
+is its own `v3`, unchanged. Each is looked up exactly: a finding's current fingerprint, a
+retained claim's, or the `from` a recorded move left, bound to the one of them this assessment
+admitted. The child, else the base. `advisory` and `advisory_package` are append-only
+(contracts `0012`), so the store as of then is exact. Every read
 binds rows this way: the `intake_bindings` doors, a finding's page row, a replay of a report or
 vuln scan (read before any feed is), and settlement. Recording checks the purl; reading a
 recorded report back (its identity, its bindings) never does. A later filing of the finding
@@ -507,8 +505,10 @@ distribution's: its exposure key adds the distribution its purl names (`pkg:rpm/
 another distribution's package of the same name is another finding and never takes the first
 one's vendor score (contracts#214), and a filing stating no purl is neither's. A key naming no
 distribution keeps the identity it had. A distro finding filed before Core recorded a finding's
-package (no package) is the first distribution's to refile, once per intake; every
-other distribution files its own. A fork whose block names no ecosystem and no purl of a
+package (no package) is the first distribution's to claim, once per intake: recording moves it
+to that distribution's key, the move recorded like a rebaseline's, so a later filing stating no
+package URL is its own finding with no vendor score and the first report's rows still bind the
+moved one; every other distribution files its own. A fork whose block names no ecosystem and no purl of a
 known one is refused, whatever the stored advisory settles (contracts `0011` records a fork
 only with its package). A held rebaseline move is the exact row (`move_key`: label and
 identity), so another row sharing its label is still admitted. The review is opened before the
@@ -518,7 +518,9 @@ since. The ladder never proposes a fork as an import's move, nor one distributio
 another's. A settled move is recorded by Core's own `baseline_rewrite` decision
 (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`, `from_fingerprint`,
 `to_fingerprint_algo`, `to_fingerprint`; its `statement_key` covers them and its time), beside
-the person's decision, so a finding keeps every fingerprint it has had. A producer's stamp on a fork row may be the
+the person's decision, so a stored report's rows still bind the finding under every
+fingerprint it has had. Intake never files under a recorded `from`: a new filing there is a
+new finding. A producer's stamp on a fork row may be the
 recipe without the marker, as the pinned report schema states it (`FindingIntake.stamps`); the
 row is filed under its own identity. A finding filed before `0011` gains its package only
 when a report files it again: there is no backfill. An impact analysis files the import; a

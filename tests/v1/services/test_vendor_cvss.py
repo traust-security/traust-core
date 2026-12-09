@@ -705,3 +705,76 @@ def test_a_container_row_reselects_from_the_build_its_views_were_read_at(
         Decimal("5.4"),
     )
     assert row.view.effective_severity == "medium"
+
+
+def _claimed_legacy(context: Any, ref: UUID) -> tuple[Any, Any, Any]:
+    """A finding filed before Core recorded a finding's package (keyed with no distribution),
+    then claimed by the vendor's distribution: the first report, the legacy finding as filed,
+    and the claiming filing's view (owner decision 2026-12-09, Qodo 76a04b0d)."""
+    _distro_vex(context)
+    first = record(context, report(_distro("R-1", None)), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
+        [occurrence] = uow.occurrences.list_for_assessment(first.id)
+        legacy = uow.findings.get(occurrence.finding_id)
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update().where(table.c.id == legacy.id).values(package_id=None)
+        )
+        uow.commit()
+    (claimed,) = _views(context, ref, _distro("C-1", "example"))
+    return first, legacy, claimed
+
+
+def _moved(context: Any, legacy: Any) -> Any:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        return uow.findings.get(legacy.id)
+
+
+def test_a_distribution_claiming_a_legacy_finding_re_keys_it_with_the_move_recorded(
+    context: Any, ref: UUID
+) -> None:
+    """The claim moves the finding to its distribution's exposure key, recorded on Core's own
+    `baseline_rewrite` (from and to); it keeps its id and takes the vendor's score."""
+    from traust_core.v1.models.findings import REBASELINER
+
+    _, legacy, claimed = _claimed_legacy(context, ref)
+    assert claimed.finding.id == legacy.id
+    assert (claimed.cvss.selected.source, claimed.cvss.selected.score) == (
+        CvssSource.VENDOR,
+        Decimal("4.4"),
+    )
+    moved = _moved(context, legacy)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [move] = [d for d in uow.decisions.list_for_finding(legacy.id) if d.from_fingerprint]
+    assert moved.fingerprint != legacy.fingerprint and moved.distribution == "example"
+    assert (move.actor, move.reason) == (REBASELINER, "baseline_rewrite")
+    assert (move.from_fingerprint, move.to_fingerprint) == (legacy.fingerprint, moved.fingerprint)
+
+
+def test_a_filing_stating_no_package_url_after_the_claim_is_its_own_finding(
+    context: Any, ref: UUID
+) -> None:
+    """After the claim, a filing with no package URL is not the claimed finding (D33: one with
+    a package URL and one without are two findings): it has no distribution and no vendor
+    score."""
+    _, legacy, _ = _claimed_legacy(context, ref)
+    later = _distro("R-1", None) | {"title": f"{CVE} in example-lib, re-audited"}
+    (bare,) = _views(context, ref, later)
+    assert bare.finding.id != legacy.id
+    assert bare.cvss.selected.source is CvssSource.NIST
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.findings.get(bare.finding.id).distribution is None
+
+
+def test_the_first_reports_row_binds_the_re_keyed_finding_through_its_from(
+    context: Any, ref: UUID
+) -> None:
+    """The first report's row (no package URL) still binds the finding it was filed as, now
+    under its distribution's key, through the move's recorded `from`."""
+    first, legacy, _ = _claimed_legacy(context, ref)
+    assert _moved(context, legacy).fingerprint != legacy.fingerprint  # it did move
+    services = context.services()
+    rows = services.findings.intake.row_findings(
+        first, services.assessment.report(first.id), advisories=services.findings._advisories
+    )
+    assert rows == [legacy.id]

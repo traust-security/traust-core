@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -20,7 +21,7 @@ from traust_core.v1.errors import (
 from traust_core.v1.models.artifacts import ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentIntakeBindings
 from traust_core.v1.models.common import CodeHash, CodeSpan
-from traust_core.v1.models.cvss import FindingPackage, cvss_computed_score
+from traust_core.v1.models.cvss import cvss_computed_score
 from traust_core.v1.models.dependencies import AdvisoryMatch, Package
 from traust_core.v1.models.findings import (
     REBASELINER,
@@ -58,7 +59,6 @@ from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import exposures, state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
 from traust_core.v1.services.findings.identity import (
-    EXPOSURE_ALGO,
     IdentityPolicy,
     MoveKey,
     move_key,
@@ -71,7 +71,6 @@ from traust_core.v1.services.portfolio import Inventory
 if TYPE_CHECKING:
     from traust_core.v1.services.exposure import (
         AdvisoryCvssReader,
-        KeptAdvisory,
         StoredAdvisories,
         StoredPackages,
     )
@@ -158,8 +157,12 @@ class FindingIntake:
             catalog: dict[str, UUID] = {}
             pending: dict[UUID, dict[tuple[str, int | None], CodeSpan]] = {}
             baselines: dict[UUID, set[tuple[str, int | None]]] = {}
-            keys, kinds = self._fingerprints(repo, candidates, f"assessment {assessment_id}")
+            claimed: dict[Fingerprint, Claim] = {}
+            keys, kinds = self._fingerprints(
+                repo, candidates, f"assessment {assessment_id}", claimed=claimed
+            )
             candidates = _scored_per_fingerprint(candidates, keys)
+            self._rekey(uow, assessment_id, claimed)
             identities, immutable_occurrences = self._claimed_identities(uow, repo.id)
             took = [
                 (
@@ -332,102 +335,89 @@ class FindingIntake:
     ) -> list[UUID | None]:
         """Each findings row's admitted finding, in row order (None for a row that identifies
         none, such as one still held for its rebaseline review): computed from the stored
-        document, never from today's feed (D31). A row's base is its own fingerprint (`v3`,
-        any identity its finding had before a move, a confirmed id); its child, the one
-        admitted exposure finding whose stored advisory, package, distribution and fork are
-        the row's stated dependency as the store held it when that finding was admitted
-        (`_refined`, through `advisories`). The child, else the base. `strict` refuses an
-        admitted finding no row covers. The repository and its retained identities are read
-        once for the whole document."""
+        document, never from today's feed (D31). Stacked fingerprints, each looked up exactly
+        (a finding's current fingerprint, a retained claim's, or a recorded move's `from`) and
+        bound to the one finding of them this assessment admitted: a row's child is the
+        exposure its stated dependency was filed under, read as the store held it when its
+        audit was recorded (`with_exposures(as_of=...)`; advisories and their links are
+        append-only); its base, its own `v3`. The child, else the base. `strict` refuses an
+        admitted finding no row covers. Identities are read once for the whole document."""
         assert assessment.id is not None
         with self._uow as uow:
             _, repository = self._inventory.resolve(assessment.repository_ref_id)
             assert repository.id is not None
             repository_id = repository.id
-            admitted_at: dict[UUID, datetime] = {}
-            for o in uow.occurrences.list_for_assessment(assessment.id):
-                assert o.created_at is not None
-                admitted_at[o.finding_id] = o.created_at
+            admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)}
             identities, _ = self._claimed_identities(uow, repository_id)
+            moved = self._moved_from(uow, repository_id)
+
+            def admitted_by(candidate: FindingCandidate) -> UUID | None:
+                key = self._fingerprint(repository, self._validate(candidate), "intake binding")
+                match = self._match(uow, repository_id, (key.algo, key.value), identities)
+                named = {match.id} if match is not None else set()
+                hits = (named | moved.get((key.algo, key.value), set())) & admitted
+                return next(iter(hits)) if len(hits) == 1 else None
+
             reported = (
                 FindingCandidate.of_scan(doc.findings, repository_id)
                 if isinstance(doc, VulnFindingsArtifact)
                 else FindingCandidate.of_report(doc.findings, repository_id)
             )
-            exposed = self._exposed(uow, admitted_at) if advisories is not None else {}
-            kept: dict[tuple[str, str], KeptAdvisory | None] = {}  # one read per name, module
+            filed = exposures.with_exposures(doc, reported, advisories, as_of=assessment.created_at)
             rows: list[UUID | None] = []
-            for entry, plain in zip(doc.findings, reported, strict=True):
-                key = self._fingerprint(repository, self._validate(plain), "intake binding")
-                match = self._match(uow, repository_id, (key.algo, key.value), identities)
-                base = match.id if match is not None and match.id in admitted_at else None
-                child = None
-                if advisories is not None and exposed and plain.package is not None:
-                    asked = (entry.dependency.advisory, plain.package.module)
-                    if asked not in kept:
-                        kept[asked] = advisories.kept(*asked)
-                    if (advisory := kept[asked]) is not None:
-                        child = _refined(advisory, plain, exposed, admitted_at)
-                rows.append(child or base)
-        if strict and {f for f in rows if f is not None} != set(admitted_at):
+            for plain, candidate in zip(reported, filed, strict=True):
+                child = admitted_by(candidate) if candidate is not plain else None
+                rows.append(child or admitted_by(plain))
+        if strict and {f for f in rows if f is not None} != admitted:
             raise IntegrityError(
                 f"assessment {assessment.id}: report labels do not cover its admitted findings"
             )
         return rows
 
-    def _exposed(
-        self, uow: TraustUnitOfWork, admitted: Collection[UUID]
-    ) -> dict[UUID, tuple[Finding, FindingPackage]]:
-        """The admitted exposure findings, each with its stored package: what a row's stated
-        dependency is matched with."""
-        findings = [
-            f
-            for f in uow.findings.list_by_ids(admitted)
-            if f.fingerprint_algo == EXPOSURE_ALGO and f.id is not None and f.package_id
-        ]
-        if not findings or self._packages is None:
-            return {}
-        packages = self._packages.filed(
-            uow, {f.id: (f.package_id, f.distribution) for f in findings}
-        )
-        return {f.id: (f, packages[f.id]) for f in findings if f.id in packages}
-
     def _claimed_identities(
         self, uow: TraustUnitOfWork, repository_id: UUID
     ) -> tuple[dict[tuple[str, str], Finding], set[UUID]]:
-        """Every identity a repository's finding holds besides its current fingerprint: each
-        retained claim's base and claim, and each identity a rebaseline moved it from (its
-        `baseline_rewrite` decision's from): a finding keeps every fingerprint it has had."""
         identities: dict[tuple[str, str], Finding] = {}
         immutable_occurrences: set[UUID] = set()
-        claims = set(uow.decisions.list_finding_ids_with_claims())
-        moves = uow.decisions.list_moves()
-        ids = claims | {d.finding_id for d in moves}
+        ids = uow.decisions.list_finding_ids_with_claims()
         findings = [f for f in uow.findings.list_by_ids(ids) if f.repository_id == repository_id]
         if not findings:
             return identities, immutable_occurrences
-        by_id = {f.id: f for f in findings}
-
-        def hold(key: tuple[str, str], finding: Finding) -> None:
-            if identities.setdefault(key, finding).id != finding.id:
-                raise ConflictError("a retained identity belongs to multiple findings")
-
-        for move in moves:
-            if (moved := by_id.get(move.finding_id)) is not None:
-                assert move.from_fingerprint_algo is not None and move.from_fingerprint is not None
-                hold((move.from_fingerprint_algo, move.from_fingerprint), moved)
-        claimed = [f for f in findings if f.id in claims]
-        if not claimed:
-            return identities, immutable_occurrences
         if self._objects is None:
             raise ConfigError("resolving retained claim identities needs the object store")
-        for finding_id, accepted_list in approved_claims_for(uow, self._objects, claimed).items():
+        by_id = {f.id: f for f in findings}
+        for finding_id, accepted_list in approved_claims_for(uow, self._objects, findings).items():
             finding = by_id[finding_id]
             for accepted in accepted_list:
                 immutable_occurrences.update(accepted.base.occurrence_ids)
                 for claim in (accepted.base, accepted.claim):
-                    hold((claim.fingerprint_algo, claim.fingerprint), finding)
+                    key = (claim.fingerprint_algo, claim.fingerprint)
+                    previous = identities.setdefault(key, finding)
+                    if previous.id != finding.id:
+                        raise ConflictError(
+                            "a retained claim identity belongs to multiple findings"
+                        )
         return identities, immutable_occurrences
+
+    @staticmethod
+    def _moved_from(uow: TraustUnitOfWork, repository_id: UUID) -> dict[tuple[str, str], set[UUID]]:
+        """Each identity a repository's findings were moved from (Core's `baseline_rewrite`
+        records, contracts 0013) and the findings that left it: what a stored report's rows
+        still name. Intake never files under one: a new filing is a new finding (owner
+        2026-12-09)."""
+        moves = uow.decisions.list_moves()
+        mine = {
+            f.id
+            for f in uow.findings.list_by_ids({m.finding_id for m in moves})
+            if f.repository_id == repository_id
+        }
+        left: dict[tuple[str, str], set[UUID]] = {}
+        for move in moves:
+            if move.finding_id in mine:
+                assert move.from_fingerprint_algo is not None and move.from_fingerprint is not None
+                key = (move.from_fingerprint_algo, move.from_fingerprint)
+                left.setdefault(key, set()).add(move.finding_id)
+        return left
 
     @staticmethod
     def _match(
@@ -488,14 +478,20 @@ class FindingIntake:
         return candidate.model_copy(update=update)
 
     def _fingerprints(
-        self, repo: Repository, candidates: Sequence[FindingCandidate], examiner: str
+        self,
+        repo: Repository,
+        candidates: Sequence[FindingCandidate],
+        examiner: str,
+        *,
+        claimed: dict[Fingerprint, Claim] | None = None,
     ) -> tuple[list[Fingerprint], dict[Fingerprint, FindingKind]]:
-        """Each identity and its agreed kind, checked before anything is written."""
+        """Each identity and its agreed kind, checked before anything is written; `claimed`
+        collects the legacy findings a distribution claims (`_undistributed`)."""
         # The move's alias URLs resolve once for the whole batch (Qodo #474:
         # per-candidate resolution rescans the upstream edge per finding).
         prior = self._inventory.prior_urls(repo.id) if repo.id is not None else ()
-        # a finding filed before its package was is refiled by one distribution per intake
-        claimed: dict[tuple[str, str], str] = {}
+        # a finding filed before its package was is claimed by one distribution per intake
+        claimed = {} if claimed is None else claimed
         keys = [
             self._fingerprint(repo, c, examiner, prior=prior, claimed=claimed) for c in candidates
         ]
@@ -535,7 +531,7 @@ class FindingIntake:
         examiner: str,
         *,
         prior: tuple[str, ...] | None = None,
-        claimed: dict[tuple[str, str], str] | None = None,
+        claimed: dict[Fingerprint, Claim] | None = None,
     ) -> Fingerprint:
         if candidate.repository_id != repo.id:
             raise ValidationError(
@@ -579,15 +575,14 @@ class FindingIntake:
         key: Fingerprint,
         *,
         prior: tuple[str, ...] | None,
-        claimed: dict[tuple[str, str], str] | None,
+        claimed: dict[Fingerprint, Claim] | None,
     ) -> Fingerprint:
-        """A distro package's exposure, whose key names its distribution, refiling a finding
-        filed before Core recorded a finding's package (keyed with no distribution, and no
-        package recorded): the first distribution to refile it takes it, and records its
-        package (owner 2026-12-08: no backfill), once per intake (`claimed`). It is that
-        distribution's from then on; any other distribution's package is its own finding, and
-        so is any finding Core filed with its package (contracts#214: one distribution's
-        package is never another's)."""
+        """A distro package's exposure, whose key names its distribution. A finding filed before
+        Core recorded a finding's package (keyed with no distribution, no package recorded) is
+        the first distribution's to claim, once per intake (`claimed`): recording moves it to
+        this key (owner 2026-12-09), so a later filing stating no package URL is its own finding
+        (D33) and the first report's rows still bind it through the move's recorded `from`.
+        Any other distribution's package is its own finding (contracts#214)."""
         exposure = candidate.exposure
         if exposure is None or exposure.distribution is None or repo.id is None:
             return key
@@ -601,18 +596,10 @@ class FindingIntake:
                 repo, bare, self._identity_key(repo.url, bare), prior=prior
             )
             found = uow.findings.find_by_fingerprint(repo.id, legacy.algo, legacy.value)
-        if found is None:
-            return key
-        if found.package_id is not None and found.distribution != exposure.distribution:
-            # another distribution's since it refiled it, or filed by Core with its package and
-            # no distribution: never this distribution's
-            return key
-        taken = (legacy.algo, legacy.value)
-        if claimed is not None and claimed.setdefault(taken, exposure.distribution) != (
-            exposure.distribution
-        ):
-            return key  # another row of this intake, of another distribution, refiles it
-        return legacy
+        if found is not None and found.package_id is None and claimed is not None:
+            assert found.id is not None
+            claimed.setdefault(legacy, Claim(found.id, exposure.distribution, key))
+        return key
 
     def _identity_key(self, url: str, candidate: FindingCandidate) -> Fingerprint:
         """The candidate's identity under one repository URL."""
@@ -867,33 +854,70 @@ class FindingIntake:
                     "advisory_match": AdvisoryMatch.CONFIRMED,
                 }
             moved = uow.findings.update(finding.model_copy(update=update))
+            answer = uow.decisions.get(item.resolved_by_decision_id)
             recorded = self._record_move(
-                uow, finding, key, uow.decisions.get(item.resolved_by_decision_id)
+                uow,
+                finding,
+                key,
+                at=answer.occurred_at,
+                repository_ref_id=answer.repository_ref_id,
+                why=f"rebaseline accepted by decision {answer.id}",
             )
             self._prove(uow, [(recorded, finding.repository_id)])
             uow.commit()
         self._uow.after_commit(lambda: log.info("finding %s moved", finding.id))
         return [moved]
 
+    def _rekey(
+        self, uow: TraustUnitOfWork, assessment_id: UUID, claimed: Mapping[Fingerprint, Claim]
+    ) -> None:
+        """Move each legacy finding a distribution claims onto that distribution's key, with
+        Core's `baseline_rewrite` recording the move; a finding another filing moved first is
+        a conflict, so this intake rolls back and retries."""
+        if not claimed:
+            return
+        audit = self._log.get(assessment_id)
+        moved = []
+        for legacy, claim in claimed.items():
+            if not uow.findings.rekey(claim.finding_id, legacy, claim.key):
+                raise ConflictError(
+                    f"finding {claim.finding_id} was claimed by another filing first; retry"
+                )
+            finding = uow.findings.get(claim.finding_id)
+            recorded = self._record_move(
+                uow,
+                finding.model_copy(
+                    update={"fingerprint_algo": legacy.algo, "fingerprint": legacy.value}
+                ),
+                (claim.key.algo, claim.key.value),
+                at=audit.occurred_at,
+                repository_ref_id=audit.repository_ref_id,
+                why=f"distribution {claim.distribution} claimed it in assessment {assessment_id}",
+            )
+            moved.append((recorded, finding.repository_id))
+        self._prove(uow, moved)
+
     def _record_move(
         self,
         uow: TraustUnitOfWork,
         finding: Finding,
         to: tuple[str, str],
-        answer: Decision,
+        *,
+        at: datetime,
+        repository_ref_id: UUID | None,
+        why: str,
     ) -> Decision:
-        """Core's own `baseline_rewrite` decision on a settled move: the identity the finding
-        left and the one it took (contracts decision_rebaseline_move), at the person's answer,
-        so every fingerprint the finding has had still names it. The person's decision stays as
-        they made it."""
+        """Core's own `baseline_rewrite` decision on a move: the identity the finding left and
+        the one it took (contracts 0013), so every fingerprint the finding has had still names
+        it. A person's decision on the move stays as they made it."""
         assert finding.id is not None
         draft = Decision(
             finding_id=finding.id,
-            repository_ref_id=answer.repository_ref_id,
+            repository_ref_id=repository_ref_id,
             reason=DecisionReason.BASELINE_REWRITE,
             actor=REBASELINER,
-            rationale=f"rebaseline accepted by decision {answer.id}",
-            occurred_at=answer.occurred_at,
+            rationale=why,
+            occurred_at=at,
             from_fingerprint_algo=finding.fingerprint_algo,
             from_fingerprint=finding.fingerprint,
             to_fingerprint_algo=to[0],
@@ -914,6 +938,16 @@ def _filed_package(candidate: FindingCandidate) -> tuple[str, str] | None:
     if stated is None or stated.ecosystem is None:
         return None
     return stated.ecosystem, exposures.stored_name(stated.ecosystem, stated.module)
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    """A legacy finding (filed with no distribution, no package) a distribution's filing
+    claims, and the distribution-keyed identity it moves to."""
+
+    finding_id: UUID
+    distribution: str
+    key: Fingerprint
 
 
 def _filed_distribution(candidate: FindingCandidate) -> str | None:
@@ -954,39 +988,6 @@ def _with_package(candidate: FindingCandidate) -> FindingCandidate:
             f"{candidate.label}: dependency purl names another package than {filed[0]}/{filed[1]}"
         )
     return checked
-
-
-def _refined(
-    advisory: KeptAdvisory,
-    row: FindingCandidate,
-    exposed: Mapping[UUID, tuple[Finding, FindingPackage]],
-    admitted_at: Mapping[UUID, datetime],
-) -> UUID | None:
-    """A row's child (D31): the one admitted exposure finding that is the row's stated
-    dependency (advisory as written, ecosystem, module, distribution, fork) as the store held
-    it when that finding was admitted: the advisory then kept under that name, and, for an
-    ecosystem the row leaves out, its purl's, else the one its advisory's links then named.
-    None when none is, or several are: a row is never bound to a guess."""
-    stated = row.package
-    assert stated is not None
-    found = []
-    for finding_id, (finding, package) in exposed.items():
-        as_of = admitted_at[finding_id]
-        canonical = advisory.canonical_as_of(as_of)
-        if canonical is None or finding.advisory_id != canonical.id or finding.fork != row.fork:
-            continue
-        ecosystem = package.ecosystem.value
-        if package.name != exposures.stored_name(ecosystem, stated.module):
-            continue
-        stated_as = (
-            stated.ecosystem or exposures.purl_ecosystem(row) or advisory.ecosystem_as_of(as_of)
-        )
-        if stated_as != ecosystem:
-            continue
-        if package.distribution != exposures.stated_distribution(row, ecosystem):
-            continue
-        found.append(finding_id)
-    return found[0] if len(found) == 1 else None
 
 
 def _names_its_package(stated: StatedPackage | None) -> bool:

@@ -11,6 +11,7 @@ import sqlalchemy as sa
 from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
 from traust_core.v1.models.common import RecordBudget
 from traust_core.v1.models.findings import CensusFinding, Finding, FindingSort, SortDirection
+from traust_core.v1.models.integrity import Fingerprint
 from traust_core.v1.models.vocabulary import Severity, Validity
 from traust_core.v1.repositories.sql import db_now
 from traust_core.v1.repositories.tables import (
@@ -105,6 +106,11 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         """Write the fold's state, effective severity, decided, validity and score onto the row."""
         ...
 
+    def rekey(self, finding_id: UUID, current: Fingerprint, to: Fingerprint) -> bool:
+        """Move the finding from `current` to `to` only if it still holds `current`, stamping
+        `updated_at`; whether it moved (False: another writer moved it first)."""
+        ...
+
     def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> bool:
         """Fill in the package a later filing states (contracts 0011): only a row filed against
         no package; `updated_at` stamped, as no trigger does. Whether it filled it in."""
@@ -114,6 +120,19 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
 class SqlFindingRepository(SqlMutableRepository[Finding]):
     spec = FINDING
     record = Finding
+
+    def rekey(self, finding_id: UUID, current: Fingerprint, to: Fingerprint) -> bool:
+        c = self.table.c
+        stmt = (
+            sa.update(self.table)
+            .where(
+                c.id == finding_id,
+                c.fingerprint_algo == current.algo,
+                c.fingerprint == current.value,
+            )
+            .values(fingerprint_algo=to.algo, fingerprint=to.value, updated_at=db_now())
+        )
+        return bool(self._execute(f"re-key finding {finding_id}", stmt).rowcount)
 
     def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> bool:
         c = self.table.c

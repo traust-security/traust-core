@@ -820,3 +820,38 @@ def test_a_distro_namespace_in_another_case_is_the_same_distribution(
         context, ref, _distro("R-2", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-2")
     )
     assert upper.id == lower.id and upper.distribution == "example"
+
+
+def test_a_claim_that_loses_the_re_key_race_is_refused(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two distributions claim one legacy finding at once: the one whose re-key finds it moved
+    already is refused and writes nothing (it retries, and then files its own finding)."""
+    from traust_core.v1.errors import ConflictError
+    from traust_core.v1.repositories.traust.findings.finding import SqlFindingRepository
+
+    _store_advisory(context, ADVISORY)
+    (legacy,) = _filed(context, ref, _distro("R-1", "Containerfile"))
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update().where(table.c.id == legacy.id).values(package_id=None)
+        )
+        uow.commit()
+    rekey = SqlFindingRepository.rekey
+
+    def raced(repo: Any, finding_id: UUID, current: Any, to: Any) -> bool:
+        table = repo.table  # the other distribution's claim commits first
+        repo._connection.execute(
+            table.update().where(table.c.id == finding_id).values(fingerprint="moved-elsewhere")
+        )
+        return rekey(repo, finding_id, current, to)
+
+    monkeypatch.setattr(SqlFindingRepository, "rekey", raced)
+    entry = _distro("R-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-1")
+    with pytest.raises(ConflictError, match="claimed by another filing first"):
+        _filed(context, ref, entry)
+    monkeypatch.undo()
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.findings.get(legacy.id).fingerprint == legacy.fingerprint
+        assert [d for d in uow.decisions.list_for_finding(legacy.id) if d.from_fingerprint] == []
