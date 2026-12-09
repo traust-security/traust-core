@@ -609,10 +609,13 @@ def test_a_prepared_item_passes_each_documents_own_artifact_to_the_row_binding(
     context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Triage hands intake the artifact whose rows it binds, the key its recorded rows are
-    read by once they exist (D31)."""
+    read by once they exist (D31): with two documents, each its own, never the first."""
+    from collections.abc import Collection, Iterable
+
     from traust_core.v1.models.artifacts import ReportArtifact
     from traust_core.v1.models.assessment import Artifact
     from traust_core.v1.repositories.objects.store import ObjectStore
+    from traust_core.v1.services.artifact_publishing import AssessmentLog
     from traust_core.v1.services.exposure import StoredAdvisories
     from traust_core.v1.services.findings import decisions
     from traust_core.v1.services.findings.intake import FindingIntake
@@ -622,7 +625,14 @@ def test_a_prepared_item_passes_each_documents_own_artifact_to_the_row_binding(
     )
     read: list[UUID | None] = []
     bound: list[UUID | None] = []
+    documents = AssessmentLog.documents
     stored, candidates = decisions.stored_bytes, FindingIntake.row_candidates
+
+    def two(
+        self: AssessmentLog, assessments: Iterable[Assessment], kinds: Collection[str] | None
+    ) -> list[tuple[Assessment, Artifact]]:
+        [(held, row)] = documents(self, assessments, kinds)
+        return [(held, row), (held, row.model_copy(update={"id": uuid4()}))]
 
     def reading(objects: ObjectStore, artifact: Artifact) -> bytes:
         read.append(artifact.id)
@@ -639,10 +649,11 @@ def test_a_prepared_item_passes_each_documents_own_artifact_to_the_row_binding(
         bound.append(artifact_id)
         return candidates(self, assessment, doc, artifact_id=artifact_id, advisories=advisories)
 
+    monkeypatch.setattr(AssessmentLog, "documents", two)
     monkeypatch.setattr(decisions, "stored_bytes", reading)
     monkeypatch.setattr(FindingIntake, "row_candidates", binding)
-    assert list(_prepared(context, assessment).values()) == [(StatedAdvisory(),)]
-    assert read and bound == read and None not in bound
+    assert list(_prepared(context, assessment).values()) == [(StatedAdvisory(), StatedAdvisory())]
+    assert len(set(read)) == 2 and bound == read and None not in bound
 
 
 def test_a_missing_document_leaves_the_items_unknown_not_the_request_failed(
