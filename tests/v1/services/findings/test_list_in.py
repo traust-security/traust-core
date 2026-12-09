@@ -6,9 +6,10 @@ fan-out behind the integration cluster's 504s)."""
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 from collections.abc import Callable, Iterator, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import cmp_to_key
 from pathlib import Path
@@ -19,11 +20,18 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
-from tests.v1.repositories.tables.conftest import Seed
+from tests.v1.repositories.tables.conftest import T0, Seed
+from tests.v1.services.findings.test_challenged_vector import (
+    CORRECTED,
+    NVD,
+    countersign_a_lowering,
+)
 from tests.v1.services.findings.test_reads import service
 from tests.v1.services.findings.test_rollups import Repo, new_repo
+from tests.v1.services.findings.test_triage_record import NOW
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.common import PageRequest
+from traust_core.v1.models.cvss import cvss_computed_score, severity_of
 from traust_core.v1.models.findings import (
     Finding,
     FindingSetFilter,
@@ -32,7 +40,10 @@ from traust_core.v1.models.findings import (
     FindingView,
     SortDirection,
 )
+from traust_core.v1.models.vocabulary import Severity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+
+HIGH_AS_PUBLISHED = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
 
 
 @pytest.fixture(params=SQL_BACKENDS)
@@ -490,3 +501,44 @@ def test_the_stamped_windows_id_selection_is_one_statement_whatever_the_scope(
             sa.event.remove(engine, "before_cursor_execute", record)
     assert len(issued) == 1
     assert len(ids) == 10
+
+
+@pytest.mark.parametrize("as_of", [None, NOW + timedelta(days=1)], ids=["stamped", "folded"])
+def test_the_top_critical_and_high_windows_order_by_the_effective_score(
+    engine: Engine, as_of: datetime | None
+) -> None:
+    """D34: the open critical and high lanes (SCI's Top Critical & High), on the stamped SQL
+    window and on the fold, order an applied lowering at its score, never the published one."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        s = Seed(uow)
+        audit = s.assessment(s.repository_ref(repository := s.repository()), occurred_at=T0)
+        lowered, high = (
+            s.finding(
+                repository, title=title, fingerprint=hashlib.sha256(title.encode()).hexdigest()
+            )
+            for title in ("Lowered", "High as published")
+        )
+        for finding, vector in ((lowered, NVD), (high, HIGH_AS_PUBLISHED)):
+            s.occurrence(
+                finding,
+                audit,
+                severity=str(severity_of(vector)),
+                cvss_vector=vector,
+                cvss_score=cvss_computed_score(vector),
+            )
+        uow.commit()
+    countersign_a_lowering(engine, audit.id, lowered)
+    findings = service(engine)
+    window = FindingWindow(column="cvss", direction="desc")
+
+    def lane(severity: Severity) -> list[UUID | None]:
+        cut = FindingSetFilter(
+            repository_ids=(repository.id,), as_of=as_of, exposure="open", severity=(severity,)
+        )
+        return [v.finding.id for v in findings.list_in(cut, PageRequest(limit=10), window).items]
+
+    published, effective = cvss_computed_score(NVD), cvss_computed_score(CORRECTED)
+    assert severity_of(NVD) == Severity.CRITICAL and severity_of(CORRECTED) == Severity.HIGH
+    assert effective < cvss_computed_score(HIGH_AS_PUBLISHED) < published
+    assert lane(Severity.CRITICAL) == []
+    assert lane(Severity.HIGH) == [high.id, lowered.id]
