@@ -633,6 +633,16 @@ def test_retained_claim_candidate_query_at_volume(explained: Profile) -> None:
     assert statement.execution_ms < 100, statement.plan
 
 
+def test_rebaseline_moves_query_at_volume(explained: Profile) -> None:
+    """Every intake reads the recorded moves once (`_claimed_identities`), as it reads claims."""
+
+    def lookup(unit: SqlTraustUnitOfWork) -> None:
+        assert unit.decisions.list_moves() == []
+
+    (statement,) = explained(lookup)
+    assert statement.execution_ms < 100, statement.plan
+
+
 def test_the_cross_repository_page_uses_the_repository_index_at_volume(
     engine: sa.Engine, explained: Profile
 ) -> None:

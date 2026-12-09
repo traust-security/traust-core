@@ -866,11 +866,11 @@ class Decision(AppendOnly):
     # pending one (D17) or core's re-application on a new published Base vector (D18)
     challenged_cvss_vector: str | None = None
     # a settled rebaseline's move (contracts 0013), on core's own `baseline_rewrite`: the
-    # identity the finding left and the one it took. Storage and the ledger only, no view
-    from_fingerprint_algo: str | None = Field(default=None, exclude=True)
-    from_fingerprint: str | None = Field(default=None, exclude=True)
-    to_fingerprint_algo: str | None = Field(default=None, exclude=True)
-    to_fingerprint: str | None = Field(default=None, exclude=True)
+    # identity the finding left and the one it took
+    from_fingerprint_algo: str | None = None
+    from_fingerprint: str | None = None
+    to_fingerprint_algo: str | None = None
+    to_fingerprint: str | None = None
 
     # The state projection: stamped at insert, never updated, storage only
     # (serialization-excluded; the repository writes them at insert).

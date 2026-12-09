@@ -530,3 +530,60 @@ def test_the_first_reports_row_keeps_its_finding_after_a_confirmed_rebaseline(
     assert person.from_fingerprint is None and person.reason == "baseline_rewrite"
     assert _rows(context, again) == [old]
     assert _rows(context, first) == [old]
+
+
+def _distro_row(label: str, path: str, distribution: str) -> dict[str, Any]:
+    row = _widget(label, path, purl=f"pkg:rpm/{distribution}/example-lib@1.0-1")
+    row["dependency"] |= {"module": "example-lib", "ecosystem": "rpm"}
+    return row
+
+
+@pytest.mark.parametrize(("distribution", "held"), [("example", True), ("example-b", False)])
+def test_a_re_audit_never_moves_one_distributions_package_onto_another(
+    context: Any, ref: UUID, distribution: str, held: bool
+) -> None:
+    """P is filed by its path as distribution example's package before its advisory is kept.
+    A re-audit at the same path, once it is, is its distribution's exposure: the same
+    distribution's is held as P's move; another distribution's is its own finding, never P's
+    identity (it would keep P's distribution and score)."""
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(_distro_row("R-1", "Containerfile", "example")), ref, container)
+    (old,) = _occurrences(context, first.id)
+    _store_advisory(context, ADVISORY)
+    reaudited = _distro_row("R-1", "Containerfile", distribution) | {"title": "re-audited"}
+    again = record(context, report(reaudited), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        reviews = [
+            i for i in uow.review_items.list_for_finding(old) if i.reason == "rebaseline_mapping"
+        ]
+        admitted = [uow.findings.get(f) for f in _occurrences(context, again.id)]
+    assert bool(reviews) is held
+    if not held:
+        [own] = admitted
+        assert own.id != old and own.distribution == "example-b"
+
+
+@pytest.mark.parametrize("decision", [AttestationDecision.CONFIRM, AttestationDecision.REJECT])
+def test_a_held_row_whose_advisory_named_its_ecosystem_settles_as_that_exposure(
+    context: Any, ref: UUID, decision: AttestationDecision
+) -> None:
+    """F is filed by its path (H states no ecosystem and no purl, and its advisory isn't kept).
+    Once the advisory is kept naming the module in npm, a re-audit of H is that npm exposure,
+    held as F's move. Settling reads H as its audit was recorded, so it is still the exposure:
+    confirmed, F takes it; rejected, it is its own finding, never F's path identity."""
+    container = AssessmentKind.CONTAINER
+    row = _widget("H-1", "package.json")
+    row["dependency"].pop("ecosystem")
+    first = record(context, report(row), ref, container)
+    (old,) = _occurrences(context, first.id)
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+    again = record(context, report(row | {"title": "re-audited"}), ref, container)
+    assert _occurrences(context, again.id) == set()  # held for its review
+
+    _answer(context, _review_of(context, old), old, decision)
+    [bound] = _rows(context, again)
+    assert bound is not None and (bound == old) is (decision is AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = uow.findings.get(bound)
+    assert (found.fingerprint_algo, found.advisory_id) == ("exposure-v1", advisory_id)

@@ -707,7 +707,18 @@ class FindingIntake:
         elif package is not None and package.id is not None and finding.package_id is None:
             # a later filing states what the first didn't: its package (no backfill)
             assert finding.id is not None
-            uow.findings.record_package(finding.id, package.id, distribution)
+            if not uow.findings.record_package(finding.id, package.id, distribution):
+                finding = uow.findings.get(finding.id)  # another filing recorded it first
+        if (
+            exposure is not None
+            and exposure.distribution is not None
+            and finding.distribution not in (None, exposure.distribution)
+        ):
+            # one distribution's package is never another's (contracts#214), however two
+            # concurrent filings of a package-less finding raced to record theirs
+            raise ConflictError(
+                f"{candidate.label}: finding {finding.id} is another distribution's package; retry"
+            )
         assert finding.id is not None
         occurrence = uow.occurrences.find(finding.id, assessment_id)
         if occurrence is None:

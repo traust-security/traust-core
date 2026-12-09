@@ -5,8 +5,8 @@ repository is one finding, whichever records first."""
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING
-from uuid import UUID
 
 from traust_core.v1.models.artifacts import AssessmentArtifact, ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.dependencies import Advisory, Ecosystem, package_name
@@ -14,7 +14,7 @@ from traust_core.v1.models.findings import ExposureKey, FindingCandidate
 from traust_core.v1.models.purl import Purl
 
 if TYPE_CHECKING:
-    from traust_core.v1.services.exposure import StoredAdvisories
+    from traust_core.v1.services.exposure import KeptAdvisory, StoredAdvisories
 
 
 def stored_name(ecosystem: str, module: str) -> str:
@@ -75,7 +75,7 @@ def with_exposures(
     candidates: Sequence[FindingCandidate],
     advisories: StoredAdvisories | None,
     *,
-    stated_only: bool = False,
+    as_of: datetime | None = None,
 ) -> list[FindingCandidate]:
     """A report or vuln-scan finding whose `dependency` names a stored advisory and its module
     is identified as the dependency finding an impact analysis files for it. An omitted
@@ -85,9 +85,9 @@ def with_exposures(
     Recording and the settling of held moves both call this, so a candidate has one identity
     in either. `candidates` are the document's findings, in row order: each is identified by
     its own row's dependency, never by another row sharing its label. A distro package's key
-    names the distribution its purl states. `stated_only` takes the ecosystem only from what
-    the row states (its ecosystem, else its purl's), never from the advisory's links: the
-    identity a held row had, whatever links a feed has added since."""
+    names the distribution its purl states. `as_of` reads the store as it was then (the
+    identity a held row had when its audit was recorded): advisories and their links are
+    append-only (contracts 0012), so what the store kept then is exact."""
     if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
         # a report's and a vuln-scan's findings state `dependency` (traust-contracts#190)
         return list(candidates)
@@ -95,7 +95,7 @@ def with_exposures(
     if all(e.dependency is None for e in rows):
         return list(candidates)
     out = []
-    settled: dict[tuple[UUID, str], str | None] = {}  # one read per advisory and module
+    kept: dict[tuple[str, str], KeptAdvisory | None] = {}  # one read per advisory and module
     for entry, candidate in zip(rows, candidates, strict=True):
         if str(entry.id) != str(candidate.label):
             raise ValueError(f"candidate {candidate.label} is not row {entry.id}'s")
@@ -103,16 +103,22 @@ def with_exposures(
         if dependency is None or candidate.exposure is not None or not dependency.module:
             out.append(candidate)
             continue
-        canonical = advisories.canonical(dependency.advisory)
+        asked = (dependency.advisory, dependency.module)
+        if asked not in kept:
+            kept[asked] = advisories.kept(*asked)
+        advisory = kept[asked]
+        canonical = (
+            None
+            if advisory is None
+            else advisory.canonical
+            if as_of is None
+            else advisory.canonical_as_of(as_of)
+        )
         ecosystem = str(dependency.ecosystem) if dependency.ecosystem else None
-        if ecosystem is None and stated_only:
-            ecosystem = purl_ecosystem(candidate)
-        elif ecosystem is None and canonical is not None and canonical.id is not None:
+        if ecosystem is None and canonical is not None and advisory is not None:
             # the advisory's ecosystem stands, so intake refuses a purl contradicting it
-            asked = (canonical.id, dependency.module)
-            if asked not in settled:
-                settled[asked] = advisories.ecosystem_of(*asked)
-            ecosystem = settled[asked] or purl_ecosystem(candidate)
+            linked = advisory.ecosystem_as_of(as_of) if as_of is not None else advisory.ecosystem
+            ecosystem = linked or purl_ecosystem(candidate)
         if canonical is None or ecosystem is None:
             out.append(candidate)
             continue

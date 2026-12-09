@@ -3724,11 +3724,6 @@ class StoredAdvisories:
                 return found
             return uow.advisories.get(found.alias_of_id)
 
-    def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
-        """The one ecosystem in which the stored advisory names `module`; None when it names
-        the module in none or in more than one, so an ecosystem is never guessed."""
-        return _one_ecosystem(e for e, _ in self._links(advisory_id, module))
-
     def kept(self, identifier: str, module: str) -> KeptAdvisory | None:
         """What the store keeps under `identifier` for `module`, to read it as of a time (D31);
         None when it keeps no such advisory."""
@@ -3765,6 +3760,12 @@ class KeptAdvisory:
     named_at: datetime
     canonical: Advisory
     links: tuple[tuple[str, datetime], ...]
+
+    @property
+    def ecosystem(self) -> str | None:
+        """The one ecosystem its links name the module in; None for none or several, so an
+        ecosystem is never guessed."""
+        return _one_ecosystem(e for e, _ in self.links)
 
     def canonical_as_of(self, at: datetime) -> Advisory | None:
         return self.canonical if self.named_at <= at else None

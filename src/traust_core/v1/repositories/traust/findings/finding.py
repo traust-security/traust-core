@@ -105,9 +105,9 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         """Write the fold's state, effective severity, decided, validity and score onto the row."""
         ...
 
-    def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> None:
+    def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> bool:
         """Fill in the package a later filing states (contracts 0011): only a row filed against
-        no package; `updated_at` stamped, as no trigger does."""
+        no package; `updated_at` stamped, as no trigger does. Whether it filled it in."""
         ...
 
 
@@ -115,14 +115,14 @@ class SqlFindingRepository(SqlMutableRepository[Finding]):
     spec = FINDING
     record = Finding
 
-    def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> None:
+    def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> bool:
         c = self.table.c
         stmt = (
             sa.update(self.table)
             .where(c.id == finding_id, c.package_id.is_(None))
             .values(package_id=package_id, distribution=distribution, updated_at=db_now())
         )
-        self._execute(f"record package of finding {finding_id}", stmt)
+        return bool(self._execute(f"record package of finding {finding_id}", stmt).rowcount)
 
     def _values(self, record: Finding) -> dict[str, Any]:
         return super()._values(record) | {name: getattr(record, name) for name in _PACKAGE_FACTS}

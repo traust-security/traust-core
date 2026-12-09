@@ -230,8 +230,9 @@ class LedgerService:
             dumped = decision.model_dump(mode="json")
             if dumped.get("challenged_cvss_vector") is None:  # unchallenged bytes never move
                 dumped.pop("challenged_cvss_vector", None)
-            if decision.from_fingerprint is not None:  # a move's, proved with it (no view shows it)
-                dumped |= {k: getattr(decision, k) for k in MOVE_FIELDS}
+            for field in MOVE_FIELDS:  # a decision recording no move: its bytes never move
+                if dumped.get(field) is None:
+                    dumped.pop(field, None)
             payload = canonical_event_bytes(dumped)
             event = self._uow.events.add(
                 Event(layer_id=layer.id, decision_id=decision.id, seq=size, event_payload=payload)

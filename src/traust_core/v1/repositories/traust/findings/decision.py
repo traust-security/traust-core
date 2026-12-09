@@ -13,7 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from traust_core.v1.errors import RepositoryError
 from traust_core.v1.models.common import RecordBudget
-from traust_core.v1.models.findings import MOVE_FIELDS, Decision, validity_spellings
+from traust_core.v1.models.findings import Decision, validity_spellings
 from traust_core.v1.models.vocabulary import ActorKind, DecisionReason, Severity, Validity
 from traust_core.v1.repositories.tables import (
     TRAUST,
@@ -122,7 +122,6 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
             "folded_proven",
             "folded_unverified",
             "folded_policy_version",
-            *MOVE_FIELDS,
         ):
             values[column] = getattr(record, column)
         return values

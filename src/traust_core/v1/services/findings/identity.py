@@ -18,6 +18,7 @@ from traust_core.v1.models.findings import (
     Label,
 )
 from traust_core.v1.models.integrity import Fingerprint, FingerprintInput, FingerprintLocation
+from traust_core.v1.models.purl import Purl
 from traust_core.v1.models.vocabulary import AliasMatchedBy
 
 ALGO_VERSION = "v3"
@@ -247,8 +248,20 @@ def moved(move: IdentityMove) -> MoveKey:
 
 
 def _kin(view: FindingView, candidate: FindingCandidate) -> bool:
-    """A fork's finding and an import's are never one moved identity."""
-    return view.finding.fork == candidate.fork
+    """A fork's finding and an import's are never one moved identity, nor one distribution's
+    package and another's (D33): a move keeps the distribution its finding is scored by."""
+    if view.finding.fork != candidate.fork:
+        return False
+    theirs, ours = view.finding.distribution, _distribution(candidate)
+    return theirs is None or ours is None or theirs == ours
+
+
+def _distribution(candidate: FindingCandidate) -> str | None:
+    if candidate.exposure is not None:
+        return candidate.exposure.distribution
+    stated = candidate.package
+    purl = Purl.try_parse(stated.purl) if stated is not None and stated.purl else None
+    return purl.distribution if purl is not None else None
 
 
 def _view_paths(view: FindingView) -> frozenset[str]:

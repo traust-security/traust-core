@@ -614,10 +614,10 @@ def test_a_nuget_purl_in_another_case_is_the_same_package(
 
 
 def test_many_rows_of_one_advisory_ask_the_store_once_per_module(context: Any) -> None:
-    """Identifying a report's dependency rows asks the advisory store for an ecosystem only for
-    a row that states none, once per advisory and module however many rows name it."""
+    """Identifying a report's dependency rows reads the advisory store once per advisory and
+    module however many rows name it, whether or not they state an ecosystem."""
     from traust_core.v1.models.findings import FindingCandidate
-    from traust_core.v1.services.exposure import StoredAdvisories
+    from traust_core.v1.services.exposure import KeptAdvisory, StoredAdvisories
     from traust_core.v1.services.findings.exposures import with_exposures
 
     advisory_id = _store_advisory(context, ADVISORY)
@@ -628,17 +628,17 @@ def test_many_rows_of_one_advisory_ask_the_store_once_per_module(context: Any) -
         row["dependency"].pop("ecosystem")
         rows.append(row)
     doc = report(*rows)
-    asked: list[tuple[UUID, str]] = []
+    asked: list[tuple[str, str]] = []
 
     class Counted(StoredAdvisories):
-        def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
-            asked.append((advisory_id, module))
-            return super().ecosystem_of(advisory_id, module)
+        def kept(self, identifier: str, module: str) -> KeptAdvisory | None:
+            asked.append((identifier, module))
+            return super().kept(identifier, module)
 
     candidates = FindingCandidate.of_report(doc.findings, uuid4())
     found = with_exposures(doc, candidates, Counted(SqlTraustUnitOfWork(context.database)))
     assert all(c.exposure is not None for c in found)
-    assert asked == [(advisory_id, "example-widget")]
+    assert asked == [(ADVISORY, "example-widget")]
 
 
 def test_a_nuget_filing_keeps_the_identity_its_report_spelling_gave_it(
@@ -765,3 +765,43 @@ def test_a_fork_rows_stamp_may_be_the_recipe_without_its_marker(context: Any, re
     assert [(s.algo, s.value) for s in intake.stamps(forked)] == [("v3", marked), ("v3", plain)]
     assert [(s.algo, s.value) for s in intake.stamps(imported)] == [("v3", plain)]
     assert intake.fingerprint(forked).value == marked
+
+
+def test_a_filing_that_loses_a_race_for_a_package_less_finding_is_refused(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two concurrent filings of a finding filed before its package was recorded, for two
+    distributions: the one whose fill finds the package already recorded by the other is
+    refused, so its row never lands on another distribution's package (it retries)."""
+    from traust_core.v1.errors import ConflictError
+    from traust_core.v1.repositories.traust.findings.finding import SqlFindingRepository
+
+    _store_advisory(context, ADVISORY)
+    (legacy,) = _filed(context, ref, _distro("R-1", "Containerfile"))
+    package_id = legacy.package_id
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update().where(table.c.id == legacy.id).values(package_id=None)
+        )
+        uow.commit()
+    fill = SqlFindingRepository.record_package
+
+    def raced(repo: Any, finding_id: UUID, package: UUID, distribution: str | None) -> bool:
+        # the other distribution's filing commits between this one's read and its fill
+        table = repo.table
+        repo._connection.execute(
+            table.update()
+            .where(table.c.id == finding_id)
+            .values(package_id=package_id, distribution="example-b")
+        )
+        return fill(repo, finding_id, package, distribution)
+
+    monkeypatch.setattr(SqlFindingRepository, "record_package", raced)
+    entry = _distro("R-1", "Containerfile", purl="pkg:rpm/example/example-lib@1.0-1")
+    with pytest.raises(ConflictError, match="another distribution's package"):
+        _filed(context, ref, entry)
+    monkeypatch.undo()
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.findings.get(legacy.id).package_id is None  # the refused filing wrote nothing
+        assert len(uow.occurrences.list_for_finding(legacy.id)) == 1

@@ -513,8 +513,9 @@ known one is refused, whatever the stored advisory settles (contracts `0011` rec
 only with its package). A held rebaseline move is the exact row (`move_key`: label and
 identity), so another row sharing its label is still admitted. The review is opened before the
 audit is written, so settling finds the audits recorded since; a held row is identified as it
-was held, from what it states (`with_exposures(stated_only=True)`), never from links added
-since. A settled move is recorded by Core's own `baseline_rewrite` decision
+was held, by the store as of its audit (`with_exposures(as_of=...)`), never by links added
+since. The ladder never proposes a fork as an import's move, nor one distribution's package as
+another's. A settled move is recorded by Core's own `baseline_rewrite` decision
 (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`, `from_fingerprint`,
 `to_fingerprint_algo`, `to_fingerprint`; its `statement_key` covers them and its time), beside
 the person's decision, so a finding keeps every fingerprint it has had. A producer's stamp on a fork row may be the

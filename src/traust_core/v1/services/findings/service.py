@@ -574,8 +574,8 @@ class FindingService:
         """Every row still held under this review, oldest audit first, in row order, with the
         move it proposes. Holding opens the review before it records its audit, so only audits
         recorded since the review opened can hold under it; an audit that already reports the
-        finding holds nothing. A row is identified as it was held: from what it states, never
-        from links a feed added since (`stated_only`)."""
+        finding holds nothing. A row is identified as it was held: by the store as of its audit,
+        never by links a feed added since (`with_exposures(as_of=...)`)."""
         repository_id = self.intake.get(item.finding_id).repository_id
         assert item.created_at is not None
         with self._uow as uow:
@@ -601,7 +601,8 @@ class FindingService:
             assert assessment.id is not None
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
             stated = REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id)
-            candidates = with_exposures(doc, stated, self._advisories, stated_only=True)
+            # as the row was held: the store as of its audit (links added since never count)
+            candidates = with_exposures(doc, stated, self._advisories, as_of=assessment.created_at)
             proposed = {
                 moved(m): m
                 for m in self.intake.moves(previous, candidates)
