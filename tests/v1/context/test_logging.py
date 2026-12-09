@@ -265,6 +265,21 @@ def test_logging_refuses_a_symlink_file(tmp_path: Path) -> None:
     assert target.read_text() == "untouched"
 
 
+def test_logging_names_an_unwritable_directory_not_a_symlink(tmp_path: Path) -> None:
+    # EACCES must report permission, not the symlink banner that sent real
+    # debugging down the wrong path (an 0700 dir owned by another uid).
+    directory = tmp_path / "not-yours"
+    directory.mkdir(mode=0o500)
+    file = directory / "traust.log"
+    try:
+        Context(Config(home=tmp_path, logging=LoggingConfig(file=file))).configure_logging()
+    except ConfigError as error:
+        assert "is not writable" in str(error)
+        assert "symlink" not in str(error)
+    else:  # a root-running test process bypasses mode bits — skip, not lie
+        pytest.skip("test process cannot be denied by mode bits")
+
+
 def test_text_format_escapes_structured_fields(tmp_path: Path) -> None:
     file = tmp_path / "structured.log"
     Context(
