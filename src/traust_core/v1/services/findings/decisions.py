@@ -294,7 +294,10 @@ class FindingDecisions:
     def _line(self, decision: Decision) -> str | None:
         ref_id = decision.repository_ref_id
         if decision.assessment_id is not None:
-            ref_id = self._log.get(decision.assessment_id).repository_ref_id
+            judged = self._log.get(decision.assessment_id)
+            if judged.baseline_assessment_id is not None:
+                judged = self._log.get(judged.baseline_assessment_id)
+            ref_id = judged.repository_ref_id
         return None if ref_id is None else self._inventory.get_ref(ref_id).name
 
     def get(self, decision_id: UUID) -> Decision:

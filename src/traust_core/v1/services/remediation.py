@@ -1792,11 +1792,13 @@ class VerificationService:
             )
 
         staged = None
+        audited: list[RepositoryRef] = []
         if not recorded():
             if run_order_id is not None:
                 self._findings.decisions.require_order_ledger()
             if provenance.artifact is None:
                 staged = self._publisher.stage(doc)
+            audited = self._fixed_work_refs(list(verdicts), meta.original_commit, ref)
         said: defaultdict[tuple[Any, ...], list[UUID]] = defaultdict(list)
         for finding_id, f in verdicts.items():
             propagation = f.cross_repo.propagation if f.cross_repo else None
@@ -1832,7 +1834,7 @@ class VerificationService:
                         assessor=VERIFY_ASSESSOR,
                         assessor_version=meta.harness_version,
                         baseline_assessment_id=self._audit_of(
-                            list(verdicts), meta.original_commit, ref
+                            list(verdicts), meta.original_commit, ref, audited
                         ),
                         occurred_at=provenance.occurred_at,
                     ),
@@ -1872,33 +1874,65 @@ class VerificationService:
                 return verification
         raise IntegrityError(f"verification assessment {assessment_id} lacks its recorded result")
 
-    def _audit_of(
+    def _fixed_work_refs(
         self, finding_ids: Sequence[UUID], original_commit: str, patched: RepositoryRef
+    ) -> list[RepositoryRef]:
+        """The commits of the work items whose fix the report verified: opened on its original
+        commit, their recorded fix branch and commit its patched ref and commit."""
+        if patched.name is None:
+            return []
+        wanted = set(finding_ids)
+        items = [
+            i
+            for i in self._remediation.items_of(patched.repository_id)
+            if wanted & set(i.finding_ids)
+            and i.fix_branch == patched.name
+            and i.fix_commit
+            and patched.sha.startswith(i.fix_commit)
+        ]
+        return [
+            r
+            for r in self._inventory.list_refs_by_ids({i.repository_ref_id for i in items})
+            if r.sha == original_commit
+        ]
+
+    def _audit_of(
+        self,
+        finding_ids: Sequence[UUID],
+        original_commit: str,
+        patched: RepositoryRef,
+        audited: Sequence[RepositoryRef] = (),
     ) -> UUID | None:
-        """The original audit on the verified line, never another line at the same SHA."""
+        """The original audit on the line of the work item the report verified, else on the
+        verified line; never another line at the same SHA."""
         runs = self._log.list_by_ids(
             {o.assessment_id for o in self._findings.occurrences(finding_ids=finding_ids)}
         )
         refs = {
             r.id: r for r in self._inventory.list_refs_by_ids({a.repository_ref_id for a in runs})
         }
-        audits = [
-            a
-            for a in runs
-            if refs[a.repository_ref_id].sha == original_commit
-            and (
-                a.repository_ref_id == patched.id
-                or (patched.name is not None and refs[a.repository_ref_id].name == patched.name)
-            )
-        ]
-        if not audits:
-            log.warning(
-                "no recorded run of %s on line %s reported the verified findings",
-                original_commit,
-                patched.name,
-            )
-            return None
-        return max(audits, key=lambda a: a.occurred_at).id
+
+        def on_line(ref: RepositoryRef, line: RepositoryRef) -> bool:
+            return ref.id == line.id or (line.name is not None and ref.name == line.name)
+
+        for lines in (audited, [patched]):
+            audits = [
+                a
+                for a in runs
+                if refs[a.repository_ref_id].sha == original_commit
+                and any(on_line(refs[a.repository_ref_id], line) for line in lines)
+            ]
+            found = {refs[a.repository_ref_id].name or a.repository_ref_id for a in audits}
+            if len(found) == 1:
+                return max(audits, key=lambda a: a.occurred_at).id
+            if found:
+                log.warning("the verified work items' audits of %s span lines", original_commit)
+        log.warning(
+            "no recorded run of %s on line %s reported the verified findings",
+            original_commit,
+            patched.name,
+        )
+        return None
 
     def list(self, filter: VerificationFilter, page: PageRequest) -> Page[Verification]:
         """The repository's verifications oldest first, optionally those of one work item."""

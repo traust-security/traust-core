@@ -20,6 +20,8 @@ from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.services.test_exposure_advisories import GRPC, FakeLookup
 from tests.v1.services.test_recording_authority import HUMAN, LEASE, OWNER
+from tests.v1.services.test_remediation import provenance as remediation_provenance
+from tests.v1.services.test_remediation import report as remediation_report
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context.config import RecordingConfig
 from traust_core.v1.errors import (
@@ -32,7 +34,7 @@ from traust_core.v1.errors import (
 )
 from traust_core.v1.models.artifacts import VerificationArtifact
 from traust_core.v1.models.common import ArtifactRef, PageRequest, Provenance
-from traust_core.v1.models.findings import Finding
+from traust_core.v1.models.findings import Finding, RecordDecision
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import Repository, RepositoryRef
 from traust_core.v1.models.operations import OrderRequest, RunOrder, WorkerId
@@ -949,6 +951,132 @@ def test_without_a_recorded_audit_a_verdict_resolves_the_patched_line(
 ) -> None:
     world = World(engine)
     service.record(report(world, {world.ids[0]: "resolved"}), provenance())
+    assert context.services().findings.get(world.ids[0]).is_open()
+
+
+def fixed_on_branch(remediation: RemediationService, world: World, ref: RepositoryRef) -> WorkItem:
+    """A work item opened on `ref` whose recorded fix is the patched commit on the fix branch."""
+    item = remediation.open(world.ids, ref.id)  # type: ignore[arg-type]
+    remediation.record_progress(item.work_item_id, RemediationStatus("forked"))
+    remediation.record(
+        remediation_report(
+            world.ids, fork__fix_branch=world.patched.name, fork__fix_commit=world.patched.sha
+        ),
+        remediation_provenance(),
+    )
+    return item
+
+
+def baseline_of(engine: Engine, verification_id: UUID) -> UUID | None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        return uow.assessments.get(verification_id).baseline_assessment_id
+
+
+def test_a_fix_verified_on_its_fix_branch_resolves_the_audited_line(
+    service: VerificationService,
+    remediation: RemediationService,
+    context: Context,
+    engine: Engine,
+) -> None:
+    world = World(engine)
+    audited(engine, world, world.base)
+    fixed_on_branch(remediation, world, world.base)
+    got = service.record(report(world, {world.ids[0]: "resolved"}), provenance())
+    assert got.repository_ref_id == world.patched.id
+    with SqlTraustUnitOfWork(engine) as uow:
+        audit = uow.assessments.get(baseline_of(engine, got.verification_id))
+    assert (audit.kind, audit.repository_ref_id) == ("secure-code", world.base.id)
+    (verdict,) = [d for d in decisions(engine, world.ids[0]) if d.resolution == "resolved"]
+    assert verdict.fixed_repository_ref_id == world.patched.id
+    findings = context.services().findings
+    assert not findings.get(world.ids[0]).is_open()
+    assert not findings.on_ref(world.base.id)[0].is_open()
+
+
+def test_a_fix_verified_for_a_sibling_line_leaves_the_default_line_open(
+    service: VerificationService,
+    remediation: RemediationService,
+    context: Context,
+    engine: Engine,
+) -> None:
+    world = World(engine)
+    with SqlTraustUnitOfWork(engine) as uow:
+        release = Seed(uow).repository_ref(world.repo, name="release-1", sha=BASE_SHA)
+        uow.commit()
+    audited(engine, world, world.base)
+    audited(engine, world, release)
+    fixed_on_branch(remediation, world, release)
+    got = service.record(report(world, {world.ids[0]: "resolved"}), provenance())
+    with SqlTraustUnitOfWork(engine) as uow:
+        audit = uow.assessments.get(baseline_of(engine, got.verification_id))
+    assert audit.repository_ref_id == release.id
+    findings = context.services().findings
+    assert not findings.on_ref(release.id)[0].is_open()
+    assert findings.on_ref(world.base.id)[0].is_open()
+    assert findings.get(world.ids[0]).is_open()
+
+
+def test_a_person_judges_a_branch_verified_fix_on_the_line_reads_place_it(
+    service: VerificationService,
+    remediation: RemediationService,
+    context: Context,
+    engine: Engine,
+) -> None:
+    world = World(engine)
+    audited(engine, world, world.base)
+    fixed_on_branch(remediation, world, world.base)
+    service.record(report(world, {world.ids[0]: "resolved"}), provenance())
+    findings = context.services().findings
+    assert not findings.on_ref(world.base.id)[0].is_open()
+    assert findings.on_ref(world.patched.id)[0].is_open()
+
+    def reopen(ref: RepositoryRef) -> RecordDecision:
+        return RecordDecision(
+            finding_id=world.ids[0],
+            resolution="open",
+            repository_ref_id=ref.id,
+            rationale="the owning team's ticket SEC-7 says the fix is incomplete",
+        )
+
+    with pytest.raises(ValidationError, match="cannot override resolution"):
+        findings.decisions.decide(reopen(world.base), HUMAN)
+    findings.decisions.decide(reopen(world.patched), HUMAN)
+    assert not findings.on_ref(world.base.id)[0].is_open()
+
+
+def test_a_fix_branch_work_item_without_a_recorded_audit_resolves_only_the_patched_line(
+    service: VerificationService,
+    remediation: RemediationService,
+    context: Context,
+    engine: Engine,
+) -> None:
+    world = World(engine)
+    fixed_on_branch(remediation, world, world.base)
+    got = service.record(report(world, {world.ids[0]: "resolved"}), provenance())
+    assert baseline_of(engine, got.verification_id) is None
+    findings = context.services().findings
+    assert findings.get(world.ids[0]).is_open()
+    assert not findings.on_ref(world.patched.id)[0].is_open()
+
+
+def test_a_work_item_with_another_fix_commit_never_lends_its_line(
+    service: VerificationService,
+    remediation: RemediationService,
+    context: Context,
+    engine: Engine,
+) -> None:
+    world = World(engine)
+    audited(engine, world, world.base)
+    item = remediation.open(world.ids, world.base.id)  # type: ignore[arg-type]
+    remediation.record_progress(item.work_item_id, RemediationStatus("forked"))
+    remediation.record(
+        remediation_report(
+            world.ids, fork__fix_branch=world.patched.name, fork__fix_commit="d" * 40
+        ),
+        remediation_provenance(),
+    )
+    got = service.record(report(world, {world.ids[0]: "resolved"}), provenance())
+    assert baseline_of(engine, got.verification_id) is None
     assert context.services().findings.get(world.ids[0]).is_open()
 
 
