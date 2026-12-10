@@ -524,8 +524,11 @@ def test_an_interrupted_enrollment_leaves_no_stamp_table(tmp_path: Path) -> None
     import sqlite3
 
     try:
-        with pytest.raises(sqlite3.OperationalError):
+        # the stamping's own failure, never the lookup of a table its rollback removed
+        with pytest.raises(sqlite3.OperationalError, match="syntax error") as failed:
             _ = Context(Config(home=tmp_path)).database
+        assert any("could not be read back" in note for note in failed.value.__notes__)
+        assert "no such table" in str(failed.value.__cause__)  # the lookup, chained behind it
     finally:
         data_migrations.contracts.stamp_table_statements = real_statements  # type: ignore[method-assign]
 
@@ -610,3 +613,112 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
     ]
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
+
+
+def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
+    tmp_path: Path,
+) -> None:
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with engine.begin() as connection:  # the store before 0009, not even the channel
+        drop_since_artifact_role(connection)
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+    engine.dispose()
+    context = Context(Config(home=tmp_path))
+
+    pending = context.pending_db_upgrades()
+
+    assert [upgrade.name for upgrade in pending] == [
+        "0009_artifact_role",
+        "0010_artifact_role_report",
+        "0011_finding_package",
+        "0012_advisory_append_only",
+        "0013_decision_rebaseline_move",
+    ]
+    assert pending[0].destructive  # the reason is visible before the apply refuses
+    assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
+    probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
+    assert not probe.has_table("db_upgrade")  # planning wrote nothing
+
+
+def test_the_data_channel_applies_only_after_the_db_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from traust_contracts.v1.migrations import Upgrade
+
+    engine = Context(Config(home=tmp_path)).database
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "DELETE FROM core_upgrade WHERE name = ?", ("0005_artifact_role_backfill",)
+        )
+    engine.dispose()
+    context = Context(Config(home=tmp_path))
+    pending = [Upgrade("0099_later", "e" * 64, ("SELECT 1;",))]
+    monkeypatch.setattr(contracts, "pending_db_upgrades", lambda dbapi, dialect: pending)
+    with pytest.raises(ConfigError, match="0099_later"):
+        context.apply_data_migrations()
+    assert [entry.name for entry in context.pending_data_migrations()] == [
+        "0005_artifact_role_backfill"
+    ]
+
+    monkeypatch.setattr(contracts, "pending_db_upgrades", lambda dbapi, dialect: [])
+    applied = context.apply_data_migrations()
+
+    assert [entry.name for entry in applied] == ["0005_artifact_role_backfill"]
+    assert context.pending_data_migrations() == []
+
+
+def test_the_data_channel_refuses_a_store_not_yet_on_the_db_channel(tmp_path: Path) -> None:
+    engine = Context(Config(home=tmp_path)).database  # every sentinel carried, nothing stamped
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE db_upgrade")
+        connection.exec_driver_sql(
+            "DELETE FROM core_upgrade WHERE name = '0005_artifact_role_backfill'"
+        )
+    engine.dispose()
+    context = Context(Config(home=tmp_path))
+    assert context.pending_db_upgrades() == []  # nothing left to run, yet not enrolled
+
+    with pytest.raises(ConfigError, match="apply_db_upgrades"):
+        context.apply_data_migrations()
+    assert [entry.name for entry in context.pending_data_migrations()] == [
+        "0005_artifact_role_backfill"
+    ]  # refused before any entry ran
+
+
+def test_concurrent_first_opens_bootstrap_a_local_store_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # readyz runs in the threadpool, so two first probes open the store at once
+    import threading
+    import time
+
+    from traust_core.v1 import data_migrations
+
+    ran: list[str] = []
+
+    def slow_backfill(engine: sa.Engine, cvss: object) -> None:
+        ran.append("ran")
+        time.sleep(0.2)
+
+    entry = data_migrations.DataMigration("0099_slow_backfill", slow_backfill)
+    monkeypatch.setattr(data_migrations, "ENTRIES", (*data_migrations.ENTRIES, entry))
+    context = Context(Config(home=tmp_path))
+    start = threading.Barrier(2)
+    failures: list[BaseException] = []
+
+    def probe() -> None:
+        start.wait()
+        try:
+            _ = context.database
+        except Exception as error:
+            failures.append(error)
+
+    probes = [threading.Thread(target=probe) for _ in range(2)]
+    for thread in probes:
+        thread.start()
+    for thread in probes:
+        thread.join()
+
+    assert failures == []
+    assert ran == ["ran"]
+    assert context.pending_data_migrations() == []

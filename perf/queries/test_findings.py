@@ -17,9 +17,11 @@ from traust_core.v1.models.findings import (
     Decision,
     Finding,
     FindingExternalRef,
+    FindingSort,
     RecordDecision,
     Restatement,
     ReviewFilter,
+    SortDirection,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal, Role
 from traust_core.v1.models.vocabulary import (
@@ -684,3 +686,23 @@ def test_the_advisories_findings_name_are_read_from_the_advisory_index(
     """The daily document refresh's estate-wide read (`refresh_advisory_documents`)."""
     (linked,) = explained(lambda uow: uow.findings.linked_advisory_ids())
     fast(linked, "idx_finding_advisory", 100)
+
+
+@pytest.mark.parametrize("column", [FindingSort.SEVERITY, FindingSort.CVSS])
+@pytest.mark.parametrize(
+    "cuts",
+    [{}, {"states": ("open",), "severities": ("critical", "high")}],
+    ids=["uncut", "dashboard"],
+)
+def test_the_estate_top_n_window_at_volume(
+    explained: Profile, column: FindingSort, cuts: dict[str, tuple[str, ...]]
+) -> None:
+    # no repository set: the whole estate's top 10, the dashboard card's shape and the uncut one
+    def window(unit: SqlTraustUnitOfWork) -> None:
+        ids = unit.findings.window_ids_for_repositories(
+            None, column, SortDirection.DESC, 10, **cuts
+        )
+        assert len(ids) == 10
+
+    (statement,) = explained(window)
+    assert statement.execution_ms < 100, statement.plan

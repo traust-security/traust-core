@@ -303,7 +303,7 @@ def lift_append_only_guards(connection: Any, *tables: str) -> None:
 def drop_since_artifact_role(connection: Any) -> None:
     """A SQLite store back to its shape before contracts 0009 (the artifact role): every later
     script's shape goes first (0013's rebaseline move, 0012's advisory guards, 0011's finding
-    package), then the role."""
+    package, 0010's role triggers), then the role."""
     lift_append_only_guards(connection, "advisory", "advisory_package")
     for statement in (
         "ALTER TABLE decision DROP COLUMN to_fingerprint",
@@ -314,6 +314,9 @@ def drop_since_artifact_role(connection: Any) -> None:
         "ALTER TABLE finding DROP COLUMN fork",
         "ALTER TABLE finding DROP COLUMN distribution",
         "ALTER TABLE finding DROP COLUMN package_id",
+        "DROP TRIGGER artifact_role_report_insert",
+        "DROP TRIGGER artifact_role_report_update",
+        "DROP TRIGGER artifact_reject_rowid_update",
         "ALTER TABLE artifact DROP COLUMN role",
     ):
         connection.exec_driver_sql(statement)
