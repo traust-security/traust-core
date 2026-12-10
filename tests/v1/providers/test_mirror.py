@@ -330,12 +330,14 @@ def test_history_since_an_anchor_is_reachable_from_the_workspace(tmp_path: Path)
     provider(cache).release(workspace)
 
 
-def test_a_second_checkout_of_a_moved_head_fetches_only_the_delta(tmp_path: Path) -> None:
+def test_a_second_checkout_of_a_moved_head_fetches_only_the_delta(
+    tmp_path: Path, worktrees: Path
+) -> None:
     forge = Forge(tmp_path)
     head = forge.commit("big.bin", os.urandom(200_000))
     cache = cache_for(tmp_path, forge)
     p = provider(cache)
-    p.checkout(CheckoutRequest(repo=REPO, ref=head))
+    first = p.checkout(CheckoutRequest(repo=REPO, ref=head)).data
     seeded = object_bytes(mirror(cache))
     moved = forge.commit("tiny.txt", b"a small change\n")
     workspace = p.checkout(CheckoutRequest(repo=REPO, ref=moved)).data
@@ -344,6 +346,8 @@ def test_a_second_checkout_of_a_moved_head_fetches_only_the_delta(tmp_path: Path
     assert seeded > 100_000
     assert object_bytes(mirror(cache)) - seeded < 8_000
     p.release(workspace)
+    p.release(first)
+    assert leftovers(worktrees) == set()
 
 
 def test_a_negative_idle_window_is_refused_not_a_full_clear(tmp_path: Path) -> None:
