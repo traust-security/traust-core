@@ -507,3 +507,27 @@ def test_a_store_carrying_0013s_columns_without_one_of_its_guards_is_refused(
                 conn.exec_driver_sql("DROP TRIGGER decision_reject_delete ON traust.decision")
         with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
             data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_whose_decision_update_guard_is_older_than_0013_is_refused(
+    backend: str, tmp_path: Path
+) -> None:
+    # 0013 recreates the update guard to cover the move columns: 0007's guard of the same name
+    # (or, on PostgreSQL, one made replica-only) leaves moves editable, so 0013 isn't proved
+    from tests.v1.conftest import _guard_as_of
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        with engine.begin() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("DROP TRIGGER decision_reject_update")
+                conn.exec_driver_sql(
+                    _guard_as_of("0007_decision_challenged_cvss_vector", "decision_reject_update")
+                )
+            else:
+                conn.exec_driver_sql(
+                    "ALTER TABLE traust.decision ENABLE REPLICA TRIGGER decision_reject_mutation"
+                )
+        with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
+            data_migrations.plan_channel(engine)

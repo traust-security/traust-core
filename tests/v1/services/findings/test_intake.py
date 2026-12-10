@@ -788,3 +788,18 @@ def test_registering_a_known_fingerprint_with_other_package_facts_is_a_conflict(
     for other in ({"distribution": "vendor-b"}, {"fork": True}, {"package_id": None}):
         with pytest.raises(ConflictError, match="different record"):
             intake(engine).record(finding.model_copy(update=other))
+
+
+def test_resolving_a_large_reports_rows_is_linear_in_what_they_name() -> None:
+    """Thousands of rows each naming one finding resolve without comparing every pair of
+    identities: bindings, replays and a finding's report row read a whole document."""
+    import time
+    from uuid import uuid4
+
+    from traust_core.v1.services.findings.intake import _Named, _resolved
+
+    rows = [_Named(("v3", f"fp-{n}"), uuid4(), frozenset()) for n in range(20000)]
+    started = time.perf_counter()
+    resolved = _resolved(rows)
+    assert time.perf_counter() - started < 1.0
+    assert resolved == [frozenset({row.owner}) for row in rows]

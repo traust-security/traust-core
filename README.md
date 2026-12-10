@@ -521,7 +521,8 @@ another's. Settling moves the finding through each held audit's identity in turn
 first, back onto one it left too, and an exposure identity links its own advisory. A settled
 move is recorded by Core's own `baseline_rewrite` decision
 (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`, `from_fingerprint`,
-`to_fingerprint_algo`, `to_fingerprint`; its `statement_key` covers them and its time), beside
+`to_fingerprint_algo`, `to_fingerprint`; its `statement_key` covers them, its time and its
+rationale, which names the held audit the step is for), beside
 the person's decision, so a stored report's rows still bind the finding under every
 fingerprint it has had. Intake never files under a recorded `from`: a new filing there is a
 new finding. A producer's stamp on a fork row may be the

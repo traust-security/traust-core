@@ -853,9 +853,17 @@ class FindingIntake:
         keys, _ = self._fingerprints(repo, candidates, "the re-audit")
         return keys
 
-    def rebaseline(self, moves: Sequence[IdentityMove], review_item_id: UUID) -> list[Finding]:
+    def rebaseline(
+        self,
+        moves: Sequence[IdentityMove],
+        review_item_id: UUID,
+        *,
+        assessment_id: UUID | None = None,
+    ) -> list[Finding]:
         """Move a finding onto the identity a re-audit gives it: same id, so its occurrences and
-        decisions follow; a person accepting its `rebaseline_mapping` review attests the move."""
+        decisions follow; a person accepting its `rebaseline_mapping` review attests the move.
+        `assessment_id`: the held audit the move is for, which the move's rationale names, so
+        two steps of one settlement over the same pair of identities are two moves."""
         if not moves:
             raise ValidationError("rebaseline needs a move")
         with self._uow as uow:
@@ -910,7 +918,8 @@ class FindingIntake:
                 key,
                 at=answer.occurred_at,
                 repository_ref_id=answer.repository_ref_id,
-                why=f"rebaseline accepted by decision {answer.id}",
+                why=f"rebaseline accepted by decision {answer.id}"
+                + (f" for assessment {assessment_id}" if assessment_id is not None else ""),
             )
             self._prove(uow, [(recorded, finding.repository_id)])
             uow.commit()
@@ -1007,17 +1016,23 @@ def _resolved(rows: Sequence[_Named]) -> list[frozenset[UUID]]:
     """Each row's findings: one identity per finding, since a finding held one identity when
     the report admitted it. An identity naming one finding has it, so an identity naming it
     among others names it no more; one still naming more binds its current owner when it
-    can, else all it names (none bound)."""
+    can, else all it names (none bound). Linear in what the rows name."""
     named = {row.key: set(row.named) for row in rows}
     owners = {row.key: row.owner for row in rows}
-    settled: set[tuple[str, str]] = set()
-    while pending := [k for k, found in named.items() if len(found) == 1 and k not in settled]:
-        for key in pending:
-            settled.add(key)
-            (finding,) = named[key]
-            for other, found in named.items():
-                if other != key and len(found) > 1:  # never empties one: it keeps its own
-                    found.discard(finding)
+    among: dict[UUID, list[tuple[str, str]]] = {}  # a finding: the identities naming it and more
+    for key, found in named.items():
+        if len(found) > 1:
+            for finding in found:
+                among.setdefault(finding, []).append(key)
+    pending = [key for key, found in named.items() if len(found) == 1]
+    while pending:
+        (finding,) = named[pending.pop()]
+        for other in among.pop(finding, ()):
+            found = named[other]
+            if len(found) > 1:  # never empties one: it keeps its own
+                found.discard(finding)
+                if len(found) == 1:
+                    pending.append(other)
     bound = {
         key: frozenset({owner}) if len(found) > 1 and (owner := owners[key]) in found else found
         for key, found in named.items()

@@ -1046,6 +1046,8 @@ def statement_key(decision: Decision) -> StatementKey:
         judged |= {k: getattr(decision, k) for k in MOVE_FIELDS}
     if decision.actor in (REAPPLIER, REBASELINER):  # each is its own transition, at its time
         judged["occurred_at"] = decision.occurred_at.astimezone(UTC).isoformat("T", "milliseconds")
+    if decision.actor == REBASELINER:  # and for its audit, which its rationale names
+        judged["rationale"] = decision.rationale
     if decision.reason == DecisionReason.BASELINE_REWRITE:
         judged["artifact_id"] = str(decision.artifact_id) if decision.artifact_id else None
         judged["ticket"] = decision.ticket

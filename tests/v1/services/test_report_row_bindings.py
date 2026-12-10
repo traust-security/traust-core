@@ -5,6 +5,7 @@ settled; a settled move keeps every fingerprint the finding had (its recorded `f
 
 from __future__ import annotations
 
+import itertools
 from typing import Any
 from uuid import UUID
 
@@ -636,6 +637,32 @@ def test_held_audits_moving_a_finding_away_and_back_leave_it_on_the_newest(
     a = (moves[0].to_fingerprint_algo, moves[0].to_fingerprint)
     assert (moved.fingerprint_algo, moved.fingerprint) == a
     assert all(_rows(context, audit) == [old] for audit in (first, *audits))
+
+
+def test_held_audits_crossing_one_pair_of_identities_twice_record_every_step(
+    context: Any, ref: UUID
+) -> None:
+    """Four re-audits hold one finding at A, B, A, then B. Each step's record names its own
+    audit, so the second A-to-B step is a move of its own and the history ends where the
+    finding does."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    at_a = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    at_b = held | {"locations": [{"path": "package.json"}, {"path": "api/package.json"}]}
+    for n, row in enumerate((at_a, at_b, at_a, at_b)):
+        record(context, report(row | {"title": f"re-audit {n}"}), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        moved = uow.findings.get(old)
+        moves = uow.decisions.list_moves([old])
+    assert len(moves) == 4 and len({m.rationale for m in moves}) == 4
+    last = (moves[-1].to_fingerprint_algo, moves[-1].to_fingerprint)
+    assert (moved.fingerprint_algo, moved.fingerprint) == last
+    steps = [(m.from_fingerprint, m.to_fingerprint) for m in moves]
+    assert all(a[1] == b[0] for a, b in itertools.pairwise(steps))
 
 
 def test_settled_moves_through_two_advisories_link_the_newest(context: Any, ref: UUID) -> None:

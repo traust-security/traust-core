@@ -427,6 +427,34 @@ def _triggers(postgres: Sequence[tuple[str, str]], sqlite: Sequence[tuple[str, s
     return carries
 
 
+def _guarding(table: str, triggers: tuple[str, str], column: str) -> _Sentinel:
+    """A script's recreated guard (PostgreSQL's trigger, SQLite's), proved by its definition
+    naming `column`: the older guard of the same name doesn't (and, on PostgreSQL, firing for
+    ordinary sessions)."""
+    postgres_trigger, sqlite_trigger = triggers
+
+    def carries(inspector: sa.Inspector, postgres_store: bool) -> bool:
+        with inspector.bind.connect() as connection:
+            if postgres_store:
+                found = connection.exec_driver_sql(
+                    "SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t "
+                    "JOIN pg_class c ON c.oid = t.tgrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'traust' AND c.relname = %(table)s "
+                    "AND t.tgname = %(name)s AND t.tgenabled IN ('O', 'A')",
+                    {"table": table, "name": postgres_trigger},
+                ).scalar()
+            else:
+                found = connection.exec_driver_sql(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                    "AND tbl_name = ? AND name = ?",
+                    (table, sqlite_trigger),
+                ).scalar()
+        return found is not None and column in str(found)
+
+    return carries
+
+
 @dataclass(frozen=True, slots=True)
 class _Every:
     """A script that adds columns and guards: proved by all of them. A store carrying some
@@ -490,6 +518,11 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
         "0013_decision_rebaseline_move",
         _every(
             _column("decision", "from_fingerprint"),
+            _guarding(
+                "decision",
+                ("decision_reject_mutation", "decision_reject_update"),
+                "to_fingerprint",
+            ),
             _triggers(
                 [("decision", "decision_reject_delete")],
                 [

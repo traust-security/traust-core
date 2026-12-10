@@ -556,8 +556,8 @@ class FindingService:
                 # through each held audit's identity in turn, oldest first, back to one it left
                 # too: the finding ends on the newest, and every earlier one is a recorded
                 # `from` its report still binds (a step onto the identity it holds moves none)
-                for *_, move in held:
-                    self.intake.rebaseline([move], review_item_id)
+                for assessment_id, _, move in held:
+                    self.intake.rebaseline([move], review_item_id, assessment_id=assessment_id)
             # each audit's held rows settle in one intake, in row order, as recording admits
             # rows: candidates of one finding share what each row states (its score)
             by_audit: dict[UUID, list[FindingCandidate]] = {}
