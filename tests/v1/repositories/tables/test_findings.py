@@ -623,8 +623,10 @@ def test_rebaseline_moves_are_the_baseline_rewrites_recording_from_and_to(seed: 
         to_fingerprint="fp-d",
         **move,
     )
-    found = seed.uow.decisions.list_moves()
+    found = seed.uow.decisions.list_moves([finding.id, other.id])
     assert [d.id for d in found] == [first.id, second.id]
+    assert [d.id for d in seed.uow.decisions.list_moves([other.id])] == [second.id]
+    assert seed.uow.decisions.list_moves([]) == []
     assert (found[0].from_fingerprint, found[0].to_fingerprint) == ("fp-a", "fp-b")
     assert seed.uow.decisions.get(second.id) == second
 

@@ -37,7 +37,7 @@ import contextlib
 import hashlib
 import inspect
 import logging
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -398,24 +398,35 @@ def _object(table: str, constraint: str, triggers: tuple[str, ...]) -> _Sentinel
     return carries
 
 
-def _trigger(table: str, postgres_name: str, sqlite_name: str) -> _Sentinel:
-    def carries(inspector: sa.Inspector, postgres: bool) -> bool:
+def _triggers(postgres: Sequence[tuple[str, str]], sqlite: Sequence[tuple[str, str]]) -> _Sentinel:
+    """Every one of a script's guards, by (table, trigger), each on its own table (and enabled
+    on PostgreSQL): one name alone would stamp a script the runner never finished."""
+
+    def carries(inspector: sa.Inspector, postgres_store: bool) -> bool:
         with inspector.bind.connect() as connection:
-            if postgres:
-                found = connection.exec_driver_sql(
-                    "SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
-                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                    "WHERE n.nspname = 'traust' AND c.relname = %s AND t.tgname = %s",
-                    (table, postgres_name),
+            if postgres_store:
+                found = {
+                    (table, name)
+                    for table, name in connection.exec_driver_sql(
+                        "SELECT c.relname, t.tgname FROM pg_trigger t "
+                        "JOIN pg_class c ON c.oid = t.tgrelid "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = 'traust' AND t.tgenabled <> 'D'"
+                    )
+                }
+                return set(postgres) <= found
+            found = {
+                (table, name)
+                for name, table in connection.exec_driver_sql(
+                    "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'"
                 )
-            else:
-                found = connection.exec_driver_sql(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?",
-                    (sqlite_name,),
-                )
-            return bool(found.fetchone())
+            }
+            return set(sqlite) <= found
 
     return carries
+
+
+_ADVISORY_GUARDS = ("advisory", "advisory_package")
 
 
 _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
@@ -443,7 +454,18 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
     ("0011_finding_package", _column("finding", "package_id")),
     (
         "0012_advisory_append_only",
-        _trigger("advisory", "advisory_reject_mutation", "advisory_reject_update"),
+        _triggers(
+            [
+                (t, f"{t}_reject_{guard}")
+                for t in _ADVISORY_GUARDS
+                for guard in ("mutation", "truncate")
+            ],
+            [
+                (t, f"{t}_reject_{guard}")
+                for t in _ADVISORY_GUARDS
+                for guard in ("replace", "rowid_replace", "nonpositive_rowid", "update", "delete")
+            ],
+        ),
     ),
     ("0013_decision_rebaseline_move", _column("decision", "from_fingerprint")),
 )

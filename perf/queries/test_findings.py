@@ -636,10 +636,11 @@ def test_retained_claim_candidate_query_at_volume(explained: Profile) -> None:
 
 
 def test_rebaseline_moves_query_at_volume(explained: Profile) -> None:
-    """Every intake reads the recorded moves once (`_claimed_identities`), as it reads claims."""
+    """A document read takes its admitted findings' recorded moves once (`row_candidates`)."""
 
     def lookup(unit: SqlTraustUnitOfWork) -> None:
-        assert unit.decisions.list_moves() == []
+        finding_id = _decision(unit).finding_id
+        assert unit.decisions.list_moves([finding_id]) == []
 
     (statement,) = explained(lookup)
     assert statement.execution_ms < 100, statement.plan

@@ -767,3 +767,22 @@ def test_concurrent_first_opens_bootstrap_a_local_store_once(
     assert failures == []
     assert ran == ["ran"]
     assert context.pending_data_migrations() == []
+
+
+def test_a_pre_channel_store_missing_one_advisory_link_guard_is_never_stamped_0012(
+    tmp_path: Path,
+) -> None:
+    # 0012 is proved by every guard it installs, the package links' as well as the advisories'
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TRIGGER advisory_package_reject_delete")
+        connection.exec_driver_sql("DROP TABLE db_upgrade")  # the shape before the channel
+    engine.dispose()
+
+    verified, remainder = Context(Config(home=tmp_path)).channel_plan()
+
+    assert [u.name for u in verified][-1] == "0011_finding_package"
+    assert [u.name for u in remainder] == [
+        "0012_advisory_append_only",
+        "0013_decision_rebaseline_move",
+    ]

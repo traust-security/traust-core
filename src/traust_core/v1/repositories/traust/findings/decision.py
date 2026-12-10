@@ -92,8 +92,9 @@ class DecisionRepository(RecordRepository[Decision], Protocol):
 
     def list_finding_ids_with_claims(self) -> list[UUID]: ...
 
-    def list_moves(self) -> list[Decision]:
-        """Every settled rebaseline's move (a `baseline_rewrite` recording from and to)."""
+    def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
+        """These findings' recorded moves (a `baseline_rewrite` recording from and to), oldest
+        first, in bounded batches."""
         ...
 
     def list_finding_ids_with_validity(self, validity: Validity) -> list[UUID]:
@@ -275,14 +276,23 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
         )
         return list(self._execute("findings with retained claims", stmt).scalars())
 
-    def list_moves(self) -> list[Decision]:
+    def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
         c = self.table.c
-        stmt = (
-            sa.select(self.table)
-            .where(c.reason == DecisionReason.BASELINE_REWRITE, c.from_fingerprint.is_not(None))
-            .order_by(c.created_at, c.id)
-        )
-        return [self._to_record(row) for row in self._execute("rebaseline moves", stmt).mappings()]
+        found: list[Decision] = []
+        for batch in self._batches(finding_ids):
+            stmt = (
+                sa.select(self.table)
+                .where(
+                    c.finding_id.in_(batch),
+                    c.reason == DecisionReason.BASELINE_REWRITE,
+                    c.from_fingerprint.is_not(None),
+                )
+                .order_by(c.created_at, c.id)
+            )
+            found += [
+                self._to_record(r) for r in self._execute("rebaseline moves", stmt).mappings()
+            ]
+        return sorted(found, key=lambda d: (d.created_at, str(d.id)))
 
     def list_finding_ids_for_review(self) -> list[UUID]:
         c = self.table.c

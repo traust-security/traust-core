@@ -139,7 +139,9 @@ class FindingIntake:
             )
             if previous is not None:
                 fields = {"id", "created_at", "updated_at"}
-                if previous.model_dump(exclude=fields) != finding.model_dump(exclude=fields):
+                # every column, the package facts no serialized form carries included
+                stored = {k: v for k, v in dict(previous).items() if k not in fields}
+                if stored != {k: v for k, v in dict(finding).items() if k not in fields}:
                     raise ConflictError("finding fingerprint already identifies a different record")
                 return previous
             saved = uow.findings.add(finding)
@@ -374,13 +376,18 @@ class FindingIntake:
             assert repository.id is not None
             repository_id = repository.id
             identities, _ = self._claimed_identities(uow, repository_id)
-            moved = self._moved_from(uow, repository_id)
+            moved = self._moved_from(uow, admitted)
+            prior = self._inventory.prior_urls(repository_id)
 
             def admitted_by(candidate: FindingCandidate) -> frozenset[UUID]:
-                key = self._fingerprint(repository, self._validate(candidate), "intake binding")
+                checked = self._validate(candidate)
+                key = self._fingerprint(repository, checked, "intake binding", prior=prior)
                 match = self._match(uow, repository_id, (key.algo, key.value), identities)
-                named = {match.id} if match is not None and match.id is not None else set()
-                return frozenset((named | moved.get((key.algo, key.value), set())) & admitted)
+                if match is not None and match.id in admitted:
+                    return frozenset({match.id})  # its current owner first
+                # else what a recorded move left it, under the URL it may have had then
+                keys = {key, *(self._identity_key(url, checked) for url in prior)}
+                return frozenset(f for k in keys for f in moved.get((k.algo, k.value), ()))
 
             reported = (
                 FindingCandidate.of_scan(doc.findings, repository_id)
@@ -440,23 +447,17 @@ class FindingIntake:
         return identities, immutable_occurrences
 
     @staticmethod
-    def _moved_from(uow: TraustUnitOfWork, repository_id: UUID) -> dict[tuple[str, str], set[UUID]]:
-        """Each identity a repository's findings were moved from (Core's `baseline_rewrite`
-        records, contracts 0013) and the findings that left it: what a stored report's rows
-        still name. Intake never files under one: a new filing is a new finding (owner
-        2026-12-09)."""
-        moves = uow.decisions.list_moves()
-        mine = {
-            f.id
-            for f in uow.findings.list_by_ids({m.finding_id for m in moves})
-            if f.repository_id == repository_id
-        }
+    def _moved_from(
+        uow: TraustUnitOfWork, finding_ids: Collection[UUID]
+    ) -> dict[tuple[str, str], set[UUID]]:
+        """Each identity these findings were moved from (Core's `baseline_rewrite` records,
+        contracts 0013): what a stored report's rows still name. Intake never files under one:
+        a new filing is a new finding (owner 2026-12-09)."""
         left: dict[tuple[str, str], set[UUID]] = {}
-        for move in moves:
-            if move.finding_id in mine:
-                assert move.from_fingerprint_algo is not None and move.from_fingerprint is not None
-                key = (move.from_fingerprint_algo, move.from_fingerprint)
-                left.setdefault(key, set()).add(move.finding_id)
+        for move in uow.decisions.list_moves(finding_ids):
+            assert move.from_fingerprint_algo is not None and move.from_fingerprint is not None
+            key = (move.from_fingerprint_algo, move.from_fingerprint)
+            left.setdefault(key, set()).add(move.finding_id)
         return left
 
     @staticmethod
@@ -876,7 +877,9 @@ class FindingIntake:
                     f"review item {review_item_id} attests one move of finding {item.finding_id}"
                 )
             (move,) = moves
-            finding = uow.findings.get(move.finding_id)
+            # locked: a concurrent mover's update lands first, and this one records what it
+            # actually replaced
+            finding = uow.findings.get_for_update(move.finding_id)
             key = (move.fingerprint_algo, move.fingerprint)
             if (finding.fingerprint_algo, finding.fingerprint) == key:
                 return [finding]

@@ -778,3 +778,30 @@ def test_the_first_reports_row_binds_the_re_keyed_finding_through_its_from(
         first, services.assessment.report(first.id), advisories=services.findings._advisories
     )
     assert rows == [legacy.id]
+
+
+def test_one_report_claiming_a_legacy_finding_and_filing_a_bare_row_binds_each(
+    context: Any, ref: UUID
+) -> None:
+    """One report claims the legacy finding for the vendor's distribution and files a row with
+    no package URL, now its own finding under the identity the claimed one left: each row binds
+    its own finding (the current owner of an identity before what a move left there)."""
+    first, legacy, _ = _claimed_legacy(context, ref)
+    both = record(
+        context,
+        report(
+            _distro("C-2", "example") | {"title": "claimed again"},
+            _distro("B-2", None) | {"title": "no package URL"},
+        ),
+        ref,
+        AssessmentKind.CONTAINER,
+    )
+    services = context.services()
+    claimed, bare = services.findings.intake.row_findings(
+        both, services.assessment.report(both.id), advisories=services.findings._advisories
+    )
+    assert claimed == legacy.id and bare is not None and bare != legacy.id
+    first_rows = services.findings.intake.row_findings(
+        first, services.assessment.report(first.id), advisories=services.findings._advisories
+    )
+    assert first_rows == [legacy.id]

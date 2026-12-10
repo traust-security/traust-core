@@ -2131,7 +2131,10 @@ class ExposureService:
             installed_version=version,
             # what a tool stated, never made up: the report's identity of the package (D33)
             purl=next((m.purl for m in members if m.purl), None),
-            fork=True if first.fork is True else None,
+            # a fork's group is the fork; else an explicit "not a fork" any tool stated is kept
+            fork=True
+            if first.fork is True
+            else (False if any(m.fork is False for m in members) else None),
             vulnerable_range=(statement.vulnerable_range or None) if statement else None,
             fixed_version=statement.fixed_in(version) if statement else None,
         )
@@ -2177,6 +2180,25 @@ class ExposureService:
                 govulncheck_trace=tuple(observed.govulncheck_trace or ()) if observed else (),
                 finding_id=found.analysis.finding_id if found else None,
                 rationale=rationale,
+            )
+
+        def eliminated(
+            found: _Recorded, classification: ImpactClassification, rationale: str
+        ) -> MatchAdjudication:
+            # an impact analysis reads the imported package of no distribution: it never
+            # eliminates a fork's match or one distribution's build (D28, D33, D7)
+            if first.fork is True or first.distribution is not None:
+                whose = "fork" if first.fork is True else f"distribution {first.distribution}"
+                return finding(
+                    f"{rationale}; but that is the imported package's analysis, never this "
+                    f"{whose}'s: no elimination",
+                    gap=ImpactState.UNDETERMINED,
+                    found=found,
+                    classification=None if first.fork is True else classification,
+                    evidence=DependencyEvidenceLevel.MANIFEST,
+                )
+            return self._not_affected(
+                dependency, aliases, scanners, found, classification, rationale
             )
 
         if record is None:
@@ -2247,10 +2269,7 @@ class ExposureService:
                 None,
             )
             if absent is not None and answer.state == ImpactState.NOT_IMPORTED:
-                return self._not_affected(
-                    dependency,
-                    aliases,
-                    scanners,
+                return eliminated(
                     absent,
                     ImpactClassification.NOT_IMPORTED,
                     f"impact analysis {absent.analysis.artifact_id}: {first.module} is not in "
@@ -2305,10 +2324,7 @@ class ExposureService:
                     evidence=DependencyEvidenceLevel.MANIFEST,
                     conflict=conflict,
                 )
-            return self._not_affected(
-                dependency,
-                aliases,
-                scanners,
+            return eliminated(
                 found,
                 ImpactClassification.VERSION_NOT_IN_RANGE,
                 f"impact analysis {found.analysis.artifact_id}: {first.module} {version} is "

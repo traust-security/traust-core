@@ -587,3 +587,57 @@ def test_a_held_row_whose_advisory_named_its_ecosystem_settles_as_that_exposure(
     with SqlTraustUnitOfWork(context.database) as uow:
         found = uow.findings.get(bound)
     assert (found.fingerprint_algo, found.advisory_id) == ("exposure-v1", advisory_id)
+
+
+def test_two_held_audits_moving_one_finding_each_keep_their_rows(context: Any, ref: UUID) -> None:
+    """Two re-audits hold one finding under one review, each at another identity. Confirming
+    moves the finding through each in turn, so both audits' rows still bind it, and the newest
+    identity is the one it ends on."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    paths = [{"path": "package.json"}, {"path": "web/package.json"}]
+    one = record(context, report(held | {"locations": paths}), ref, container)
+    other = [{"path": "package.json"}, {"path": "api/package.json"}]
+    two = record(context, report(held | {"locations": other}), ref, container)
+    assert _rows(context, one) == [None] and _rows(context, two) == [None]
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    assert _rows(context, first) == _rows(context, one) == _rows(context, two) == [old]
+    with SqlTraustUnitOfWork(context.database) as uow:
+        moves = [d for d in uow.decisions.list_for_finding(old) if d.from_fingerprint]
+    assert len(moves) == 2
+
+
+def test_a_row_moved_from_after_its_repositorys_url_changed_still_binds(
+    context: Any, ref: UUID
+) -> None:
+    """A finding stamped under the repository's vacated URL is moved by a rebaseline at the new
+    one: the first report's row names the old URL's identity, the recorded `from`."""
+    from traust_core.v1.models.inventory import GoneReason, Repository, RepositoryDisposition
+
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repo = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
+        uow.repositories.update(repo.model_copy(update={"url": f"{repo.url}-relocated"}))
+        uow.repositories.get_or_add(
+            Repository(
+                url=repo.url,
+                public=True,
+                upstream_id=repo.id,
+                disposition=RepositoryDisposition.REPO_UNREACHABLE,
+                disposition_reason=GoneReason.GONE,
+                disposition_evidence="url corrected",
+            )
+        )
+        uow.commit()
+    moved = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    again = record(context, report(moved), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    assert _rows(context, again) == [old]
+    assert _rows(context, first) == [old]

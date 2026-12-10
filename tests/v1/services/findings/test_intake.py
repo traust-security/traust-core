@@ -762,3 +762,29 @@ def test_the_restamp_never_joins_the_callers_open_transaction(
         assert mid is None  # not joined: the restamp waits for the commit
         uow.commit()
     assert _stamp(engine, finding_id) == ("open", "high")
+
+
+def test_registering_a_known_fingerprint_with_other_package_facts_is_a_conflict(
+    engine: Engine, target: Target
+) -> None:
+    """`record` returns the finding a fingerprint already names only when every stored column
+    agrees, the package facts no view serializes included."""
+    from traust_core.v1.errors import ConflictError
+    from traust_core.v1.models.findings import Finding
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        package = Seed(uow).package(ecosystem="rpm", name="example-lib")
+        uow.commit()
+    finding = Finding(
+        repository_id=target.repository.id,
+        fingerprint_algo="v3",
+        fingerprint="fp-registered",
+        title="example-lib is vulnerable",
+        package_id=package.id,
+        distribution="vendor-a",
+    )
+    saved = intake(engine).record(finding)
+    assert intake(engine).record(finding).id == saved.id
+    for other in ({"distribution": "vendor-b"}, {"fork": True}, {"package_id": None}):
+        with pytest.raises(ConflictError, match="different record"):
+            intake(engine).record(finding.model_copy(update=other))

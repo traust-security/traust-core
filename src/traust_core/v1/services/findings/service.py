@@ -552,8 +552,14 @@ class FindingService:
                 raise ConflictError(f"review item {review_item_id} is still pending")
             held = self._held(item)
             accepted = item.status == ReviewItemStatus.ACCEPTED
-            if held and accepted:
-                self.intake.rebaseline([held[-1][2]], review_item_id)
+            if accepted:
+                # through each held audit's identity in turn, oldest first: the finding ends on
+                # the newest, and every earlier one is a recorded `from` its report still binds
+                moved: set[tuple[str, str]] = set()
+                for *_, move in held:
+                    if (step := (move.fingerprint_algo, move.fingerprint)) not in moved:
+                        moved.add(step)
+                        self.intake.rebaseline([move], review_item_id)
             # each audit's held rows settle in one intake, in row order, as recording admits
             # rows: candidates of one finding share what each row states (its score)
             by_audit: dict[UUID, list[FindingCandidate]] = {}

@@ -643,3 +643,23 @@ def test_matches_group_by_distribution_and_fork_citing_every_tool_and_location(
 def test_a_bare_advisory_names_no_package_url() -> None:
     """A match is only what its scanner states: none states a package URL, none is made."""
     assert match().purl is None and match().distribution is None and match().fork is None
+
+
+@pytest.mark.parametrize("fork", [True, False, None])
+def test_an_import_s_recorded_elimination_never_clears_a_fork(
+    engine: Engine, tmp_path: Path, fork: bool | None
+) -> None:
+    """An impact analysis reads the imported package: its out-of-range verdict eliminates the
+    import's match, never a fork's (D28, D7). A tool's explicit "not a fork" is kept on the
+    dependency block, never read as unstated."""
+    service, head = scanned(engine, tmp_path, FIXED)
+    record(service, head, "4.17.21")
+    [result] = service.adjudicate(
+        head, [match("4.17.21").model_copy(update={"fork": fork})]
+    ).results
+    assert result.dependency.fork is fork
+    if fork is True:
+        assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
+        assert result.dependency.classification is None  # a fork is never not_imported
+    else:
+        assert result.outcome is MatchOutcome.NOT_AFFECTED
