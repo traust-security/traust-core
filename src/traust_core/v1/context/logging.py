@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -56,7 +57,13 @@ def _private_descriptor(path: Path, *, create: bool) -> int | None:
     except OSError as error:
         if descriptor is not None:
             os.close(descriptor)
-        raise ConfigError(f"logging file {path} must not be a symlink") from error
+        # O_NOFOLLOW rejects a symlink with ELOOP; every other errno (an
+        # unwritable directory reports EACCES) must name its real cause —
+        # a permission failure mislabeled as a symlink sent stage debugging
+        # down the wrong path.
+        if error.errno == errno.ELOOP:
+            raise ConfigError(f"logging file {path} must not be a symlink") from error
+        raise ConfigError(f"logging file {path} is not writable: {error.strerror}") from error
     finally:
         os.close(directory)
 

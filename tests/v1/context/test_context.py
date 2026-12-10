@@ -11,6 +11,14 @@ from traust_core.v1.context.config import DatabaseConfig
 from traust_core.v1.errors import ConfigError
 from traust_core.v1.repositories import ObjectKey
 
+# A store from before 0009 carries neither the role column nor 0010's triggers on it.
+_BEFORE_ROLE = (
+    "DROP TRIGGER artifact_role_report_insert",
+    "DROP TRIGGER artifact_role_report_update",
+    "DROP TRIGGER artifact_reject_rowid_update",
+    "ALTER TABLE artifact DROP COLUMN role",
+)
+
 
 def _write(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "traust.yaml"
@@ -250,7 +258,8 @@ def test_a_populated_pre_role_store_is_brought_on_by_a_local_open(tmp_path: Path
         late = seed.artifact(audit, kind="report", digest="sha256:pre-b", uri="file:///pre-b")
         uow.commit()
     with engine.begin() as connection:  # the shape before 0009: no role, no channel stamps
-        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        for statement in _BEFORE_ROLE:
+            connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
         connection.exec_driver_sql("DELETE FROM core_upgrade")
     engine.dispose()
@@ -509,7 +518,8 @@ def test_an_interrupted_enrollment_leaves_no_stamp_table(tmp_path: Path) -> None
         seed.artifact(audit, kind="report", digest="sha256:int-b", uri="file:///int-b")
         uow.commit()
     with engine.begin() as connection:  # the shape before 0009
-        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        for statement in _BEFORE_ROLE:
+            connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
         connection.exec_driver_sql("DELETE FROM core_upgrade")
     engine.dispose()
@@ -560,7 +570,8 @@ def test_an_empty_stamp_table_left_by_a_crash_is_not_read_as_enrolled(
         seed.artifact(audit, kind="report", digest="sha256:crash-b", uri="file:///crash-b")
         uow.commit()
     with engine.begin() as connection:  # the wreck: no 0009, empty bookkeeping, nothing stamped
-        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        for statement in _BEFORE_ROLE:
+            connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DELETE FROM core_upgrade")
         connection.exec_driver_sql("DELETE FROM db_upgrade")
     engine.dispose()
@@ -591,7 +602,8 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
         seed.artifact(audit, kind="report", digest="sha256:des-b", uri="file:///des-b")
         uow.commit()
     with engine.begin() as connection:  # the store before 0009, not even the channel
-        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        for statement in _BEFORE_ROLE:
+            connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
         connection.exec_driver_sql("DELETE FROM core_upgrade")
     engine.dispose()
@@ -603,7 +615,7 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
     assert "role" not in {c["name"] for c in probe.get_columns("artifact")}
 
     applied = context.apply_db_upgrades(allow_destructive=True)
-    assert [upgrade.name for upgrade in applied][-1] == "0009_artifact_role"
+    assert [upgrade.name for upgrade in applied][-1] == "0010_artifact_role_report"
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
 
@@ -613,14 +625,18 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
 ) -> None:
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:  # the store before 0009, not even the channel
-        connection.exec_driver_sql("ALTER TABLE artifact DROP COLUMN role")
+        for statement in _BEFORE_ROLE:
+            connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
     engine.dispose()
     context = Context(Config(home=tmp_path))
 
     pending = context.pending_db_upgrades()
 
-    assert [upgrade.name for upgrade in pending] == ["0009_artifact_role"]
+    assert [upgrade.name for upgrade in pending] == [
+        "0009_artifact_role",
+        "0010_artifact_role_report",
+    ]
     assert pending[0].destructive  # the reason is visible before the apply refuses
     assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
     probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
