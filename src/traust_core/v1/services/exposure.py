@@ -3818,7 +3818,8 @@ def _check_legacy(entry: dict[str, object]) -> None:
         acquired_at=stored.acquired_at,
         publisher=stored.publisher,
     )
-    if again is None or (stored.score is not None and again.score != stored.score):
+    # `score_of` always computes a score, so a stored statement always carried one
+    if again is None or again.score != stored.score:
         raise ValidationError(
             "not an advisory CVSS build (a vendor statement's vector, version and score disagree)"
         )

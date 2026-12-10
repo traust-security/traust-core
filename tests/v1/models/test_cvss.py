@@ -599,10 +599,11 @@ def test_a_malformed_stored_red_hat_statement_refuses_the_build_named_or_not() -
         {"score": "5.0"},  # a score its vector doesn't compute (9.8)
         {"vector": "CVSS:3.1/AV:N/AC:L"},  # a vector no calculator scores
         {"version": "3.0"},  # a version its vector disagrees with
+        {"score": None},  # no score, which a stored statement always carried
     ],
 )
 def test_a_stored_red_hat_statement_that_isnt_a_trustworthy_score_refuses_the_build(
-    change: dict[str, str],
+    change: dict[str, str | None],
 ) -> None:
     advisory = "00000000-0000-4000-8000-000000000001"
     body = json.loads(_legacy_build(advisory))
