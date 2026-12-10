@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -13,7 +15,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from pydantic import JsonValue, StrictBool, StrictInt, StrictStr
 from pydantic import ValidationError as ModelValidationError
@@ -30,6 +31,8 @@ from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.config_matrix import YamlLoader
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner, ProcessTimeout
 
+log = logging.getLogger(__name__)
+
 # The bundled scanner Python uses the process locale, not PYTHONUTF8.
 OPENGREP_ENV = {
     "LC_ALL": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8",
@@ -37,12 +40,34 @@ OPENGREP_ENV = {
 }
 
 
-def run_opengrep(runner: ProcessRunner, argv: Sequence[str], **kwargs: Any) -> ProcessResult:
+def run_opengrep(
+    runner: ProcessRunner,
+    argv: Sequence[str],
+    *,
+    check: bool = True,
+    timeout_seconds: float | None = None,
+    max_output_bytes: int | None = None,
+) -> ProcessResult:
     """Run opengrep with a temp dir of its own, removed when the run returns: opengrep leaves
     a semgrep-*.rules file in its temp dir on every validate, test and scan."""
-    with tempfile.TemporaryDirectory(prefix="opengrep-run-", ignore_cleanup_errors=True) as tmp:
-        env = {**OPENGREP_ENV, "TMPDIR": tmp, "TEMP": tmp, "TMP": tmp}
-        return runner.run(argv, env=env, **kwargs)
+    try:
+        scratch = tempfile.mkdtemp(prefix="opengrep-run-")
+    except OSError as e:
+        raise ServiceError(
+            f"opengrep failed to run: no temp dir: {e}", operation="process.run"
+        ) from e
+    try:
+        return runner.run(
+            argv,
+            env={**OPENGREP_ENV, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch},
+            check=check,
+            timeout_seconds=timeout_seconds,
+            max_output_bytes=max_output_bytes,
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+        if os.path.lexists(scratch):
+            log.warning("opengrep temp dir could not be removed: %s", scratch)
 
 
 _OUTPUT_LIMIT = 4 << 20
