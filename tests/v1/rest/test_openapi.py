@@ -113,10 +113,9 @@ def test_a_finding_dependency_types_its_ecosystem_and_gap_as_named_enums(
 
     schemas = client.get("/openapi.json").json()["components"]["schemas"]
     properties = schemas["FindingDependency"]["properties"]
-    for name, enum in (("ecosystem", "Ecosystem"), ("gap", "BelowRangeVerdict")):
+    for name, enum in (("ecosystem", "Ecosystem"), ("gap", "DependencyGap")):
         assert {"$ref": f"#/components/schemas/{enum}"} in properties[name]["anyOf"], name
         assert {"type": "null"} in properties[name]["anyOf"], name
     assert schemas["Ecosystem"]["enum"] == list(contracts.enum_values("ecosystem"))
-    assert schemas["BelowRangeVerdict"]["enum"] == list(
-        contracts.enum_values("below-range-verdict")
-    )
+    # only the verdicts a row can state: never a settled `applicable` or `not_applicable`
+    assert schemas["DependencyGap"]["enum"] == ["undetermined"]

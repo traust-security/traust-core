@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from functools import cache
-from typing import Any, Literal, NamedTuple, NewType, Self
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NewType, Self
 from uuid import UUID
 
 import pydantic
@@ -1722,6 +1722,20 @@ class SkillInput(Model):
     prepared_at: datetime
 
 
+def _dependency_gap() -> type[StrEnum]:
+    """The below-range verdicts the report contract admits as a dependency's `gap`: its own
+    named enum, so the spec offers exactly the values a row can state."""
+    block = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
+    admitted = block["properties"]["gap"]["enum"]
+    return StrEnum("DependencyGap", {v.name: v.value for v in BelowRangeVerdict if v in admitted})
+
+
+if TYPE_CHECKING:
+    DependencyGap = StrEnum
+else:
+    DependencyGap = _dependency_gap()
+
+
 class FindingDependency(Model):
     """A report or scan row's `finding.dependency` block as its document states it."""
 
@@ -1736,17 +1750,9 @@ class FindingDependency(Model):
     classification: ImpactClassification | None = None
     impact_artifact: str | None = None
     # a filed match whose impact row would eliminate it: why it stands (contracts gap)
-    gap: BelowRangeVerdict | None = None
+    gap: DependencyGap | None = None
     # forked or vendored code kept in the repository, not an imported package (contracts#215)
     fork: StrictBool | None = None
-
-    @pydantic.field_validator("gap")
-    @classmethod
-    def _undetermined(cls, value: BelowRangeVerdict | None) -> BelowRangeVerdict | None:
-        # the report schema's gap admits only `undetermined`, the verdict a review leaves open
-        if value is not None and value != BelowRangeVerdict.UNDETERMINED:
-            raise ValueError(f"gap is 'undetermined' when stated, not {value.value!r}")
-        return value
 
 
 class StatedRow(Dto):

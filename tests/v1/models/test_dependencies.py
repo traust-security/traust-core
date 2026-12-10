@@ -27,7 +27,12 @@ from traust_core.v1.models.dependencies import (
     repo_label,
     version_key,
 )
-from traust_core.v1.models.findings import FindingContext, FindingDependency, SubjectRef
+from traust_core.v1.models.findings import (
+    DependencyGap,
+    FindingContext,
+    FindingDependency,
+    SubjectRef,
+)
 from traust_core.v1.models.vocabulary import (
     BelowRangeVerdict,
     Ecosystem,
@@ -568,7 +573,8 @@ def test_a_dependency_refuses_an_ecosystem_outside_the_contract(ecosystem: str) 
 
 def test_a_dependency_reads_the_undetermined_gap_and_no_gap() -> None:
     gapped = FindingDependency.model_validate(_block(gap="undetermined"))
-    assert gapped.gap is BelowRangeVerdict.UNDETERMINED
+    assert gapped.gap is DependencyGap.UNDETERMINED
+    assert gapped.gap == BelowRangeVerdict.UNDETERMINED  # the contract's review verdict
     assert gapped.model_dump(mode="json")["gap"] == "undetermined"
     assert FindingDependency.model_validate(_block()).gap is None
     assert FindingDependency.model_validate(_block(gap=None)).gap is None
@@ -581,3 +587,9 @@ def test_a_dependency_refuses_any_other_gap(gap: str) -> None:
     # the report contract's gap admits only `undetermined`, never a settled verdict
     with pytest.raises(pydantic.ValidationError, match="gap"):
         FindingDependency.model_validate(_block(gap=gap))
+
+
+def test_the_gap_vocabulary_is_the_verdicts_the_report_contract_admits() -> None:
+    block = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
+    assert [g.value for g in DependencyGap] == block["properties"]["gap"]["enum"]
+    assert {g.value for g in DependencyGap} <= set(contracts.enum_values("below-range-verdict"))
