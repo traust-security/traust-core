@@ -553,13 +553,11 @@ class FindingService:
             held = self._held(item)
             accepted = item.status == ReviewItemStatus.ACCEPTED
             if accepted:
-                # through each held audit's identity in turn, oldest first: the finding ends on
-                # the newest, and every earlier one is a recorded `from` its report still binds
-                moved: set[tuple[str, str]] = set()
+                # through each held audit's identity in turn, oldest first, back to one it left
+                # too: the finding ends on the newest, and every earlier one is a recorded
+                # `from` its report still binds (a step onto the identity it holds moves none)
                 for *_, move in held:
-                    if (step := (move.fingerprint_algo, move.fingerprint)) not in moved:
-                        moved.add(step)
-                        self.intake.rebaseline([move], review_item_id)
+                    self.intake.rebaseline([move], review_item_id)
             # each audit's held rows settle in one intake, in row order, as recording admits
             # rows: candidates of one finding share what each row states (its score)
             by_audit: dict[UUID, list[FindingCandidate]] = {}

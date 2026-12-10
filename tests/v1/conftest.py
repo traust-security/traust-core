@@ -300,17 +300,29 @@ def lift_append_only_guards(connection: Any, *tables: str) -> None:
             connection.exec_driver_sql(f"ALTER TABLE traust.{table} DISABLE TRIGGER USER")
 
 
-def drop_since_finding_package(connection: Any) -> None:
-    """A SQLite store back to its shape before contracts 0011 (the finding package): 0013's
-    rebaseline move and 0012's advisory guards go first, then 0011's columns and index."""
-    lift_append_only_guards(connection, "advisory", "advisory_package")
+def drop_since_rebaseline_move(connection: Any) -> None:
+    """A SQLite store back to its shape before contracts 0013 (the rebaseline move): its
+    decision guards go first, then the move columns, and 0007's guard comes back."""
     for statement in (
+        "DROP TRIGGER decision_reject_replace",
+        "DROP TRIGGER decision_reject_rowid_replace",
+        "DROP TRIGGER decision_reject_nonpositive_rowid",
         "DROP TRIGGER decision_reject_update",  # 0013's, which names the move columns
         "ALTER TABLE decision DROP COLUMN to_fingerprint",
         "ALTER TABLE decision DROP COLUMN to_fingerprint_algo",
         "ALTER TABLE decision DROP COLUMN from_fingerprint",
         "ALTER TABLE decision DROP COLUMN from_fingerprint_algo",
         _guard_as_of("0007_decision_challenged_cvss_vector", "decision_reject_update"),
+    ):
+        connection.exec_driver_sql(statement)
+
+
+def drop_since_finding_package(connection: Any) -> None:
+    """A SQLite store back to its shape before contracts 0011 (the finding package): 0013's
+    rebaseline move and 0012's advisory guards go first, then 0011's columns and index."""
+    drop_since_rebaseline_move(connection)
+    lift_append_only_guards(connection, "advisory", "advisory_package")
+    for statement in (
         "DROP INDEX idx_finding_package",
         "ALTER TABLE finding DROP COLUMN fork",
         "ALTER TABLE finding DROP COLUMN distribution",

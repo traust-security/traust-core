@@ -495,7 +495,9 @@ and never today's feed. A row's child is the exposure its stated dependency was 
 read as the store held it when its audit was recorded (`with_exposures(as_of=...)`); its base
 is its own `v3`, unchanged. Each is looked up exactly: a finding's current fingerprint, a
 retained claim's, or the `from` a recorded move left, bound to the one of them this assessment
-admitted. The child, else the base. `advisory` and `advisory_package` are append-only
+admitted. A finding held one identity when the report admitted it, so a current owner that is
+the only finding another of the report's identities names took this one later, and the finding
+that left it binds the row. The child, else the base. `advisory` and `advisory_package` are append-only
 (contracts `0012`), so the store as of then is exact. Every read
 binds rows this way: the `intake_bindings` doors, a finding's page row, a replay of a report or
 vuln scan (read before any feed is), and settlement. Recording checks the purl; reading a
@@ -515,7 +517,9 @@ identity), so another row sharing its label is still admitted. The review is ope
 audit is written, so settling finds the audits recorded since; a held row is identified as it
 was held, by the store as of its audit (`with_exposures(as_of=...)`), never by links added
 since. The ladder never proposes a fork as an import's move, nor one distribution's package as
-another's. A settled move is recorded by Core's own `baseline_rewrite` decision
+another's. Settling moves the finding through each held audit's identity in turn, oldest
+first, back onto one it left too, and an exposure identity links its own advisory. A settled
+move is recorded by Core's own `baseline_rewrite` decision
 (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`, `from_fingerprint`,
 `to_fingerprint_algo`, `to_fingerprint`; its `statement_key` covers them and its time), beside
 the person's decision, so a stored report's rows still bind the finding under every
@@ -866,7 +870,10 @@ is stamped that never applied — and from then on the store is on the routine. 
 is brought on by its first open; a configured database refuses until its deployment brings
 it on. One sentinel object per script is a proof of presence, not of shape — a database
 someone hand-changed can still fail a later script's own guard, transactionally, and that
-refusal is the operator's to resolve with the contract's owners.
+refusal is the operator's to resolve with the contract's owners. A database that carries a
+later script's objects but lacks an earlier one's (a guard dropped, disabled or made
+replica-only since) is refused before anything runs, naming both: the channel would
+otherwise replay the later script onto objects it already has.
 
 ## Dashboards and reports
 

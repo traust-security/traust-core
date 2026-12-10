@@ -399,8 +399,9 @@ def _object(table: str, constraint: str, triggers: tuple[str, ...]) -> _Sentinel
 
 
 def _triggers(postgres: Sequence[tuple[str, str]], sqlite: Sequence[tuple[str, str]]) -> _Sentinel:
-    """Every one of a script's guards, by (table, trigger), each on its own table (and enabled
-    on PostgreSQL): one name alone would stamp a script the runner never finished."""
+    """Every one of a script's guards, by (table, trigger), each on its own table (and, on
+    PostgreSQL, firing for ordinary sessions: enabled, never replica-only): one name alone
+    would stamp a script the runner never finished."""
 
     def carries(inspector: sa.Inspector, postgres_store: bool) -> bool:
         with inspector.bind.connect() as connection:
@@ -411,7 +412,7 @@ def _triggers(postgres: Sequence[tuple[str, str]], sqlite: Sequence[tuple[str, s
                         "SELECT c.relname, t.tgname FROM pg_trigger t "
                         "JOIN pg_class c ON c.oid = t.tgrelid "
                         "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                        "WHERE n.nspname = 'traust' AND t.tgenabled <> 'D'"
+                        "WHERE n.nspname = 'traust' AND t.tgenabled IN ('O', 'A')"
                     )
                 }
                 return set(postgres) <= found
@@ -424,6 +425,24 @@ def _triggers(postgres: Sequence[tuple[str, str]], sqlite: Sequence[tuple[str, s
             return set(sqlite) <= found
 
     return carries
+
+
+@dataclass(frozen=True, slots=True)
+class _Every:
+    """A script that adds columns and guards: proved by all of them. A store carrying some
+    but not all (`partly`) can't take the script again, its columns being there already."""
+
+    parts: tuple[_Sentinel, ...]
+
+    def __call__(self, inspector: sa.Inspector, postgres_store: bool) -> bool:
+        return all(part(inspector, postgres_store) for part in self.parts)
+
+    def partly(self, inspector: sa.Inspector, postgres_store: bool) -> bool:
+        return any(part(inspector, postgres_store) for part in self.parts)
+
+
+def _every(*sentinels: _Sentinel) -> _Every:
+    return _Every(sentinels)
 
 
 _ADVISORY_GUARDS = ("advisory", "advisory_package")
@@ -467,7 +486,19 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
             ],
         ),
     ),
-    ("0013_decision_rebaseline_move", _column("decision", "from_fingerprint")),
+    (
+        "0013_decision_rebaseline_move",
+        _every(
+            _column("decision", "from_fingerprint"),
+            _triggers(
+                [("decision", "decision_reject_delete")],
+                [
+                    ("decision", f"decision_reject_{guard}")
+                    for guard in ("replace", "rowid_replace", "nonpositive_rowid")
+                ],
+            ),
+        ),
+    ),
 )
 
 
@@ -487,10 +518,27 @@ def _verified_prefix(engine: Engine, shipped: list[contracts.Upgrade]) -> list[c
     inspector = sa.inspect(engine)
     by_name = {upgrade.name: upgrade for upgrade in shipped}
     verified: list[contracts.Upgrade] = []
-    for name, carries in _CHANNEL_PREFIX_SENTINELS:
+    sentinels = iter(_CHANNEL_PREFIX_SENTINELS)
+    for name, carries in sentinels:
         upgrade = by_name.get(name)
-        if upgrade is None or not carries(inspector, postgres):
-            break
+        if upgrade is None:
+            return verified
+        if not carries(inspector, postgres):
+            # the runner would replay every later script, so a store carrying one of them
+            # lacks an earlier script's objects (dropped or disabled since): refused, never
+            # half-replayed
+            later = [n for n, c in sentinels if n in by_name and c(inspector, postgres)]
+            if isinstance(carries, _Every) and carries.partly(inspector, postgres):
+                later = [name, *later]
+            if later:
+                carried = f"part of {name}" if later[0] == name else later[0]
+                log.error("store refused: it carries %s but lacks %s's objects", carried, name)
+                raise StoreRefused(
+                    f"the store carries {carried} but lacks {name}'s objects (missing or "
+                    f"disabled): restore them as {name} creates them before it joins the "
+                    "upgrade channel"
+                )
+            return verified
         verified.append(upgrade)
     return verified
 

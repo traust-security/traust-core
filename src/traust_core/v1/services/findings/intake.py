@@ -368,7 +368,12 @@ class FindingIntake:
         the store held it when its audit was recorded (`with_exposures(as_of=...)`; advisories
         and their links are append-only); its base, its own `v3`. The child, else the base. A
         row with no identity the rules can compute raises `UnboundRowError`. Identities are
-        read once for the whole document."""
+        read once for the whole document.
+
+        An identity's current owner binds it, unless that owner is the only finding another
+        of the report's identities can name: a finding held one identity when the report
+        admitted it, so the owner took this one later, and the finding that left it (its
+        recorded `from`) is the row's."""
         assert assessment.id is not None
         admitted = set(self._admitted(assessment))
         with self._uow as uow:
@@ -379,15 +384,15 @@ class FindingIntake:
             moved = self._moved_from(uow, admitted)
             prior = self._inventory.prior_urls(repository_id)
 
-            def admitted_by(candidate: FindingCandidate) -> frozenset[UUID]:
+            def admitted_by(candidate: FindingCandidate) -> _Named:
                 checked = self._validate(candidate)
                 key = self._fingerprint(repository, checked, "intake binding", prior=prior)
                 match = self._match(uow, repository_id, (key.algo, key.value), identities)
-                if match is not None and match.id in admitted:
-                    return frozenset({match.id})  # its current owner first
-                # else what a recorded move left it, under the URL it may have had then
+                owner = match.id if match is not None and match.id in admitted else None
+                # and what a recorded move left it, under the URL it may have had then
                 keys = {key, *(self._identity_key(url, checked) for url in prior)}
-                return frozenset(f for k in keys for f in moved.get((k.algo, k.value), ()))
+                left = frozenset(f for k in keys for f in moved.get((k.algo, k.value), ()))
+                return _Named((key.algo, key.value), owner, left - {owner})
 
             reported = (
                 FindingCandidate.of_scan(doc.findings, repository_id)
@@ -395,9 +400,9 @@ class FindingIntake:
                 else FindingCandidate.of_report(doc.findings, repository_id)
             )
             filed = exposures.with_exposures(doc, reported, advisories, as_of=assessment.created_at)
-            rows: list[frozenset[UUID]] = []
+            rows: list[_Named] = []
             for plain, candidate in zip(reported, filed, strict=True):
-                found: frozenset[UUID] | None = None
+                found: _Named | None = None
                 refused: ValidationError | None = None
                 for tried in ((candidate,) if candidate is not plain else ()) + (plain,):
                     try:
@@ -405,16 +410,16 @@ class FindingIntake:
                     except ValidationError as error:
                         refused = error
                         continue
-                    if bound or found is None:
+                    if bound.named or found is None:
                         found = bound
-                    if bound:
+                    if bound.named:
                         break
                 if found is None:
                     raise UnboundRowError(
                         f"assessment {assessment.id}: row {len(rows)} has no identity"
                     ) from refused
                 rows.append(found)
-        return rows
+        return _resolved(rows)
 
     def _admitted(self, assessment: Assessment) -> list[UUID]:
         assert assessment.id is not None
@@ -890,8 +895,9 @@ class FindingIntake:
                     f"finding {finding.id}: another finding already holds {move.fingerprint}"
                 )
             update: dict[str, object] = {"fingerprint_algo": key[0], "fingerprint": key[1]}
-            if move.advisory_id is not None and finding.advisory_id is None:
-                # moving onto an exposure identity links the advisory, as creation does
+            if move.advisory_id is not None:
+                # moving onto an exposure identity links its advisory, as creation does: the
+                # identity names it, so one an earlier step linked never stays
                 update |= {
                     "advisory_id": move.advisory_id,
                     "advisory_match": AdvisoryMatch.CONFIRMED,
@@ -981,6 +987,42 @@ def _filed_package(candidate: FindingCandidate) -> tuple[str, str] | None:
     if stated is None or stated.ecosystem is None:
         return None
     return stated.ecosystem, exposures.stored_name(stated.ecosystem, stated.module)
+
+
+@dataclass(frozen=True, slots=True)
+class _Named:
+    """What one report row's identity names among its assessment's admitted findings: the
+    identity's current owner, and the findings a recorded move left it (`left`)."""
+
+    key: tuple[str, str]
+    owner: UUID | None
+    left: frozenset[UUID]
+
+    @property
+    def named(self) -> frozenset[UUID]:
+        return self.left | ({self.owner} if self.owner is not None else set())
+
+
+def _resolved(rows: Sequence[_Named]) -> list[frozenset[UUID]]:
+    """Each row's findings: one identity per finding, since a finding held one identity when
+    the report admitted it. An identity naming one finding has it, so an identity naming it
+    among others names it no more; one still naming more binds its current owner when it
+    can, else all it names (none bound)."""
+    named = {row.key: set(row.named) for row in rows}
+    owners = {row.key: row.owner for row in rows}
+    settled: set[tuple[str, str]] = set()
+    while pending := [k for k, found in named.items() if len(found) == 1 and k not in settled]:
+        for key in pending:
+            settled.add(key)
+            (finding,) = named[key]
+            for other, found in named.items():
+                if other != key and len(found) > 1:  # never empties one: it keeps its own
+                    found.discard(finding)
+    bound = {
+        key: frozenset({owner}) if len(found) > 1 and (owner := owners[key]) in found else found
+        for key, found in named.items()
+    }
+    return [frozenset(bound[row.key]) for row in rows]
 
 
 @dataclass(frozen=True, slots=True)

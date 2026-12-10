@@ -772,9 +772,13 @@ def test_concurrent_first_opens_bootstrap_a_local_store_once(
 def test_a_pre_channel_store_missing_one_advisory_link_guard_is_never_stamped_0012(
     tmp_path: Path,
 ) -> None:
-    # 0012 is proved by every guard it installs, the package links' as well as the advisories'
+    # 0012 is proved by every guard it installs, the package links' as well as the advisories';
+    # the store is from before 0013, so opening it applies both and restores the guard
+    from tests.v1.conftest import drop_since_rebaseline_move
+
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:
+        drop_since_rebaseline_move(connection)
         connection.exec_driver_sql("DROP TRIGGER advisory_package_reject_delete")
         connection.exec_driver_sql("DROP TABLE db_upgrade")  # the shape before the channel
     engine.dispose()
@@ -786,3 +790,10 @@ def test_a_pre_channel_store_missing_one_advisory_link_guard_is_never_stamped_00
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
     ]
+    reopened = Context(Config(home=tmp_path)).database  # opening is the consent
+    with reopened.connect() as connection:
+        guards = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE name = 'advisory_package_reject_delete'"
+        ).scalars()
+        assert list(guards) == ["advisory_package_reject_delete"]
+    reopened.dispose()

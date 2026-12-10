@@ -855,3 +855,22 @@ def test_a_claim_that_loses_the_re_key_race_is_refused(
     with SqlTraustUnitOfWork(context.database) as uow:
         assert uow.findings.get(legacy.id).fingerprint == legacy.fingerprint
         assert [d for d in uow.decisions.list_for_finding(legacy.id) if d.from_fingerprint] == []
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "module", "purl"),
+    [
+        ("npm", "@example-org/widget", "pkg:npm/%40example-org/widget@1.0.0"),
+        ("maven", "org.example:widget", "pkg:maven/org.example/widget@1.0.0"),
+        ("go", "example.com/org/widget", "pkg:golang/example.com/org/widget@v1.0.0"),
+    ],
+)
+def test_a_non_distro_purls_namespace_is_never_a_distribution(
+    context: Any, ref: UUID, ecosystem: str, module: str, purl: str
+) -> None:
+    """Only a distro package (rpm, deb, apk) records a distribution: an npm scope, a Maven group
+    or a Go module path is part of the package's name, so the finding records none."""
+    entry = _widget("W-1", "package.json", purl=purl)
+    entry["dependency"] |= {"module": module, "ecosystem": ecosystem}
+    (found,) = _filed(context, ref, entry)
+    assert found.package_id is not None and found.distribution is None
