@@ -62,7 +62,7 @@ def advisory_impact(
     exposure: Exposure,
     _: Caller,
     group_by: ImpactGroupBy = ImpactGroupBy.REPOSITORY,
-    repository_ids: list[UUID] | None = None,
+    repository_ids: Annotated[list[UUID] | None, Query()] = None,
 ) -> ImpactAnswer:
     """Every tracked ref's outcome for the advisory (any id its source knows, or its recorded
     id): branch rows for the refs using its ecosystems, counts for the proven rest and every
