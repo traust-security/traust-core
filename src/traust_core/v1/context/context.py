@@ -32,6 +32,7 @@ from traust_core.v1.context.feeds import (
     DEPS_DEV_CACHE,
     ObjectCache,
     check_api_key_sources,
+    declared_publishers,
     load_advisory_lookup,
     load_feed_sources,
     load_feeds,
@@ -101,6 +102,7 @@ from traust_core.v1.models.assessment import AtlasCatalog, AttackCatalog
 from traust_core.v1.models.below_range import GapReason
 from traust_core.v1.models.cloud_config import CHECKOV
 from traust_core.v1.models.compliance import DocsTarget
+from traust_core.v1.models.cvss import CvssPublisher
 from traust_core.v1.models.insight import SlaPolicy, ViewName
 from traust_core.v1.models.operations import Invoice, Requirement
 from traust_core.v1.providers.base import ProviderRegistry
@@ -193,6 +195,7 @@ from traust_core.v1.services.exposure import (
     AdvisoryCvssReader,
     ExposureService,
     StoredAdvisories,
+    document_publishers,
     vendor_publishers,
 )
 from traust_core.v1.services.findings import (
@@ -663,7 +666,14 @@ class Context:
     def advisory_cvss_cache(self) -> AdvisoryCvssCache:
         """The advisory CVSS build's parse, shared by every wired ExposureService: services are
         built per request, the parse is once per publication."""
-        return AdvisoryCvssCache(lambda: vendor_publishers(self.feed_sources))
+        return AdvisoryCvssCache(self._vendor_publishers)
+
+    def _vendor_publishers(self) -> dict[str, CvssPublisher]:
+        """The publishers an older build's vendor statements take: the registered feeds', or,
+        before any feed is registered (in-process reads need none), the shipped registry's."""
+        if self.feed_sources.names():
+            return vendor_publishers(self.feed_sources)
+        return document_publishers(declared_publishers(SHIPPED_FEEDS))
 
     @cached_property
     def window_memo(self) -> WindowMemo:

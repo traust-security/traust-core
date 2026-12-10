@@ -28,7 +28,7 @@ from traust_core.v1.models.cvss import (
 )
 from traust_core.v1.models.dependencies import AdvisoryMatch
 from traust_core.v1.models.findings import FindingView
-from traust_core.v1.models.insight import ViewFilter, ViewName
+from traust_core.v1.models.insight import FindingsRollup, FindingsTrend, ViewFilter, ViewName
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.operations import FeedSnapshot
 from traust_core.v1.models.vocabulary import Severity
@@ -39,7 +39,7 @@ from traust_core.v1.services import exposure as exposure_module
 from traust_core.v1.services.artifact_publishing import record_artifact
 from traust_core.v1.services.exposure import ADVISORY_CVSS_FEED, AdvisoryCvssReader
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
-from traust_core.v1.services.insight import _sarif_result
+from traust_core.v1.services.insight import _revalidate, _sarif_result
 
 HUMAN = "human:analyst@example.com"
 CVE = "CVE-2026-0101"
@@ -389,3 +389,57 @@ def test_a_build_stored_with_the_red_hat_source_reads_as_the_declared_vendor(
     )
     assert shown.effective_severity is Severity.CRITICAL
     _records_validate(shown)
+
+
+def _legacy(advisory_id: UUID) -> bytes:
+    """A build stored before traust-contracts#214: its vendor statement says `red-hat`."""
+    statement = {
+        "source": "red-hat",
+        "version": "3.1",
+        "vector": CRITICAL,
+        "score": "9.8",
+        "document": f"rh-cve:{CVE}",
+        "scored_by": "redhat",
+        "acquired_at": None,
+    }
+    body = {"scores": {str(advisory_id): [statement]}, "unreadable": []}
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+
+
+def test_an_in_process_read_with_no_feed_registered_reads_an_older_builds_vendor(
+    context: Context,
+) -> None:
+    advisory_id, finding_id = reported(
+        context
+    )  # no `register_feeds`: the shipped registry names it
+    publish_bytes(context, _legacy(advisory_id))
+    shown = view(context, finding_id)
+    assert shown.cvss is not None and shown.cvss.selected is not None
+    assert shown.cvss.selected.source is CvssSource.VENDOR
+    assert shown.cvss.selected.publisher is not None
+    assert shown.effective_severity is Severity.CRITICAL
+    _records_validate(shown)
+
+
+@pytest.mark.parametrize("name", [ViewName.FINDINGS_ROLLUP, ViewName.FINDINGS_TREND])
+def test_a_stored_view_naming_the_red_hat_source_still_reads(
+    context: Context, name: ViewName
+) -> None:
+    advisory_id, _ = reported(context, accepted=name is ViewName.FINDINGS_TREND)
+    vendor = score_of(
+        CvssSource.VENDOR,
+        CRITICAL,
+        document=f"rh-cve:{CVE}",
+        scored_by=EXAMPLE_VENDOR.name,
+        publisher=EXAMPLE_VENDOR,
+    )
+    assert vendor is not None
+    publish(context, {advisory_id: (vendor,)})
+    built = context.services().insight.build(name, ViewFilter())
+    # the stored document as a build before traust-contracts#214 wrote it
+    stored = json.loads(built.model_dump_json().replace('"vendor"', '"red-hat"'))
+    assert '"red-hat"' in json.dumps(stored)
+    model = FindingsRollup if name is ViewName.FINDINGS_ROLLUP else FindingsTrend
+    read = _revalidate(model, stored)
+    entries = read.top if isinstance(read, FindingsRollup) else read.accepted
+    assert [e.cvss_source for e in entries] == [CvssSource.VENDOR]

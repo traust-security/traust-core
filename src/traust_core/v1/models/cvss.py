@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from typing import Literal, Self, TypeVar
+from typing import Annotated, Literal, Self, TypeVar
 from uuid import UUID
 
 import pydantic
@@ -36,6 +36,15 @@ class CvssSource(StrEnum):
 
 # the vendor source's value before traust-contracts#214, in builds stored before it
 _LEGACY_VENDOR = "red-hat"
+
+
+def _current_source(value: object) -> object:
+    return CvssSource.VENDOR.value if value == _LEGACY_VENDOR else value
+
+
+# who stated a score, as a stored view reads it: one written before traust-contracts#214 named
+# the vendor source by its old value, which reads as `vendor`
+StoredCvssSource = Annotated[CvssSource, pydantic.BeforeValidator(_current_source)]
 
 
 CvssVersion = Literal["3.0", "3.1", "4.0"]
@@ -175,12 +184,15 @@ def _renamed_vendor(
 ) -> dict[str, object]:
     scores, unreadable = body["scores"], list(body.get("unreadable") or ())
     assert isinstance(scores, dict)
-    kept: dict[str, list[object]] = {}
+    kept: dict[str, object] = {}
     for advisory, stated in scores.items():
-        kept[advisory] = []
-        for entry in stated if isinstance(stated, list) else [stated]:
+        if not isinstance(stated, list):
+            kept[advisory] = stated  # not a build's shape: validation refuses it as stored
+            continue
+        renamed: list[object] = []
+        for entry in stated:
             if not isinstance(entry, dict) or entry.get("source") != _LEGACY_VENDOR:
-                kept[advisory].append(entry)
+                renamed.append(entry)
                 continue
             kind = str(entry.get("document", "")).split(":", 1)[0]
             publisher = publishers.get(kind)
@@ -190,7 +202,8 @@ def _renamed_vendor(
                 continue
             vendor = CvssSource.VENDOR.value
             named = {"source": vendor, "publisher": publisher.model_dump(mode="json")}
-            kept[advisory].append(entry | named)
+            renamed.append(entry | named)
+        kept[advisory] = renamed
     return body | {"scores": kept, "unreadable": sorted(unreadable)}
 
 
@@ -650,7 +663,15 @@ def distinct(scores: Iterable[CvssScore | None]) -> tuple[CvssScore, ...]:
     seen: dict[tuple[object, ...], CvssScore] = {}
     for score in scores:
         if score is not None:
-            key = (score.source, score.version, score.vector, score.document, score.scored_by)
+            namespace = None if score.publisher is None else score.publisher.namespace
+            key = (
+                score.source,
+                score.version,
+                score.vector,
+                score.document,
+                score.scored_by,
+                namespace,
+            )
             seen.setdefault((*key, score.score), score)
     return tuple(seen.values())
 

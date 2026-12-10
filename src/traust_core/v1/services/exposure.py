@@ -215,8 +215,12 @@ _ADVISORY_DOCUMENT_SOURCES = {"cve-list": "cve", "nvd": "cve", "rh-cve": "cve", 
 _SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
     "cve-list": cve_list_scores,
     "nvd": nvd_scores,
-    "rh-cve": rh_cve_scores,
     "ghsa": osv_scores,
+}
+# a vendor's own documents: each statement is named by the publisher its feed declares
+# (`feeds.yaml` `publisher`); another source's declared publisher names nothing
+_VENDOR_SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
+    "rh-cve": rh_cve_scores,
 }
 # the record name each source's parser gives its scores' `document` (`osv:` for GHSA records)
 _DOCUMENT_PREFIX = {"cve-list": "cve-list", "nvd": "nvd", "rh-cve": "rh-cve", "ghsa": "osv"}
@@ -438,7 +442,11 @@ class ExposureService:
         self._checkout = checkout
         self._ops = ops
         self._finding_service = findings
-        self._advisory_cvss = AdvisoryCvssReader(objects, advisory_cvss or AdvisoryCvssCache())
+        # an embedder's own cache reads an older build by the publishers its registry declares
+        self._advisory_cvss = AdvisoryCvssReader(
+            objects,
+            advisory_cvss or AdvisoryCvssCache(lambda: vendor_publishers(self._feed_sources)),
+        )
 
     def refresh_feeds(
         self, feeds: Sequence[FeedName] | None = None, run_order_id: UUID | None = None
@@ -1745,6 +1753,12 @@ class ExposureService:
                 log.warning("%s unreadable; it scores nothing: %s", _documents_feed(source), e)
                 unreadable.append(_documents_feed(source))
                 continue
+            if source in _VENDOR_SCORES_OF and self._feed_sources.get(source).publisher is None:
+                # a vendor's statements need the publisher its feed declares: with none, the
+                # whole source scores nothing, a gap the build's freshness names
+                log.warning("%s: its feed declares no publisher; it scores nothing", source)
+                unreadable.append(_documents_feed(source))
+                continue
             if manifest is not None:
                 manifests[source] = manifest
             elif any(_names_for(source, a) for a in advisories):
@@ -1797,10 +1811,10 @@ class ExposureService:
             raise ValidationError(f"{source}: {identifier}: the document names no record")
         if any(i.casefold() != identifier.casefold() for i in named):
             raise ValidationError(f"{source}: {identifier}: the document is {', '.join(named)}'s")
-        publisher = self._feed_sources.get(source).publisher
-        if publisher is None:
+        if source not in _VENDOR_SCORES_OF:
             return _SCORES_OF[source](raw, acquired_at=entry.acquired_at)
-        return _SCORES_OF[source](raw, acquired_at=entry.acquired_at, publisher=publisher)
+        publisher = self._feed_sources.get(source).publisher
+        return _VENDOR_SCORES_OF[source](raw, acquired_at=entry.acquired_at, publisher=publisher)
 
     def advisories_for(self, finding_id: UUID) -> list[Advisory]:
         """The advisory a finding is about, canonical first, then every alias (CVE, GHSA, OSV
@@ -3736,14 +3750,20 @@ class AdvisoryCvssRead(Model):
     unreadable: bool = False
 
 
-def vendor_publishers(sources: ProviderRegistry[FeedSource]) -> dict[str, CvssPublisher]:
-    """The publisher each registered vendor source declares, by its scores' document kind: what
-    names a vendor statement a build stored before the `vendor` source was."""
+def document_publishers(declared: Mapping[str, CvssPublisher | None]) -> dict[str, CvssPublisher]:
+    """The publisher each vendor source declares (`declared`, by feed name), by its scores'
+    document kind: what names a vendor statement a build stored before the `vendor` source was.
+    A publisher declared on any other source names nothing."""
     return {
         _DOCUMENT_PREFIX[name]: publisher
-        for name in sources.names()
-        if name in _DOCUMENT_PREFIX and (publisher := sources.get(name).publisher) is not None
+        for name, publisher in declared.items()
+        if name in _VENDOR_SCORES_OF and publisher is not None
     }
+
+
+def vendor_publishers(sources: ProviderRegistry[FeedSource]) -> dict[str, CvssPublisher]:
+    """The publisher each registered vendor source declares, by document kind."""
+    return document_publishers({name: sources.get(name).publisher for name in sources.names()})
 
 
 class AdvisoryCvssCache:

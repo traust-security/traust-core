@@ -542,3 +542,34 @@ def test_a_statement_and_its_selection_carry_the_contracts_null_publisher_and_sc
         assert body["publisher"] is None and body["product_scope"] is None
         assert list(_finding_records_def(name).iter_errors(body)) == []
     assert statement.stated() == stated
+
+
+def test_a_stored_build_with_a_score_where_its_list_belongs_is_unreadable() -> None:
+    advisory = "00000000-0000-4000-8000-000000000001"
+    score = {
+        "source": "nist",
+        "version": "3.1",
+        "vector": V31_CRIT,
+        "score": "9.8",
+        "document": "nvd:CVE-2021-44228",
+        "scored_by": "nvd",
+        "acquired_at": None,
+    }
+    malformed = json.dumps({"scores": {advisory: score}, "unreadable": []}).encode()
+    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+        AdvisoryCvss.from_bytes(malformed)
+
+
+def test_two_vendors_with_one_name_are_two_statements() -> None:
+    other = CvssPublisher(name=VENDOR.name, namespace="urn:example:another-vendor")
+    made = [
+        score_of(
+            CvssSource.VENDOR,
+            V31,
+            document="rh-cve:CVE-2099-1",
+            scored_by=VENDOR.name,
+            publisher=publisher,
+        )
+        for publisher in (VENDOR, other)
+    ]
+    assert [s.publisher for s in distinct(made)] == [VENDOR, other]

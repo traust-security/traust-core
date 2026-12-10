@@ -387,6 +387,16 @@ def load_feed_sources(
     return tuple(found)
 
 
+@cache
+def declared_publishers(path: Path) -> dict[str, CvssPublisher | None]:
+    """The publisher each source of the registry at `path` declares, by source name: read once
+    per path, without registering anything."""
+    return {
+        name: None if source.publisher is None else CvssPublisher(**source.publisher.model_dump())
+        for name, source in _load(path).sources.items()
+    }
+
+
 def check_api_key_sources(path: Path, names: Iterable[str]) -> None:
     """Every source traust.yaml's `feeds.api_keys` names is in the feeds registry. No name is
     echoed, the unknown one or the registry's: either may be a key pasted where a source's
