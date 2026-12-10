@@ -4,6 +4,7 @@ import json
 import logging
 import shutil
 import subprocess
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -1016,6 +1017,75 @@ def test_a_real_scan_with_a_local_rule(tmp_path: Path, pack: Path) -> None:
     [fact] = report["facts"]
     assert Path(fact["file"]).name == "main.go" and fact["severity_hint"] == "medium"
     assert report["opengrep_version"]
+
+
+def test_each_opengrep_run_gets_a_temp_dir_of_its_own_removed_afterwards(
+    pack: Path, target: Path
+) -> None:
+    """opengrep leaves a semgrep-*.rules file in its temp dir on every validate, test and
+    scan; each run's temp dir is private and gone once the run returns."""
+    seen: list[Path] = []
+
+    class TempRecording(Runner):
+        def run(self, argv: Any, **kw: Any) -> ProcessResult:
+            env = kw["env"]
+            temp = Path(env["TMPDIR"])
+            assert temp.is_dir() and env["TEMP"] == env["TMP"] == str(temp)
+            assert env["SEMGREP_SEND_METRICS"] == "off"
+            seen.append(temp)
+            return super().run(argv, **kw)
+
+    fake = TempRecording()
+    R.execute_scan(
+        target,
+        [],
+        pack=pack,
+        runner=runner(fake),
+        checkouts=NEVER,
+        load=yaml_documents,
+        clock=FIXED_CLOCK,
+    )
+    kinds = {args[1] for args, _ in fake.calls}
+    assert {"--version", "scan"} <= kinds
+    assert len(seen) == len(fake.calls) == len(set(seen))
+    assert not any(temp.exists() for temp in seen)
+
+
+@pytest.mark.skipif(not shutil.which("opengrep"), reason="opengrep not on PATH")
+def test_a_real_scan_leaves_nothing_in_the_temp_dir(
+    tmp_path: Path, pack: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(temp))
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("dangerous(value)\n")
+    rule = tmp_path / "rules" / "local.yaml"
+    rule.parent.mkdir()
+    rule.write_text(
+        "rules:\n"
+        "  - id: local-rule\n"
+        "    languages: [python]\n"
+        "    severity: WARNING\n"
+        "    message: unsafe call\n"
+        "    pattern: dangerous($X)\n"
+    )
+    rule.with_suffix(".py").write_text(
+        "# ruleid: local-rule\ndangerous(value)\n# ok: local-rule\nsafe(value)\n"
+    )
+    report = R.execute_scan(
+        repo,
+        [str(rule)],
+        pack=pack,
+        runner=ProcessRunner(("opengrep", "git")),
+        checkouts=NEVER,
+        load=yaml_documents,
+        clock=FIXED_CLOCK,
+    )
+    assert report["stats"]["facts"] == 1
+    assert sorted(p.name for p in temp.iterdir()) == []
 
 
 @pytest.mark.parametrize(

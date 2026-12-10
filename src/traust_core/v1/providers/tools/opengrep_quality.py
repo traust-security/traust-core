@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from pydantic import JsonValue, StrictBool, StrictInt, StrictStr
 from pydantic import ValidationError as ModelValidationError
@@ -34,6 +35,15 @@ OPENGREP_ENV = {
     "LC_ALL": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8",
     "SEMGREP_SEND_METRICS": "off",
 }
+
+
+def run_opengrep(runner: ProcessRunner, argv: Sequence[str], **kwargs: Any) -> ProcessResult:
+    """Run opengrep with a temp dir of its own, removed when the run returns: opengrep leaves
+    a semgrep-*.rules file in its temp dir on every validate, test and scan."""
+    with tempfile.TemporaryDirectory(prefix="opengrep-run-", ignore_cleanup_errors=True) as tmp:
+        env = {**OPENGREP_ENV, "TMPDIR": tmp, "TEMP": tmp, "TMP": tmp}
+        return runner.run(argv, env=env, **kwargs)
+
 
 _OUTPUT_LIMIT = 4 << 20
 _SKIPPABLE_ERRORS = re.compile(r"\b[1-9]\d*\s+(?:fatal|skippable)\s+errors?\b", re.I)
@@ -502,12 +512,12 @@ def _snapshot(
 def _run(
     runner: ProcessRunner, argv: Sequence[str], timeout: int, budget: NativeBudget | None
 ) -> ProcessResult:
-    return runner.run(
+    return run_opengrep(
+        runner,
         argv,
         check=False,
         timeout_seconds=budget.timeout(timeout) if budget is not None else timeout,
         max_output_bytes=_OUTPUT_LIMIT,
-        env=OPENGREP_ENV,
     )
 
 
