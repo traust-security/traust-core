@@ -157,9 +157,11 @@ The remaining correctness changes are:
 - Executive language grouping respects the requested historical cutoff. Historical PQC
   remains explicitly unavailable; no current readiness is substituted.
 - Verification baselines require the original commit and affirmative line identity:
-  the line of the work item whose fix the report verified (opened on the original commit,
-  its recorded fix branch and commit the report's patched ref and commit), else the patched
-  ref's own line: the same recorded ref, or a matching non-null ref name. A fix verified on
+  the line of the work item whose fix the report verified (the leased order's own, when it
+  names one; opened by the verification on the original commit and on the report's original
+  `ref` when stated; its recorded fix branch and commit the report's patched ref and commit;
+  covering every verified finding), else the patched ref's own line: the same recorded ref,
+  or a matching non-null ref name. A fix verified on
   an unmerged fix branch therefore resolves the audited line, with `fixed_repository_ref_id`
   naming the fix branch, and never a sibling line. Null names alone do not
   establish ancestry. Without a matching audit, the baseline remains unset; assessed

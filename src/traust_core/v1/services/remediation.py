@@ -1319,6 +1319,23 @@ class RemediationService:
         reads once per repository."""
         return self._items(repository_id)
 
+    def fixed_on(
+        self, repository_ref_ids: Sequence[UUID], fix_branch: str, fix_sha: str
+    ) -> list[WorkItem]:
+        """The work items opened on these commits whose recorded fix is `fix_branch` at
+        `fix_sha`; only their own decisions and reports are read."""
+        with self._uow:
+            opened = self._log.list_of(REMEDIATION, repository_ref_ids)
+            said: defaultdict[UUID, list[Decision]] = defaultdict(list)
+            for d in self._findings.decisions.for_assessments({a.id for a in opened}):  # type: ignore[misc]
+                said[d.assessment_id].append(d)  # type: ignore[index]
+            items = self._assemble(opened, said)
+        return [
+            i
+            for i in items
+            if i.fix_branch == fix_branch and i.fix_commit and fix_sha.startswith(i.fix_commit)
+        ]
+
     def items_in(self, repository_ids: Collection[UUID]) -> dict[UUID, list[WorkItem]]:
         """Every work item of these repositories, oldest first, keyed by repository id: the
         batched `items_of` — one query per table over the whole set, never one listing per
@@ -1750,7 +1767,8 @@ class VerificationService:
             provenance,
             lease_generation=lease_generation,
         )
-        return self._record(doc, provenance, run_order_id, guard)
+        work_item_id = ops.get(run_order_id).work_item_id
+        return self._record(doc, provenance, run_order_id, guard, work_item_id)
 
     def record(self, doc: VerificationArtifact, provenance: Provenance) -> Verification:
         """Record a local verification report and its findings and verdicts atomically."""
@@ -1762,6 +1780,7 @@ class VerificationService:
         provenance: Provenance,
         run_order_id: UUID | None,
         guard: AbstractContextManager[object],
+        work_item_id: UUID | None = None,
     ) -> Verification:
         if warnings := check_verification(doc):
             log.warning("verification report has %d warnings", len(warnings))
@@ -1792,13 +1811,11 @@ class VerificationService:
             )
 
         staged = None
-        audited: list[RepositoryRef] = []
         if not recorded():
             if run_order_id is not None:
                 self._findings.decisions.require_order_ledger()
             if provenance.artifact is None:
                 staged = self._publisher.stage(doc)
-            audited = self._fixed_work_refs(list(verdicts), meta.original_commit, ref)
         said: defaultdict[tuple[Any, ...], list[UUID]] = defaultdict(list)
         for finding_id, f in verdicts.items():
             propagation = f.cross_repo.propagation if f.cross_repo else None
@@ -1834,7 +1851,12 @@ class VerificationService:
                         assessor=VERIFY_ASSESSOR,
                         assessor_version=meta.harness_version,
                         baseline_assessment_id=self._audit_of(
-                            list(verdicts), meta.original_commit, ref, audited
+                            list(verdicts),
+                            meta.original_commit,
+                            ref,
+                            self._fixed_work_refs(
+                                list(verdicts), doc, ref, work_item_id, provenance.occurred_at
+                            ),
                         ),
                         occurred_at=provenance.occurred_at,
                     ),
@@ -1875,26 +1897,38 @@ class VerificationService:
         raise IntegrityError(f"verification assessment {assessment_id} lacks its recorded result")
 
     def _fixed_work_refs(
-        self, finding_ids: Sequence[UUID], original_commit: str, patched: RepositoryRef
+        self,
+        finding_ids: Sequence[UUID],
+        doc: VerificationArtifact,
+        patched: RepositoryRef,
+        work_item_id: UUID | None,
+        occurred_at: datetime,
     ) -> list[RepositoryRef]:
-        """The commits of the work items whose fix the report verified: opened on its original
-        commit, their recorded fix branch and commit its patched ref and commit."""
+        """The commits of the work items whose fix the report verified (only the order's own,
+        when it names one): opened by then on its original commit (on its original ref, when it
+        states one), their recorded fix branch and commit its patched ref and commit, together
+        covering every verified finding."""
+        meta = doc.metadata
         if patched.name is None:
+            return []
+        at = [
+            r
+            for r in self._inventory.list_refs(patched.repository_id, meta.original_commit)
+            if meta.ref is None or r.name == meta.ref
+        ]
+        if not at:
             return []
         wanted = set(finding_ids)
         items = [
             i
-            for i in self._remediation.items_of(patched.repository_id)
+            for i in self._remediation.fixed_on([r.id for r in at], patched.name, patched.sha)  # type: ignore[misc]
             if wanted & set(i.finding_ids)
-            and i.fix_branch == patched.name
-            and i.fix_commit
-            and patched.sha.startswith(i.fix_commit)
+            and work_item_id in (None, i.work_item_id)
+            and i.opened_at <= occurred_at
         ]
-        return [
-            r
-            for r in self._inventory.list_refs_by_ids({i.repository_ref_id for i in items})
-            if r.sha == original_commit
-        ]
+        if not wanted <= {f for i in items for f in i.finding_ids}:
+            return []
+        return [r for r in at if r.id in {i.repository_ref_id for i in items}]
 
     def _audit_of(
         self,
