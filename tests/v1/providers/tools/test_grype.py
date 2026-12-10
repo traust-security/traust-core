@@ -195,3 +195,27 @@ def test_a_grype_lead_keeps_the_purls_version_and_names_a_missing_one() -> None:
         LeadReason.ADVISORY_ID_UNMODELLED,
     )
     assert (versionless.module, versionless.reason) == ("openssl", LeadReason.NO_INSTALLED_VERSION)
+
+
+def test_a_distro_matchs_distribution_is_its_purls_namespace_in_lower_case() -> None:
+    """The distribution is read from the package URL grype states (rpm, deb, apk namespace,
+    case-insensitive per the PURL spec), with the artifact's locations; never inferred."""
+    doc = {
+        "matches": [
+            {
+                "artifact": {
+                    "purl": "pkg:rpm/Vendor-A/libexample@1.0-1?arch=x86_64",
+                    "locations": [{"path": "/var/lib/rpm/rpmdb.sqlite"}],
+                },
+                "vulnerability": {"id": "CVE-2099-0101"},
+            },
+            {
+                "artifact": {"purl": "pkg:npm/example-widget@1.0.0"},
+                "vulnerability": {"id": "CVE-2099-0101"},
+            },
+        ]
+    }
+    distro, npm = grype.scanner_matches(doc)[0]
+    assert (distro.distribution, distro.locations) == ("vendor-a", ("/var/lib/rpm/rpmdb.sqlite",))
+    assert distro.purl == "pkg:rpm/Vendor-A/libexample@1.0-1?arch=x86_64"
+    assert (npm.distribution, npm.fork) == (None, None)

@@ -103,9 +103,21 @@ def scanner_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead
                 parsed.package_id if parsed else text(artifact.get("name")) or purl,
                 (parsed.version if parsed else None) or text(artifact.get("version")),
                 identified=identified,
+                purl=purl if parsed is not None else None,
+                locations=_paths(artifact),
             )
         )
     return split_candidates(found)
+
+
+def _paths(artifact: Mapping[str, Any]) -> list[str]:
+    """Where grype found the package (`artifact.locations[].path`)."""
+    listed = artifact.get("locations")
+    return [
+        path
+        for where in (listed if isinstance(listed, list) else [])
+        if isinstance(where, Mapping) and (path := text(where.get("path")))
+    ]
 
 
 def scan(

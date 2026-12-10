@@ -822,6 +822,9 @@ def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLe
                 text(c.get("found_version")),
                 installed=text(c.get("version_basis")) in INSTALLED_BASES,
                 basis=text(c.get("version_basis")),
+                purl=text(c.get("purl")),
+                fork=c.get("fork") if isinstance(c.get("fork"), bool) else None,
+                locations=[s for s in c.get("sources") or [] if isinstance(s, str) and s],
             )
             for c in listed(doc, "candidates", "OSV pre-scan")
         ]
