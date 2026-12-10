@@ -202,8 +202,6 @@ def contract_db(kind: str, tmp_path: Path) -> Generator[Engine]:
 
 @cache
 def _scratch() -> Path:
-    """This process's contract database files: the session template and the observation
-    harness's copies. pytest_sessionfinish removes the directory."""
     return Path(tempfile.mkdtemp(prefix="traust-contract-"))
 
 
