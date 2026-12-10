@@ -759,10 +759,10 @@ def test_an_alias_stored_later_never_binds_a_row_to_another_finding(
     context: Any, ref: UUID
 ) -> None:
     """A row filed under an advisory unknown at recording keeps its report identity; once the
-    advisory is stored as an alias of another row's advisory, the row's exposure is that other
-    row's finding. Which one recording bound can't be told, so the row binds neither, and
-    since its gap may be either one's, neither finding reads as gap-free from its other rows:
-    both are unknown, and the gap never lands on the canonical finding."""
+    advisory is stored as an alias of another row's advisory, today's exposure would be that
+    other row's finding. Each row is read as the store held it when its audit was recorded
+    (D31), so each binds the finding it was admitted as: its gap stays with its own finding
+    and never lands on the canonical one."""
     canonical = _store_advisory(context, "GHSA-m425-mq94-257g")
     known = _dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")
     alias = _gapped(_dependency_finding("GRPC-2", "CVE-2023-44487"))
@@ -776,7 +776,11 @@ def test_an_alias_stored_later_never_binds_a_row_to_another_finding(
     assert assessment.id is not None
     items = context.services().findings.decisions.prepare(assessment.id).items
     stated = {i.finding.advisory_id: i.stated for i in items}
-    assert stated == {canonical: None, None: None}
+    assert set(stated) == {canonical, None}
+    [own] = stated[canonical] or ()
+    [aliased] = stated[None] or ()
+    assert own.dependency is not None and own.dependency.advisory == "GHSA-m425-mq94-257g"
+    assert aliased.dependency is not None and aliased.dependency.gap == "undetermined"
 
 
 @pytest.mark.parametrize(

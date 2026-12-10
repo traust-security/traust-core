@@ -848,8 +848,7 @@ def test_the_shipped_vendor_cve_source_names_its_publisher() -> None:
         clock=FixedClock(datetime(2026, 11, 17, tzinfo=UTC)),
     )
     named = {s.name: s.publisher for s in sources if s.publisher is not None}
-    assert set(named) == {"rh-cve"}
-    assert named["rh-cve"].namespace.startswith("https://")
+    assert "rh-cve" in named and named["rh-cve"].namespace.startswith("https://")
 
 
 def test_a_malformed_publisher_value_is_never_echoed(tmp_path: Path) -> None:

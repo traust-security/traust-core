@@ -80,7 +80,7 @@ def parse_cve_list(doc: Any) -> tuple[CvssScore, ...]:
 
 
 def parse_csaf(doc: Any, cve_id: str) -> tuple[CvssScore, ...]:
-    return csaf_scores(json.dumps(doc).encode(), cve_id, publisher=VENDOR)
+    return csaf_scores(json.dumps(doc).encode(), cve_id)
 
 
 def _by(scores: tuple[CvssScore, ...]) -> set[tuple[str, str, Decimal | None]]:
@@ -454,10 +454,9 @@ def test_a_product_scope_names_every_product_it_references() -> None:
 
 
 def test_a_vendor_document_whose_feed_declares_no_publisher_is_refused() -> None:
+    # a CVE-wide record needs its feed's publisher; a CSAF document names its own
     with pytest.raises(ValidationError, match="declares no publisher"):
         rh_cve_scores(_raw("rhcve-CVE-2021-44228.json"))
-    with pytest.raises(ValidationError, match="declares no publisher"):
-        csaf_scores(_raw("csaf-cve-2021-44228.json"), "CVE-2021-44228")
 
 
 def test_only_a_vendors_statement_names_a_publisher() -> None:
