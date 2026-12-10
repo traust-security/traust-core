@@ -45,16 +45,19 @@ def with_exposures(
     ecosystem is taken from the stored advisory only when it names the module in exactly one;
     a dependency naming an advisory core doesn't keep stays fingerprinted as reported.
     Recording and the settling of held moves both call this, so a candidate has one identity
-    in either."""
+    in either. `candidates` are the document's findings, in row order: each is identified by
+    its own row's dependency, never by another row sharing its label."""
     if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
         # a report's and a vuln-scan's findings state `dependency` (traust-contracts#190)
         return list(candidates)
-    stated = {str(e.id): e.dependency for e in doc.findings if e.dependency is not None}
-    if not stated:
+    rows = doc.findings
+    if all(e.dependency is None for e in rows):
         return list(candidates)
     out = []
-    for candidate in candidates:
-        dependency = stated.get(str(candidate.label))
+    for entry, candidate in zip(rows, candidates, strict=True):
+        if str(entry.id) != str(candidate.label):
+            raise ValueError(f"candidate {candidate.label} is not row {entry.id}'s")
+        dependency = entry.dependency
         if dependency is None or candidate.exposure is not None or not dependency.module:
             out.append(candidate)
             continue
@@ -71,4 +74,39 @@ def with_exposures(
             continue
         key = exposure_key(canonical, ecosystem, dependency.module)
         out.append(candidate.model_copy(update={"exposure": key}))
+    return out
+
+
+def recorded_identities(
+    doc: AssessmentArtifact,
+    candidates: Sequence[FindingCandidate],
+    advisories: StoredAdvisories | None,
+) -> list[tuple[FindingCandidate, ...]]:
+    """Each row's identities a reader of a recorded document tries, in row order: the one
+    recording gives it today (`with_exposures`); for a dependency that omits its ecosystem,
+    the exposure in each ecosystem the stored advisory names its module in (recording may have
+    resolved one before the advisory named the module in another, so they are tried only when
+    no single ecosystem resolves it now); and the report's own."""
+    exposed = with_exposures(doc, candidates, advisories)
+    if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
+        return [(c,) for c in exposed]
+    out = []
+    for entry, plain, candidate in zip(doc.findings, candidates, exposed, strict=True):
+        tried = [candidate]
+        dependency = entry.dependency
+        if (
+            dependency is not None
+            and dependency.module
+            and not dependency.ecosystem
+            and candidate.exposure is None  # one ecosystem resolved it: that one only
+            and (canonical := advisories.canonical(dependency.advisory)) is not None
+            and canonical.id is not None
+        ):
+            tried += [
+                plain.model_copy(
+                    update={"exposure": exposure_key(canonical, ecosystem, dependency.module)}
+                )
+                for ecosystem in sorted(advisories.ecosystems_of(canonical.id, dependency.module))
+            ]
+        out.append(tuple(dict.fromkeys((*tried, plain))))
     return out

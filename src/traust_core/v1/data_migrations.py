@@ -418,6 +418,7 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
             ),
         ),
     ),
+    ("0011_finding_package", _column("finding", "package_id")),
 )
 
 

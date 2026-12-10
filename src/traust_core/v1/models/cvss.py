@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from typing import Literal, Self, TypeVar
+from typing import Annotated, Literal, Self, TypeVar
 from uuid import UUID
 
 import pydantic
@@ -16,6 +16,7 @@ from cvss import CVSS3, CVSS4
 from cvss.exceptions import CVSSError
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
+from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.base import Dto, Model
 from traust_core.v1.models.values import canonical_decimal
@@ -29,8 +30,21 @@ class CvssSource(StrEnum):
     GHSA = "ghsa"
     CNA = "cna"
     ADP = "adp"
-    RED_HAT = "red-hat"
+    VENDOR = "vendor"
     SCANNER = "scanner"
+
+
+# the vendor source's value before traust-contracts#214, in builds stored before it
+LEGACY_VENDOR_SOURCE = "red-hat"
+
+
+def _current_source(value: object) -> object:
+    return CvssSource.VENDOR.value if value == LEGACY_VENDOR_SOURCE else value
+
+
+# who stated a score, as a stored view reads it: one written before traust-contracts#214 named
+# the vendor source by its old value, which reads as `vendor`
+StoredCvssSource = Annotated[CvssSource, pydantic.BeforeValidator(_current_source)]
 
 
 CvssVersion = Literal["3.0", "3.1", "4.0"]
@@ -54,8 +68,23 @@ _Stated = StrictFloat | StrictInt | StrictStr | None
 _D = TypeVar("_D", bound=Dto)
 
 
+class CvssPublisher(Model):
+    """A vendor that publishes CVSS statements, as CSAF's `document.publisher` names one: the
+    namespace URL identifies it. Declared by the vendor's feed (`feeds.yaml` `publisher`)."""
+
+    name: str = Field(min_length=1)
+    namespace: str
+
+    @pydantic.model_validator(mode="after")
+    def _absolute(self) -> Self:
+        if not contracts.is_view_value("finding-records", "cvss_publisher", self.model_dump()):
+            raise ValueError("a publisher's namespace is an absolute URI, as CSAF names one")
+        return self
+
+
 class CvssScore(Model):
-    """One score as one source stated it; `score` is None only for a 4.0 vector stated alone."""
+    """One score as one source stated it; `score` is None only for a 4.0 vector stated alone.
+    A vendor's statement, and only a vendor's, names its `publisher`."""
 
     source: CvssSource
     version: CvssVersion
@@ -64,10 +93,19 @@ class CvssScore(Model):
     document: str
     scored_by: str | None = None
     acquired_at: datetime | None = None
+    publisher: CvssPublisher | None = None
+
+    @pydantic.model_validator(mode="after")
+    def _vendor_named(self) -> Self:
+        if (self.source is CvssSource.VENDOR) != (self.publisher is not None):
+            raise ValueError("a vendor's statement, and only a vendor's, names its publisher")
+        return self
 
 
 class CvssStatement(Model):
-    """One source's statement as a view shows it: its score with FIRST's band beside it."""
+    """One source's statement as a view shows it: its score with FIRST's band beside it.
+    A vendor's names its `publisher` (traust-contracts#214). `product_scope`, the products a
+    vendor's score is for, is always null here: no statement is scoped to products."""
 
     source: CvssSource
     version: CvssVersion
@@ -77,6 +115,8 @@ class CvssStatement(Model):
     scored_by: str | None
     document: str
     acquired_at: datetime | None
+    publisher: CvssPublisher | None = None
+    product_scope: None = None
 
     @classmethod
     def of(cls, stated: CvssScore) -> Self:
@@ -84,7 +124,7 @@ class CvssStatement(Model):
         return cls(**stated.model_dump(), band=band)
 
     def stated(self) -> CvssScore:
-        return CvssScore(**self.model_dump(exclude={"band"}))
+        return CvssScore(**self.model_dump(exclude={"band", "product_scope"}))
 
     @pydantic.field_serializer("score", when_used="json")
     def _score(self, value: Decimal | None) -> str | None:
@@ -115,6 +155,16 @@ class AdvisoryCvss(Model):
     def from_bytes(cls, raw: bytes) -> AdvisoryCvss:
         try:
             return cls.model_validate_json(raw)
+        except pydantic.ValidationError as e:
+            raise ValidationError(
+                f"not an advisory CVSS build ({e.error_count()} problem(s))"
+            ) from e
+
+    @classmethod
+    def from_body(cls, body: object) -> AdvisoryCvss:
+        """A build from its parsed JSON body, refused as `from_bytes` refuses one."""
+        try:
+            return cls.model_validate(body)
         except pydantic.ValidationError as e:
             raise ValidationError(
                 f"not an advisory CVSS build ({e.error_count()} problem(s))"
@@ -231,6 +281,7 @@ def score_of(
     stated: object = None,
     scored_by: str | None = None,
     acquired_at: datetime | None = None,
+    publisher: CvssPublisher | None = None,
 ) -> CvssScore | None:
     """A score, or None when it can't be trusted: never a guess at a malformed one. The score
     is the one its vector computes (FIRST's formula), which a stated score must agree with."""
@@ -253,6 +304,7 @@ def score_of(
         document=document,
         scored_by=scored_by,
         acquired_at=acquired_at,
+        publisher=publisher,
     )
 
 
@@ -481,37 +533,51 @@ def osv_scores(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[Cvss
     return distinct(found)
 
 
-def rh_cve_scores(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[CvssScore, ...]:
-    """A Red Hat Security Data API CVE record's CVSS 3 score."""
+def rh_cve_scores(
+    raw: bytes, *, acquired_at: datetime | None = None, publisher: CvssPublisher | None = None
+) -> tuple[CvssScore, ...]:
+    """A vendor's CVE-wide CVSS 3 score from a Security Data API CVE record (the `rh-cve`
+    feed), named by the `publisher` its feed declares (`feeds.yaml`)."""
     record = _parsed(_RhCveRecord, raw, "a Red Hat Security Data CVE record")
     if record.cvss3 is None:
         return ()
+    if publisher is None:
+        raise ValidationError(f"rh-cve:{record.cve_id}: its feed declares no publisher")
     score = score_of(
-        CvssSource.RED_HAT,
+        CvssSource.VENDOR,
         record.cvss3.vector,
         document=f"rh-cve:{record.cve_id}",
         stated=record.cvss3.stated,
-        scored_by="redhat",
+        scored_by=publisher.name,
         acquired_at=acquired_at,
+        publisher=publisher,
     )
     return distinct([score])
 
 
 def csaf_scores(
-    raw: bytes, cve_id: str, *, acquired_at: datetime | None = None
+    raw: bytes,
+    cve_id: str,
+    *,
+    acquired_at: datetime | None = None,
+    publisher: CvssPublisher | None = None,
 ) -> tuple[CvssScore, ...]:
-    """A Red Hat CSAF VEX document's distinct CVSS 3 scores for `cve_id`, across product sets."""
+    """A vendor's CSAF VEX document's distinct CVSS 3 scores for `cve_id`, across product sets,
+    named by the `publisher` its feed declares (`feeds.yaml`)."""
     document = _parsed(_CsafDocument, raw, "a CSAF VEX document")
     name = document.meta.tracking.tracking_id or cve_id
+    if publisher is None:
+        raise ValidationError(f"csaf:{name}: its feed declares no publisher")
     found = [
         score_of(
-            CvssSource.RED_HAT,
+            CvssSource.VENDOR,
             entry.cvss_v3.vector,
             document=f"csaf:{name}",
             version=entry.cvss_v3.version,
             stated=entry.cvss_v3.stated,
-            scored_by="redhat",
+            scored_by=publisher.name,
             acquired_at=acquired_at,
+            publisher=publisher,
         )
         for vulnerability in document.vulnerabilities
         if (vulnerability.cve_id or "").upper() == cve_id.upper()
@@ -561,7 +627,15 @@ def distinct(scores: Iterable[CvssScore | None]) -> tuple[CvssScore, ...]:
     seen: dict[tuple[object, ...], CvssScore] = {}
     for score in scores:
         if score is not None:
-            key = (score.source, score.version, score.vector, score.document, score.scored_by)
+            namespace = None if score.publisher is None else score.publisher.namespace
+            key = (
+                score.source,
+                score.version,
+                score.vector,
+                score.document,
+                score.scored_by,
+                namespace,
+            )
             seen.setdefault((*key, score.score), score)
     return tuple(seen.values())
 

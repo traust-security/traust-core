@@ -4,18 +4,29 @@ review-surface records, version-gated conventions, and the strict-mode warnings.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+from functools import cache
 from pathlib import PurePath
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlparse
+
+import pydantic
+from pydantic import StrictBool, StrictFloat, StrictInt, StrictStr
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import UnresolvedTargetError
+from traust_core.v1.models.base import Dto
 from traust_core.v1.models.component_target import normalize_module_path, parse_component_purl
+from traust_core.v1.models.cvss import cvss_computed_score, severity_of
 from traust_core.v1.models.ledger import DocumentVerification
+from traust_core.v1.models.vocabulary import ImpactClassification, Severity
 from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.services.artifact_publishing import RedactionPolicy
 
@@ -38,6 +49,12 @@ DETERMINISTIC_STEPS_MIN_VERSION = (0, 60, 1)
 # doesn't require it, so reports written before this date stay valid.
 LLM_INTEGRATION_SINCE = "2026-11-02"
 LLM_INTEGRATION = "llm-integration"
+# Severity and dependency evidence rules (CVSS remediation plan step 6), for reports and scans
+# dated from this day; earlier ones are not corrected.
+SEVERITY_EVIDENCE_SINCE = "2026-12-21"
+_ELIMINATING = frozenset(
+    {ImpactClassification.VERSION_NOT_IN_RANGE, ImpactClassification.NOT_IMPORTED}
+)
 
 RECOMMENDED_CATEGORIES = {
     "injection",
@@ -69,14 +86,6 @@ _REPO_HOST_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
 _REPO_URL_RE = re.compile(r"^https://[a-z0-9.-]+/[^/]+/.+$", re.I)
 _LOCAL_FIXTURE_RE = re.compile(r"file:///[^;\s?#<>]*[^/;\s?#<>]")
 
-_BANDS = (("critical", 9.0), ("high", 7.0), ("medium", 4.0), ("low", 0.1))
-_BAND_ORDER = ["informational", "low", "medium", "high", "critical"]
-_DOWNGRADE_RATIONALE = re.compile(
-    r"deployment context|contextual|downgrad|base score|CVSS base|"
-    r"advisory (score|CVSS)|rated (low|medium|informational)|"
-    r"not attacker.reachable|reachab",
-    re.IGNORECASE,
-)
 
 # Families with their own schema whose findings carry no authored audit-report identity.
 _NON_AUDIT = (
@@ -166,6 +175,179 @@ def _require_llm_integration(
             f"{LLM_INTEGRATION_SINCE} — not_applicable when the llm-app detector finds no "
             "LLM use, citing it"
         )
+
+
+class _StatedDependency(Dto):
+    classification: ImpactClassification | None = None
+    impact_artifact: StrictStr | None = None
+    gap: StrictStr | None = None
+
+
+class _StatedCvss(Dto):
+    vector: StrictStr
+    score: StrictFloat | StrictInt | None = None
+
+
+class _StatedFinding(Dto):
+    id: StrictStr = "?"
+    severity: StrictStr = ""
+    advisory_backed: StrictBool | None = None
+    cvss: _StatedCvss | None = None
+    dependency: _StatedDependency | None = None
+
+
+_Named = Annotated[StrictStr, pydantic.StringConstraints(pattern=r"\S")]
+
+
+@cache
+def _gate_actions() -> frozenset[str]:
+    """The contract's `precision-gate-action` vocabulary, read once per process."""
+    return frozenset(contracts.enum_values("precision-gate-action"))
+
+
+class _FiredGate(Dto):
+    candidate: _Named
+    gate: _Named
+    action: StrictStr
+
+    @pydantic.field_validator("action")
+    @classmethod
+    def _contract_action(cls, value: str) -> str:
+        if value not in _gate_actions():
+            raise ValueError(f"{value!r} is not a precision-gate-action")
+        return value
+
+
+class _PrecisionGates(Dto):
+    crit_high_evaluated: StrictInt | StrictFloat
+    fired: tuple[_FiredGate, ...]
+
+    @pydantic.field_validator("crit_high_evaluated")
+    @classmethod
+    def _a_count(cls, value: float) -> float:
+        # JSON Schema's integer: a whole number, 0.0 included; a decoded overflow (inf) or
+        # NaN is no count, and never converted
+        whole = isinstance(value, int) or (math.isfinite(value) and value.is_integer())
+        if not whole or value < 0:
+            raise ValueError("crit_high_evaluated is a count")
+        return value
+
+
+class GateRecord(StrEnum):
+    """What a document states of its Precision Gate pass."""
+
+    MISSING = "missing"
+    MALFORMED = "malformed"
+    RECORDED = "recorded"
+
+
+class StatedEvidence(Dto):
+    """What the severity-evidence checks read of a report or scan, parsed once: the audit date,
+    whether its Precision Gate record is there and well formed, and the findings."""
+
+    audited: str
+    gates: GateRecord
+    findings: tuple[_StatedFinding, ...] = ()
+
+    @classmethod
+    def of_report(cls, report: Report) -> StatedEvidence | None:
+        meta = report.get("metadata") or {}
+        return cls._parsed(_audit_date(meta), meta, report.get("findings"))
+
+    @classmethod
+    def of_scan(cls, scan: Report) -> StatedEvidence | None:
+        # a scan's own date: never a cumulative stamp its extension bag may carry
+        return cls._parsed(
+            str(scan.get("scanned_at") or ""), scan.get("metadata") or {}, scan.get("findings")
+        )
+
+    @classmethod
+    def _parsed(cls, audited: str, meta: object, findings: object) -> StatedEvidence | None:
+        additional = meta.get("additional") if isinstance(meta, Mapping) else None
+        raw = additional.get("precision_gates") if isinstance(additional, Mapping) else None
+        try:
+            return cls(audited=audited, gates=_gate_record(raw), findings=findings or ())
+        except pydantic.ValidationError:
+            return None  # a shape the schema refuses is the schema's error, already reported
+
+
+def _gate_record(raw: object) -> GateRecord:
+    if raw is None:
+        return GateRecord.MISSING
+    try:
+        _PrecisionGates.model_validate(raw)
+    except pydantic.ValidationError:
+        return GateRecord.MALFORMED
+    return GateRecord.RECORDED
+
+
+def _check_dependency_evidence(
+    finding: _StatedFinding, name: str, result: ReportValidation
+) -> None:
+    dependency = finding.dependency
+    if dependency is None:
+        if finding.advisory_backed is True:
+            result.error(
+                f"{name}: an advisory-backed finding carries finding.dependency (advisory, "
+                "module, ecosystem, installed_version and any impact row's evidence)"
+            )
+        return
+    classification = dependency.classification
+    if classification is None:
+        return
+    if not (dependency.impact_artifact or "").strip():
+        result.error(
+            f"{name}: dependency.classification '{classification}' has no impact_artifact "
+            "behind it — reachability comes from a recorded impact analysis, never the audit"
+        )
+    if classification in _ELIMINATING and dependency.gap is None:
+        result.error(
+            f"{name}: a filed finding classified '{classification}' belongs in not_affected; "
+            "file it only when the evidence doesn't settle it (dependency.gap: undetermined)"
+        )
+
+
+def _check_cvss(finding: _StatedFinding, name: str, result: ReportValidation) -> None:
+    if finding.cvss is None:
+        return
+    vector = finding.cvss.vector
+    band = severity_of(vector)
+    if band is None:
+        result.error(f"{name}: the CVSS calculator can't score cvss.vector {vector!r}")
+        return
+    if finding.severity.lower() != band:
+        result.error(
+            f"{name}: severity '{finding.severity}' is not '{band}', the CVSS calculator's "
+            f"band for its vector {vector} — the severity is the vector's band (for an "
+            "advisory-backed finding, the selected authority's vector), with no class exempt"
+        )
+    stated, computed = finding.cvss.score, cvss_computed_score(vector)
+    if stated is not None and computed is not None and Decimal(str(stated)) != computed:
+        result.error(
+            f"{name}: cvss.score {stated} is not {computed}, the score the CVSS calculator "
+            f"computes for {vector} — omit the score or state the computed one"
+        )
+
+
+def check_severity_evidence(stated: StatedEvidence | None, result: ReportValidation) -> None:
+    """A report's or scan's findings dated from SEVERITY_EVIDENCE_SINCE: each severity is the
+    calculator's band for its own vector (and any stated score its score), an advisory-backed
+    finding carries its dependency evidence, a classification has its impact artifact behind
+    it and never eliminates a filed finding, and the run records its Precision Gate pass."""
+    if stated is None or not _audited_since({"date": stated.audited}, SEVERITY_EVIDENCE_SINCE):
+        return
+    if stated.gates is not GateRecord.RECORDED:
+        missing = stated.gates is GateRecord.MISSING
+        result.error(
+            f"metadata.additional.precision_gates is {'required' if missing else 'malformed'} "
+            f"from {SEVERITY_EVIDENCE_SINCE} — record crit_high_evaluated (a count) and fired "
+            "(each gate that changed a candidate: candidate, gate, action; an empty list is "
+            "legitimate)"
+        )
+    for i, finding in enumerate(stated.findings):
+        name = f"findings[{i}] ({finding.id})"
+        _check_dependency_evidence(finding, name, result)
+        _check_cvss(finding, name, result)
 
 
 def _gate(
@@ -267,6 +449,8 @@ def cross_validate(report: Report, result: ReportValidation) -> None:
                         f"peach_isolation_review.interfaces[{iface.get('name')}] "
                         f"references unknown finding ID: {fid}"
                     )
+
+    check_severity_evidence(StatedEvidence.of_report(report), result)
 
     lb = report.get("metadata", {}).get("loc_breakdown")
     if lb and lb.get("by_language"):
@@ -1026,6 +1210,8 @@ def cross_validate_vuln_findings(report: Report, result: ReportValidation) -> No
                     "must derive from metadata.repo_slug + scanned_ref"
                 )
 
+    check_severity_evidence(StatedEvidence.of_scan(report), result)
+
     sev_actual = Counter(str(f.get("severity", "")).lower() for f in findings)
     declared = {
         "total": len(findings),
@@ -1288,13 +1474,6 @@ def _repository_parses(url: str) -> bool:
     )
 
 
-def _band_of(score: float) -> str:
-    for name, floor in _BANDS:
-        if score >= floor:
-            return name
-    return "informational"
-
-
 def strict_checks(report: Report, result: ReportValidation, context: CheckContext) -> None:
     # Evidence may quote target code, but an unredacted live secret in a report is an incident.
     for hit in context.redaction.scan(json.dumps(report, ensure_ascii=False)):
@@ -1394,30 +1573,25 @@ def strict_checks(report: Report, result: ReportValidation, context: CheckContex
         sev = str(f.get("severity", "")).lower()
         if "cvss" not in f and sev != "informational":
             result.warn(f"Strict: findings[{i}] ({f.get('id', '?')}): missing CVSS scoring")
-        score = (f.get("cvss") or {}).get("score")
-        if score is not None:
-            if sev == "informational":
-                msg = (
-                    f"findings[{i}] ({f.get('id', '?')}): 'informational' "
-                    f"finding carries CVSS {score} — informational findings "
-                    "are never scored; set the severity the score implies "
-                    f"('{_band_of(float(score))}') or drop the cvss block"
-                )
-                # >= 7 is the proven data-corruption class; lower legacy scores only warn
-                if float(score) >= 7.0:
-                    result.error(msg)
-                elif float(score) > 0.0:
-                    result.warn("Strict: " + msg)
-            elif sev in _BAND_ORDER:
-                gap = _BAND_ORDER.index(_band_of(float(score))) - _BAND_ORDER.index(sev)
-                if gap >= 2 and not _DOWNGRADE_RATIONALE.search(f.get("description", "")):
-                    result.warn(
-                        f"Strict: findings[{i}] ({f.get('id', '?')}): severity "
-                        f"'{sev}' is {gap} bands below the CVSS {score} band "
-                        f"('{_band_of(float(score))}') with no stated rationale — "
-                        "when an upstream advisory score is contextually "
-                        "downgraded, the description must say so and why"
-                    )
+        cvss = f.get("cvss") or {}
+        score = cvss.get("score")
+        if score is not None and sev == "informational":
+            band = severity_of(cvss.get("vector"))
+            fix = (
+                f"set the severity its vector computes ('{band}') or drop the cvss block"
+                if band not in (None, Severity.INFORMATIONAL)
+                else "its vector computes no scored band, so drop the cvss block"
+            )
+            msg = (
+                f"findings[{i}] ({f.get('id', '?')}): 'informational' "
+                f"finding carries CVSS {score} — informational findings "
+                f"are never scored; {fix}"
+            )
+            # >= 7 is the proven data-corruption class; lower legacy scores only warn
+            if float(score) >= 7.0:
+                result.error(msg)
+            elif float(score) > 0.0:
+                result.warn("Strict: " + msg)
         if sev in ("critical", "high") and not f.get("attack_pattern"):
             result.warn(
                 f"Strict: findings[{i}] ({f.get('id', '?')}): {sev} finding "

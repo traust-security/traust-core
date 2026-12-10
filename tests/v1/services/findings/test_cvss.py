@@ -1,4 +1,4 @@
-"""The score a finding shows: NIST > GHSA > CNA > ADP > Red Hat > scanner, 3.1 before 3.0,
+"""The score a finding shows: NIST > GHSA > CNA > ADP > vendor > scanner, 3.1 before 3.0,
 and 4.0 only when no source has a 3.x score."""
 
 from __future__ import annotations
@@ -7,7 +7,13 @@ from decimal import Decimal
 
 import pytest
 
-from traust_core.v1.models.cvss import CvssScore, CvssSource, scanner_score, score_of
+from traust_core.v1.models.cvss import (
+    CvssPublisher,
+    CvssScore,
+    CvssSource,
+    scanner_score,
+    score_of,
+)
 from traust_core.v1.services.findings.cvss import PRECEDENCE, effective
 
 V31 = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 8.1
@@ -16,8 +22,14 @@ V30 = "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"  # 9.1
 V40 = "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
 
 
+VENDOR = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
+
+
 def _score(source: CvssSource, vector: str, stated: str | None = None) -> CvssScore:
-    made = score_of(source, vector, document=f"test:{source.value}", stated=stated)
+    publisher = VENDOR if source is CvssSource.VENDOR else None
+    made = score_of(
+        source, vector, document=f"test:{source.value}", stated=stated, publisher=publisher
+    )
     assert made is not None
     return made
 
@@ -29,13 +41,13 @@ def test_each_tier_wins_over_every_tier_below_it(winner: CvssSource) -> None:
     assert effective(scores).source is winner  # rank decides, never the higher number
 
 
-def test_the_order_is_nist_ghsa_cna_adp_red_hat_scanner() -> None:
+def test_the_order_is_nist_ghsa_cna_adp_vendor_scanner() -> None:
     assert PRECEDENCE == (
         CvssSource.NIST,
         CvssSource.GHSA,
         CvssSource.CNA,
         CvssSource.ADP,
-        CvssSource.RED_HAT,
+        CvssSource.VENDOR,
         CvssSource.SCANNER,
     )
 
@@ -46,7 +58,7 @@ def test_within_a_source_31_wins_over_30_even_when_lower() -> None:
 
 
 def test_a_sources_30_still_wins_over_a_lower_sources_31() -> None:
-    result = effective([_score(CvssSource.CNA, V30), _score(CvssSource.RED_HAT, V31_CRIT)])
+    result = effective([_score(CvssSource.CNA, V30), _score(CvssSource.VENDOR, V31_CRIT)])
     assert (result.source, result.chosen.version) == (CvssSource.CNA, "3.0")  # type: ignore[union-attr]
 
 
@@ -64,7 +76,7 @@ def test_the_scanners_vector_ranks_last() -> None:
     scanner = scanner_score(V31_CRIT, document="occurrence:1")
     assert scanner is not None and scanner.source is CvssSource.SCANNER
     assert effective([scanner]).source is CvssSource.SCANNER
-    assert effective([scanner, _score(CvssSource.RED_HAT, V31)]).source is CvssSource.RED_HAT
+    assert effective([scanner, _score(CvssSource.VENDOR, V31)]).source is CvssSource.VENDOR
     assert scanner_score(None, document="occurrence:1") is None
 
 
@@ -108,5 +120,5 @@ def test_the_40_fallback_takes_sources_in_the_same_order_and_the_highest_on_a_ti
 def test_a_zero_score_is_a_real_score_and_can_win() -> None:
     zero = _score(CvssSource.NIST, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N")
     assert zero.score == Decimal("0.0")
-    result = effective([zero, _score(CvssSource.RED_HAT, V31_CRIT)])
+    result = effective([zero, _score(CvssSource.VENDOR, V31_CRIT)])
     assert (result.source, result.score) == (CvssSource.NIST, Decimal("0.0"))

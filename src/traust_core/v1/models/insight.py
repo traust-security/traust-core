@@ -27,7 +27,7 @@ from traust_core.v1.models.base import Model
 from traust_core.v1.models.code_facts import LanguageCount
 from traust_core.v1.models.common import TimeBucket, TimeWindow
 from traust_core.v1.models.compliance import ComplianceRollup, DocVariance
-from traust_core.v1.models.cvss import CvssSource
+from traust_core.v1.models.cvss import StoredCvssSource
 from traust_core.v1.models.dependencies import ExposureRollup
 from traust_core.v1.models.detection_quality import ComplianceCalibration, CriticalMiss, Scorecard
 from traust_core.v1.models.findings import (
@@ -254,7 +254,7 @@ class FindingHeadline(Model):
 class TopFinding(FindingHeadline):
     """The rollup's top cut, which also says who stated `cvss_score`."""
 
-    cvss_source: CvssSource | None = None
+    cvss_source: StoredCvssSource | None = None
 
 
 class ContainerReport(Model):
@@ -380,7 +380,7 @@ class AcceptedRisk(Model):
     title: str
     severity: Severity | None  # None: unrated
     cvss_score: Decimal | None = None
-    cvss_source: CvssSource | None = None  # who stated `cvss_score`
+    cvss_source: StoredCvssSource | None = None  # who stated `cvss_score`
     accepted_at: datetime | None = None
     accepted_by: str | None = None
     rationale: str | None = None

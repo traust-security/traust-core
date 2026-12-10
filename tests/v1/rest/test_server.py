@@ -25,6 +25,11 @@ REGISTRY = Path(__file__).parents[2] / "fixtures" / "operations" / "model-regist
 
 # A store from before 0009 carries neither the role column nor 0010's triggers on it.
 _BEFORE_ROLE = (
+    # 0011's finding package goes first: a store before 0009 predates it too
+    "DROP INDEX idx_finding_package",
+    "ALTER TABLE finding DROP COLUMN fork",
+    "ALTER TABLE finding DROP COLUMN distribution",
+    "ALTER TABLE finding DROP COLUMN package_id",
     "DROP TRIGGER artifact_role_report_insert",
     "DROP TRIGGER artifact_role_report_update",
     "DROP TRIGGER artifact_reject_rowid_update",
@@ -371,7 +376,7 @@ def test_db_upgrade_pre_channel_destructive_remainder_needs_acknowledgement(
 
     code, out = run(["--config", str(config), "db", "upgrade", "--apply", "--allow-destructive"])
     assert code == 0
-    assert "applied 2 upgrade(s)" in out
+    assert "applied 3 upgrade(s)" in out
     assert "0009_artifact_role" in out
     probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
     assert "role" in {c["name"] for c in probe.get_columns("artifact")}
@@ -433,4 +438,7 @@ def test_db_upgrade_names_what_it_ran_when_another_open_stamped_first(
     assert exit_code.value.code == 0
     out = capsys.readouterr().out
     assert "on the channel: 0 script(s) stamped as applied (verified): nothing" in out
-    assert "applied 2 upgrade(s): 0009_artifact_role, 0010_artifact_role_report" in out
+    assert (
+        "applied 3 upgrade(s): 0009_artifact_role, 0010_artifact_role_report, 0011_finding_package"
+        in out
+    )

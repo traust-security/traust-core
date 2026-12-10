@@ -11,8 +11,16 @@ from traust_core.v1.context.config import DatabaseConfig
 from traust_core.v1.errors import ConfigError
 from traust_core.v1.repositories import ObjectKey
 
+# A store from before 0011 carries no finding package: its columns and index.
+_BEFORE_FINDING_PACKAGE = (
+    "DROP INDEX idx_finding_package",
+    "ALTER TABLE finding DROP COLUMN fork",
+    "ALTER TABLE finding DROP COLUMN distribution",
+    "ALTER TABLE finding DROP COLUMN package_id",
+)
 # A store from before 0009 carries neither the role column nor 0010's triggers on it.
 _BEFORE_ROLE = (
+    *_BEFORE_FINDING_PACKAGE,  # 0011's shape goes first: a store before 0009 predates it too
     "DROP TRIGGER artifact_role_report_insert",
     "DROP TRIGGER artifact_role_report_update",
     "DROP TRIGGER artifact_reject_rowid_update",
@@ -615,7 +623,7 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
     assert "role" not in {c["name"] for c in probe.get_columns("artifact")}
 
     applied = context.apply_db_upgrades(allow_destructive=True)
-    assert [upgrade.name for upgrade in applied][-1] == "0010_artifact_role_report"
+    assert [upgrade.name for upgrade in applied][-1] == "0011_finding_package"
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
 
@@ -636,6 +644,7 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
     assert [upgrade.name for upgrade in pending] == [
         "0009_artifact_role",
         "0010_artifact_role_report",
+        "0011_finding_package",
     ]
     assert pending[0].destructive  # the reason is visible before the apply refuses
     assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
@@ -670,7 +679,8 @@ def test_a_pre_channel_store_missing_0010s_guards_is_never_stamped_as_carrying_t
     # one name alone would stamp it while the runner never installs the rest.
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:
-        for statement in statements:
+        # a store missing 0010's guards predates 0011 too: its finding package goes first
+        for statement in (*_BEFORE_FINDING_PACKAGE, *statements):
             connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DROP TABLE db_upgrade")  # the shape before the channel
     engine.dispose()
@@ -678,7 +688,10 @@ def test_a_pre_channel_store_missing_0010s_guards_is_never_stamped_as_carrying_t
     verified, remainder = Context(Config(home=tmp_path)).channel_plan()
 
     assert "0010_artifact_role_report" not in [upgrade.name for upgrade in verified]
-    assert [upgrade.name for upgrade in remainder] == ["0010_artifact_role_report"]
+    assert [upgrade.name for upgrade in remainder] == [
+        "0010_artifact_role_report",
+        "0011_finding_package",
+    ]
 
 
 def test_the_data_channel_applies_only_after_the_db_contract(

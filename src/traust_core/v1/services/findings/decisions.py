@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -8,6 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
+
+import pydantic
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import (
@@ -27,6 +30,7 @@ from traust_core.v1.models.artifacts import (
     ThreatModelArtifact,
     TriageArtifact,
     ValidationArtifact,
+    VulnFindingsArtifact,
 )
 from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
@@ -52,6 +56,8 @@ from traust_core.v1.models.findings import (
     RecordDecision,
     Restatement,
     ReviewItem,
+    StatedAdvisory,
+    StatedRow,
     StatementKey,
     TriageInput,
     TriageItem,
@@ -95,6 +101,7 @@ from traust_core.v1.repositories.objects import ObjectKey, ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog, record_artifact, stored_bytes
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings import state_history
+from traust_core.v1.services.findings.intake import UnboundRowError
 from traust_core.v1.services.findings.precedents import FindingPrecedents
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.records import FindingRecords
@@ -111,11 +118,23 @@ from traust_core.v1.services.validation import (
 )
 
 if TYPE_CHECKING:
-    from traust_core.v1.services.exposure import AdvisoryCvssReader
+    from traust_core.v1.services.exposure import AdvisoryCvssReader, StoredAdvisories
+    from traust_core.v1.services.findings.intake import FindingIntake
     from traust_core.v1.services.operations import OpsService
 
 
 log = logging.getLogger(__name__)
+
+# the documents whose rows state an advisory's `finding.dependency` (traust-contracts#190)
+_STATED_DOCUMENTS = {
+    ReportArtifact.schema: ReportArtifact,
+    VulnFindingsArtifact.schema: VulnFindingsArtifact,
+}
+
+
+def _gapped(row: StatedAdvisory) -> bool:
+    return row.dependency is not None and row.dependency.gap is not None
+
 
 _CLASSIFIERS = {
     "validity": "validity",
@@ -158,9 +177,13 @@ class FindingDecisions:
         hosts: Collection[str] = DEFAULT_FORGE_HOSTS,
         recording: OpsService | None = None,
         cvss: AdvisoryCvssReader | None = None,
+        intake: FindingIntake | None = None,
+        advisories: StoredAdvisories | None = None,
     ) -> None:
         self._uow = uow
         self._cvss = cvss
+        self._intake = intake  # binds a prepared item to its row (`_stated`)
+        self._advisories = advisories
         self._inventory = Inventory(uow)
         self._log = AssessmentLog(uow)
         self._records = FindingRecords(uow)
@@ -532,6 +555,7 @@ class FindingDecisions:
         precedents = self._precedents.for_findings(
             {o.finding_id: where[o.id] for o in occurrences}, PRECEDENTS_PER_FINDING
         )
+        stated = self._stated(assessment)
         return TriageInput(
             subject=subject,
             findings=FindingContext(),
@@ -543,9 +567,92 @@ class FindingDecisions:
                     occurrence=o,
                     locations=tuple(where[o.id]),
                     precedents=tuple(precedents.get(o.finding_id, ())),
+                    stated=stated.get(o.finding_id),
                 )
                 for o in occurrences
             ),
+        )
+
+    def _stated(self, assessment: Assessment) -> dict[UUID, tuple[StatedAdvisory, ...]]:
+        """Each admitted finding's advisory evidence, every row of the assessment's report or
+        scan bound to it in row order, each bound as recording identified it. A finding with
+        no readable bound row is left out: unknown, never "no gap". A finding whose evidence is
+        incomplete keeps its readable rows only when one states a gap: nothing missing can take
+        that gap away. Its evidence is incomplete when a bound row is unreadable, or a gapped
+        row binds it and another finding at once (which one's gap it is can't be told). Every
+        finding's is incomplete when a document can't be read or bound, or a gapped or
+        unreadable row binds none (a rebaseline may have moved its finding): either may state a
+        gap for any of them. An ungapped row no one finding owns can hide no gap, so it changes
+        nothing. None of these fails the request; a store failure or a
+        corrupt claim history still raises. The warnings name the failure's class, never its
+        text: that quotes the document."""
+        if self._intake is None:
+            return {}
+        stated: dict[UUID, list[StatedAdvisory]] = defaultdict(list)
+        incomplete: set[UUID] = set()
+        # a document it can't read, or a gapped row it can't attribute, may be any finding's
+        anyones = False
+        for _, artifact in self._log.documents([assessment], list(_STATED_DOCUMENTS)):
+            try:
+                doc = _STATED_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
+            except (NotFoundError, ValidationError) as error:
+                self._degraded(assessment, artifact, error, "can't be read")
+                anyones = True
+                continue
+            try:
+                rows = self._intake.row_candidates(
+                    assessment, doc, artifact_id=artifact.id, advisories=self._advisories
+                )
+            except UnboundRowError as error:
+                self._degraded(assessment, artifact, error, "can't be bound to its findings")
+                anyones = True
+                continue
+            raws = json.loads(doc.payload)["findings"]
+            unattributed = ambiguous = 0  # readable gapped rows no one finding owns
+            for i, (raw, bound) in enumerate(zip(raws, rows, strict=True)):
+                row: StatedAdvisory | None
+                try:
+                    row = StatedAdvisory.of_row(StatedRow.model_validate(raw))
+                except pydantic.ValidationError as error:
+                    self._degraded(assessment, artifact, error, f"states row {i} unreadably")
+                    row = None
+                if row is not None and len(bound) == 1:
+                    stated[next(iter(bound))].append(row)
+                elif row is not None and not _gapped(row):
+                    continue  # unattributed, but it states no gap a finding could lack
+                elif bound:
+                    incomplete |= bound  # unreadable, or gapped and binding two findings
+                    ambiguous += row is not None
+                else:
+                    anyones = True  # gapped or unreadable, and binding none
+                    unattributed += row is not None
+            for reason, count in (("unattributed", unattributed), ("ambiguous", ambiguous)):
+                if count:
+                    # in fields the deployed formatter keeps (reason, count), never the rows'
+                    # text; an unreadable row has its own warning
+                    log.warning(
+                        "assessment %s: artifact %s has %d gapped row(s) binding %s: their "
+                        "findings' evidence is incomplete",
+                        assessment.id,
+                        artifact.id,
+                        count,
+                        "no finding" if reason == "unattributed" else "several findings",
+                        extra={"reason": reason, "count": count},
+                    )
+        return {
+            f: tuple(rows)
+            for f, rows in stated.items()
+            if not (anyones or f in incomplete) or any(map(_gapped, rows))
+        }
+
+    @staticmethod
+    def _degraded(assessment: Assessment, artifact: Artifact, error: Exception, what: str) -> None:
+        log.warning(
+            "assessment %s: artifact %s %s",
+            assessment.id,
+            artifact.id,
+            what,
+            extra={"error_type": type(error).__name__},
         )
 
     def check(self, doc: TriageArtifact, checkout: Path) -> LintReport:

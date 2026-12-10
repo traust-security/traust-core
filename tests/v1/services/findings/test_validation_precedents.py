@@ -22,7 +22,7 @@ from traust_core.v1.models.validation import (
     ValidationRecordResult,
 )
 from traust_core.v1.models.vocabulary import SourceType
-from traust_core.v1.repositories import ObjectKey, ObjectRef
+from traust_core.v1.repositories import ObjectKey
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.findings.records import FindingRecords
 from traust_core.v1.services.validation import ValidationRecords, validation_link
@@ -148,14 +148,14 @@ def test_unavailable_evidence_is_excluded_with_a_reason(
     if fault == "corrupt":
         world.harness.objects.put(ObjectKey.parse(artifact.uri), b"corrupted evidence")
     else:
-        stat = world.harness.objects.stat
+        read = world.harness.objects.read
 
-        def missing(key: ObjectKey) -> ObjectRef:
+        def missing(key: ObjectKey, sha256: str) -> bytes:
             if str(key) == artifact.uri:
                 raise NotFoundError("recorded object unavailable")
-            return stat(key)
+            return read(key, sha256)
 
-        monkeypatch.setattr(world.harness.objects, "stat", missing)
+        monkeypatch.setattr(world.harness.objects, "read", missing)
     assert world.precedents() == []
     assert "unverifiable-evidence" in caplog.text
     decision = world.harness.decisions.get(result.findings[0].decision_id)
@@ -171,10 +171,10 @@ def test_object_store_operational_failures_propagate(
 ) -> None:
     sound(world)
 
-    def failed(key: ObjectKey) -> ObjectRef:
+    def failed(key: ObjectKey, sha256: str) -> bytes:
         raise RepositoryError("object service unavailable")
 
-    monkeypatch.setattr(world.harness.objects, "stat", failed)
+    monkeypatch.setattr(world.harness.objects, "read", failed)
     with pytest.raises(RepositoryError, match="object service unavailable"):
         world.precedents()
 
@@ -279,17 +279,17 @@ def test_batch_reads_shared_evidence_once_and_outside_transactions(
     def finish(connection: sa.Connection) -> None:
         active.discard(connection)
 
-    get = world.harness.objects.get
+    read = world.harness.objects.read
 
-    def outside(ref: ObjectRef) -> bytes:
+    def outside(key: ObjectKey, sha256: str) -> bytes:
         assert not active, "artifact read held a database transaction"
-        reads[str(ref.key)] += 1
-        return get(ref)
+        reads[str(key)] += 1
+        return read(key, sha256)
 
     sa.event.listen(world.harness.engine, "begin", begin)
     sa.event.listen(world.harness.engine, "rollback", finish)
     sa.event.listen(world.harness.engine, "commit", finish)
-    monkeypatch.setattr(world.harness.objects, "get", outside)
+    monkeypatch.setattr(world.harness.objects, "read", outside)
     try:
         assert set(world.precedents()) == {o.decision_id for o in result.findings}
         assert len(reads) == 2 and set(reads.values()) == {1}
@@ -402,10 +402,10 @@ def test_scanner_to_recorded_validation_to_triage_uses_producer_supplied_symbols
 def test_empty_validation_candidates_need_no_io(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def unexpected(key: ObjectKey) -> ObjectRef:
+    def unexpected(key: ObjectKey, sha256: str) -> bytes:
         raise AssertionError("unexpected artifact read")
 
-    monkeypatch.setattr(world.harness.objects, "stat", unexpected)
+    monkeypatch.setattr(world.harness.objects, "read", unexpected)
     assert world.records().check_refutations([]) == ()
 
 
@@ -447,10 +447,10 @@ def test_unnecessary_validation_evidence_is_not_read(
             world = replace(world, assessment_id=saved_id(assessment))
         uow.commit()
 
-    def unnecessary(key: ObjectKey) -> ObjectRef:
+    def unnecessary(key: ObjectKey, sha256: str) -> bytes:
         raise RepositoryError("irrelevant validation evidence was read")
 
-    monkeypatch.setattr(world.harness.objects, "stat", unnecessary)
+    monkeypatch.setattr(world.harness.objects, "read", unnecessary)
     (item,) = world.services.findings.decisions.prepare(world.assessment_id).items
     assert [p.decision.id for p in item.precedents] == expected
 
@@ -685,10 +685,10 @@ def test_a_human_override_during_evidence_reads_is_seen_before_returning_context
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sound(world)
-    get = world.harness.objects.get
+    read = world.harness.objects.read
     overridden = False
 
-    def override(ref: ObjectRef) -> bytes:
+    def override(key: ObjectKey, sha256: str) -> bytes:
         nonlocal overridden
         if not overridden:
             overridden = True
@@ -700,8 +700,8 @@ def test_a_human_override_during_evidence_reads_is_seen_before_returning_context
                     occurred_at=samples.LATER,
                 )
                 uow.commit()
-        return get(ref)
+        return read(key, sha256)
 
-    monkeypatch.setattr(world.harness.objects, "get", override)
+    monkeypatch.setattr(world.harness.objects, "read", override)
     assert world.precedents() == []
     assert overridden

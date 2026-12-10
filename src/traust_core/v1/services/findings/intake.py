@@ -16,7 +16,7 @@ from traust_core.v1.errors import (
     IntegrityError,
     ValidationError,
 )
-from traust_core.v1.models.artifacts import ReportArtifact
+from traust_core.v1.models.artifacts import ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.assessment import Assessment, AssessmentIntakeBindings
 from traust_core.v1.models.common import CodeHash, CodeSpan
 from traust_core.v1.models.cvss import cvss_computed_score
@@ -51,6 +51,7 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
+from traust_core.v1.services.findings.exposures import recorded_identities
 from traust_core.v1.services.findings.identity import IdentityPolicy
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
 from traust_core.v1.services.findings.review import request
@@ -58,10 +59,16 @@ from traust_core.v1.services.findings.taxonomy import TaxonomyPolicy
 from traust_core.v1.services.portfolio import Inventory
 
 if TYPE_CHECKING:
-    from traust_core.v1.services.exposure import AdvisoryCvssReader
+    from traust_core.v1.services.exposure import AdvisoryCvssReader, StoredAdvisories
     from traust_core.v1.services.ledger import LedgerService
 
 log = logging.getLogger(__name__)
+
+
+class UnboundRowError(ValidationError):
+    """A stored document's row the current identity rules can't fingerprint: the document's
+    content, never the store's, so a reader may leave its findings unknown."""
+
 
 CATEGORY = "category"
 # A finding's OWASP Top 10 for LLM Applications categories, one label each.
@@ -192,7 +199,8 @@ class FindingIntake:
                             )
                         )
             uow.commit()
-        self._restamp(finding_id for finding_id, _ in taken.values())
+        # every candidate's finding: two rows sharing a label may be two findings
+        self._restamp(finding_id for _, (finding_id, _) in took)
         return IntakeResult(
             findings={label: finding_id for label, (finding_id, _) in taken.items()},
             created=tuple(dict.fromkeys(f for f, new in taken.values() if new)),
@@ -284,14 +292,22 @@ class FindingIntake:
         return found
 
     def bindings(
-        self, assessment: Assessment, doc: ReportArtifact, *, strict: bool = False
+        self,
+        assessment: Assessment,
+        doc: ReportArtifact,
+        *,
+        artifact_id: UUID | None = None,
+        strict: bool = False,
+        advisories: StoredAdvisories | None = None,
     ) -> AssessmentIntakeBindings:
         """The report's row labels bound to the findings its assessment admitted — the rule
         the `intake_bindings` doors serve. A row that identifies no admitted finding is left
         out; a view read just carries no prose for it. `strict` (the doors) refuses an
         admitted finding no row covers. Coverage counts every row, not the label map: a
         report may repeat a label across rows naming different findings."""
-        rows = self.row_findings(assessment, doc, strict=strict)
+        rows = self.row_findings(
+            assessment, doc, artifact_id=artifact_id, strict=strict, advisories=advisories
+        )
         bound = {
             Label(row.id): finding_id
             for row, finding_id in zip(doc.findings, rows, strict=True)
@@ -300,34 +316,89 @@ class FindingIntake:
         return AssessmentIntakeBindings(findings=bound)
 
     def row_findings(
-        self, assessment: Assessment, doc: ReportArtifact, *, strict: bool = False
+        self,
+        assessment: Assessment,
+        doc: ReportArtifact | VulnFindingsArtifact,
+        *,
+        artifact_id: UUID | None = None,
+        strict: bool = False,
+        advisories: StoredAdvisories | None = None,
     ) -> list[UUID | None]:
-        """Each report row's admitted finding, in row order (None for a row that identifies
-        none): the per-row binding a reader uses to pick a finding's own row even when two
-        rows share a label. `strict` refuses an admitted finding no row covers. The
-        repository and its retained claim identities are read once for the whole report,
-        not once per row."""
-        assert assessment.id is not None
-        with self._uow as uow:
-            _, repository = self._inventory.resolve(assessment.repository_ref_id)
-            assert repository.id is not None
-            repository_id = repository.id
-            admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)}
-            identities, _ = self._claimed_identities(uow, repository_id)
-            rows: list[UUID | None] = []
-            for candidate in FindingCandidate.of_report(doc.findings, repository_id):
-                fingerprint = self._fingerprint(
-                    repository, self._validate(candidate), "intake binding"
-                )
-                found = self._match(
-                    uow, repository_id, (fingerprint.algo, fingerprint.value), identities
-                )
-                rows.append(found.id if found is not None and found.id in admitted else None)
-        if strict and {f for f in rows if f is not None} != admitted:
+        """Each report or scan row's admitted finding, in row order (None for a row that
+        identifies none, or two: `row_candidates`): the per-row binding a reader uses to pick
+        a finding's own row even when two rows share a label. `strict` refuses an admitted
+        finding no row covers."""
+        rows = [
+            next(iter(bound)) if len(bound) == 1 else None
+            for bound in self.row_candidates(
+                assessment, doc, artifact_id=artifact_id, advisories=advisories
+            )
+        ]
+        if strict and {f for f in rows if f is not None} != set(self._admitted(assessment)):
             raise IntegrityError(
                 f"assessment {assessment.id}: report labels do not cover its admitted findings"
             )
         return rows
+
+    def row_candidates(
+        self,
+        assessment: Assessment,
+        doc: ReportArtifact | VulnFindingsArtifact,
+        *,
+        artifact_id: UUID | None = None,
+        advisories: StoredAdvisories | None = None,
+    ) -> list[frozenset[UUID]]:
+        """Each report or scan row's admitted findings, in row order: empty for a row that
+        identifies none, one for a bound row. With `advisories`, a row naming a stored
+        advisory is tried by each identity recording may have given it
+        (`recorded_identities`): an advisory stored only after the assessment was recorded
+        leaves its occurrence under the report identity, and an omitted ecosystem may have
+        resolved before the advisory named the module in another. Two findings mean two
+        identities bind two (an alias stored later names another row's exposure): which one
+        recording bound can't be told. An identity the current rules can't compute is no
+        candidate (recording couldn't have used it either); a row with none raises
+        `UnboundRowError`. The repository and its retained claim identities are read once for
+        the whole document, not per row."""
+        # NEED(report-row-binding): rows intake recorded for `artifact_id` (contracts#215's
+        # `report_row_binding`, traust-core#592) bind first, a held row to none; only a
+        # document recorded before them is rebuilt below (D31).
+        assert assessment.id is not None
+        admitted = set(self._admitted(assessment))
+        with self._uow as uow:
+            _, repository = self._inventory.resolve(assessment.repository_ref_id)
+            assert repository.id is not None
+            repository_id = repository.id
+            identities, _ = self._claimed_identities(uow, repository_id)
+            rows: list[frozenset[UUID]] = []
+            stated = (
+                FindingCandidate.of_report(doc.findings, repository_id)
+                if isinstance(doc, ReportArtifact)
+                else FindingCandidate.of_scan(doc.findings, repository_id)
+            )
+            for tried_identities in recorded_identities(doc, stated, advisories):
+                fingerprints, refused = [], None
+                for tried in tried_identities:
+                    try:
+                        fingerprints.append(
+                            self._fingerprint(repository, self._validate(tried), "intake binding")
+                        )
+                    except ValidationError as error:
+                        refused = error
+                if not fingerprints:
+                    raise UnboundRowError(
+                        f"assessment {assessment.id}: row {len(rows)} has no identity"
+                    ) from refused
+                found = (
+                    self._match(uow, repository_id, (f.algo, f.value), identities)
+                    for f in fingerprints
+                )
+                rows.append(frozenset(f.id for f in found if f is not None and f.id in admitted))
+        return rows
+
+    def _admitted(self, assessment: Assessment) -> list[UUID]:
+        assert assessment.id is not None
+        with self._uow as uow:
+            return [o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)]
 
     def _claimed_identities(
         self, uow: TraustUnitOfWork, repository_id: UUID

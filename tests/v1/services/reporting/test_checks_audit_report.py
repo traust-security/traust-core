@@ -286,12 +286,14 @@ def test_strict_cvss_and_attack_pattern(context: CheckContext) -> None:
         ("informational", 7.7, "x", "error"),
         ("informational", 3.1, "x", "warn"),
         ("informational", 0.0, "x", None),
-        ("low", 9.1, "plain description of the issue", "warn"),
+        # the two-band warning is gone with its rationale regex: neither a plain description
+        # nor the old rationale wording warns (the severity-evidence errors own the band)
+        ("low", 9.1, "plain description of the issue", None),
         ("low", 9.1, "contextually downgraded from the advisory score", None),
         ("high", 7.5, "x", None),
     ],
 )
-def test_strict_severity_must_follow_the_cvss_band(
+def test_strict_an_informational_finding_is_never_scored(
     context: CheckContext, severity: str, score: float, description: str, outcome: str | None
 ) -> None:
     r = valid_report()
@@ -299,8 +301,48 @@ def test_strict_severity_must_follow_the_cvss_band(
     r["findings"][0]["cvss"] = {"score": score, "vector": "CVSS:3.1/AV:N"}
     result = ReportValidation("<test>")
     strict_checks(r, result, context)
-    banded = [m for m in result.errors + result.warnings if "band" in m or "never scored" in m]
+    banded = [
+        m
+        for m in result.errors + result.warnings
+        if "band" in m or "never scored" in m or "bands below" in m
+    ]
     assert (("error" if result.errors else "warn") if banded else None) == outcome, banded
+
+
+@pytest.mark.parametrize(
+    "cvss",
+    [
+        {"score": 7.7},
+        {"score": 7.7, "vector": "CVSS:3.1/AV:N"},
+        # computes 0.0: its band is informational already, so the score is what to drop
+        {"score": 7.7, "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"},
+    ],
+)
+def test_strict_an_unscorable_informational_score_says_drop_the_block(
+    context: CheckContext, cvss: dict[str, Any]
+) -> None:
+    r = valid_report()
+    r["findings"][0]["severity"] = "informational"
+    r["findings"][0]["cvss"] = cvss
+    result = ReportValidation("<test>")
+    strict_checks(r, result, context)
+    [error] = [e for e in result.errors if "never scored" in e]
+    assert "drop the cvss block" in error
+    assert "unscorable" not in error and "set the severity" not in error
+
+
+def test_strict_an_informational_finding_names_the_band_its_vector_computes(
+    context: CheckContext,
+) -> None:
+    r = valid_report()
+    r["findings"][0]["severity"] = "informational"
+    r["findings"][0]["cvss"] = {
+        "score": 7.5,
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+    }
+    result = ReportValidation("<test>")
+    strict_checks(r, result, context)
+    assert any("('high')" in e for e in result.errors), result.errors
 
 
 def test_strict_category_vocabulary_from_0_15(context: CheckContext) -> None:
