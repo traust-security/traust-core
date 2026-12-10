@@ -653,11 +653,9 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
             ),
             id="partial",
         ),
-        pytest.param(  # the name is there, on the wrong table
+        pytest.param(  # every name is there, one guard on the wrong table
             (
-                "DROP TRIGGER artifact_role_report_insert",
                 "DROP TRIGGER artifact_role_report_update",
-                "DROP TRIGGER artifact_reject_rowid_update",
                 "CREATE TRIGGER artifact_role_report_update BEFORE UPDATE ON repository "
                 "BEGIN SELECT 1; END",
             ),
