@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from functools import cache
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NewType, Self
+from typing import Any, Literal, NamedTuple, NewType, Self
 from uuid import UUID
 
 import pydantic
@@ -28,9 +28,9 @@ from traust_core.v1.models.values import canonical_decimal
 from traust_core.v1.models.vocabulary import (
     ActorKind,
     AliasMatchedBy,
-    BelowRangeVerdict,
     DecisionReason,
     DependencyEvidenceLevel,
+    DependencyGap,
     DispositionAssurance,
     DispositionResolution,
     DivergenceReason,
@@ -1720,20 +1720,6 @@ class SkillInput(Model):
     subject: SubjectRef
     findings: FindingContext
     prepared_at: datetime
-
-
-def _dependency_gap() -> type[StrEnum]:
-    """The below-range verdicts the report contract admits as a dependency's `gap`: its own
-    named enum, so the spec offers exactly the values a row can state."""
-    block = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
-    admitted = block["properties"]["gap"]["enum"]
-    return StrEnum("DependencyGap", {v.name: v.value for v in BelowRangeVerdict if v in admitted})
-
-
-if TYPE_CHECKING:
-    DependencyGap = StrEnum
-else:
-    DependencyGap = _dependency_gap()
 
 
 class FindingDependency(Model):

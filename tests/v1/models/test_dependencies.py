@@ -593,3 +593,27 @@ def test_the_gap_vocabulary_is_the_verdicts_the_report_contract_admits() -> None
     block = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
     assert [g.value for g in DependencyGap] == block["properties"]["gap"]["enum"]
     assert {g.value for g in DependencyGap} <= set(contracts.enum_values("below-range-verdict"))
+
+
+def test_a_gap_the_contract_admits_that_is_no_verdict_refuses_to_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+
+    from traust_core.v1.errors import ConfigError
+    from traust_core.v1.models import vocabulary
+
+    report = copy.deepcopy(contracts.schema("report"))
+    gap = report["$defs"]["finding"]["properties"]["dependency"]["properties"]["gap"]
+    gap["enum"] = [*gap["enum"], "partially_applicable"]
+    monkeypatch.setattr(
+        vocabulary.contracts, "schema", lambda name: report if name == "report" else {}
+    )
+    with pytest.raises(ConfigError, match="partially_applicable"):
+        vocabulary._dependency_gap()
+
+
+def test_the_gap_vocabulary_lives_beside_the_verdict_and_keeps_its_findings_path() -> None:
+    from traust_core.v1.models import findings, vocabulary
+
+    assert findings.DependencyGap is vocabulary.DependencyGap
