@@ -572,6 +572,8 @@ class Context:
         api_keys = self.config.feeds.api_key_values()
         unset = self.config.feeds.unset_api_keys()
         feeds = load_feeds(registry, http=self.http, clock=self.clock)
+        # the publishers come from the same read as the providers, never a later one
+        declared: dict[str, CvssPublisher | None] = {}
         sources = load_feed_sources(
             registry,
             http=self.http,
@@ -580,6 +582,7 @@ class Context:
             api_keys=api_keys,
             api_key_variables=self.config.feeds.api_keys,
             unset_api_keys=unset,
+            declared=declared,
         )
         package_sources = load_package_sources(
             registry, http=HttpFetcher(PACKAGE_SOURCE_AGENT, self._http_policy, clock=self.clock)
@@ -591,7 +594,6 @@ class Context:
             packages=package_sources,
             air_gapped=self.config.air_gapped,
         )
-        declared = declared_publishers(registry)
         for feed in feeds:
             self.feeds.register(feed.name, lambda feed=feed: feed)
         for source in sources:

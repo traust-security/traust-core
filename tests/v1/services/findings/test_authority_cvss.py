@@ -528,3 +528,21 @@ def test_a_failed_feed_registration_leaves_the_declared_publishers_as_they_were(
         context.register_feeds(registry)
     assert context._vendor_publishers() == before
     assert CvssPublisher(**rejected) not in before.values()
+
+
+def test_the_declared_publishers_come_from_the_read_the_providers_came_from(
+    context: Context, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = {"name": "Example Vendor PSIRT", "namespace": "https://vendor.example"}
+    later = {"name": "Example Vendor Security", "namespace": "https://security.vendor.example"}
+    registry = _registry(tmp_path, "feeds.yaml", access="disabled", publisher=first)
+    real = context_module.load_package_sources
+
+    def replaced_midway(*args: object, **kwargs: object) -> object:
+        # the file changes after the feed sources were read, before registration finishes
+        _registry(tmp_path, "feeds.yaml", access="disabled", publisher=later)
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(context_module, "load_package_sources", replaced_midway)
+    context.register_feeds(registry)
+    assert context._vendor_publishers()["rh-cve"] == CvssPublisher(**first)

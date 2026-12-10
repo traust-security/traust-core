@@ -319,12 +319,16 @@ def load_feed_sources(
     api_keys: Mapping[str, str] | None = None,
     api_key_variables: Mapping[str, str] | None = None,
     unset_api_keys: Mapping[str, str] | None = None,
+    declared: dict[str, CvssPublisher | None] | None = None,
 ) -> tuple[FeedSource, ...]:
     """A provider per source queried per identifier (a live source, or a cached one's documents)
     or carrying a probe: documents on demand, liveness from its probe. `access: disabled` opts a
-    source out."""
+    source out. `declared`, when given, is filled with every source's publisher (a disabled
+    one's included) from the same read the providers come from."""
     found = []
     registry = _load(path).sources
+    if declared is not None:
+        declared.update(_publishers(registry))
     keys = dict(api_keys or {})
     # every configured source, its variable set or not: an unset one runs keyless only on a
     # source that could carry the key
@@ -390,9 +394,13 @@ def load_feed_sources(
 def declared_publishers(path: Path) -> dict[str, CvssPublisher | None]:
     """The publisher each source of the registry at `path` declares, by source name, read now
     and without registering anything: a caller keeps the result as its snapshot."""
+    return _publishers(_load(path).sources)
+
+
+def _publishers(sources: Mapping[str, _Source]) -> dict[str, CvssPublisher | None]:
     return {
         name: None if source.publisher is None else CvssPublisher(**source.publisher.model_dump())
-        for name, source in _load(path).sources.items()
+        for name, source in sources.items()
     }
 
 

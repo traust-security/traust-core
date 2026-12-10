@@ -52,6 +52,7 @@ from traust_core.v1.models.cvss import (
     osv_scores,
     record_ids,
     rh_cve_scores,
+    score_of,
 )
 from traust_core.v1.models.dependencies import (
     Advisory,
@@ -3796,14 +3797,31 @@ _UNNAMED = {"name": "unnamed", "namespace": "urn:traust:unnamed-publisher"}
 
 
 def _check_legacy(entry: dict[str, object]) -> None:
-    """A stored `red-hat` statement must be a whole score, named or not: one that isn't makes
-    the build malformed, never quietly left out."""
+    """A stored `red-hat` statement must be a whole, trustworthy score, named or not: its fields
+    of their types, and its vector one `score_of` scores to the stated score. One that isn't
+    makes the build malformed, never quietly left out or served."""
     try:
-        CvssScore.model_validate(entry | {"source": CvssSource.VENDOR.value, "publisher": _UNNAMED})
+        stored = CvssScore.model_validate(
+            entry | {"source": CvssSource.VENDOR.value, "publisher": _UNNAMED}
+        )
     except ModelValidationError as e:
         raise ValidationError(
             f"not an advisory CVSS build ({e.error_count()} problem(s) in a vendor statement)"
         ) from e
+    again = score_of(
+        stored.source,
+        stored.vector,
+        document=stored.document,
+        version=stored.version,
+        stated=stored.score,
+        scored_by=stored.scored_by,
+        acquired_at=stored.acquired_at,
+        publisher=stored.publisher,
+    )
+    if again is None or (stored.score is not None and again.score != stored.score):
+        raise ValidationError(
+            "not an advisory CVSS build (a vendor statement's vector, version and score disagree)"
+        )
 
 
 def _renamed_vendor(
