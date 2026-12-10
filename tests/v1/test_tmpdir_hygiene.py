@@ -10,10 +10,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# The temp-dir names the suite and the code it drives create: the contract databases (the
-# session template and the observation copies), checkout workspaces, the rule-quality
-# snapshot, and tempfile's default name.
-SUITE_PREFIXES = ("traust-contract-", "traust-observe-", "checkout-", "opengrep-quality-")
+# The temp-dir names the child tests create: the contract databases (the session template;
+# traust-observe- was the observation copies' old name), checkout workspaces, and
+# tempfile's default name.
+SUITE_PREFIXES = ("traust-contract-", "traust-observe-", "checkout-")
 DEFAULT_NAME = re.compile(r"^tmp[a-z0-9_]{8}$")
 
 # One test per source: each one leaked before its fix.
@@ -27,9 +27,10 @@ CHILD_TESTS = (
 )
 
 
-def test_a_session_removes_its_temp_dirs(tmp_path: Path) -> None:
-    """A child session gets its own TMPDIR, so other suites running at the same time can't
-    show up as leftovers; anything with a suite name still there afterwards leaked."""
+def test_the_contract_databases_checkouts_and_homes_leave_no_temp_dirs(tmp_path: Path) -> None:
+    """One test per source that leaked, not the whole suite (the providers' own checkout
+    tests assert their leftovers). The child session gets its own TMPDIR, so other suites
+    running at the same time can't show up as leftovers."""
     private = tmp_path / "tmpdir"
     private.mkdir()
     env = {
