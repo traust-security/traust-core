@@ -643,6 +643,44 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
     assert not probe.has_table("db_upgrade")  # planning wrote nothing
 
 
+@pytest.mark.parametrize(
+    "statements",
+    [
+        pytest.param(  # a partial set: only the update guard survived
+            (
+                "DROP TRIGGER artifact_role_report_insert",
+                "DROP TRIGGER artifact_reject_rowid_update",
+            ),
+            id="partial",
+        ),
+        pytest.param(  # every name is there, one guard on the wrong table
+            (
+                "DROP TRIGGER artifact_role_report_update",
+                "CREATE TRIGGER artifact_role_report_update BEFORE UPDATE ON repository "
+                "BEGIN SELECT 1; END",
+            ),
+            id="wrong-table",
+        ),
+    ],
+)
+def test_a_pre_channel_store_missing_0010s_guards_is_never_stamped_as_carrying_them(
+    tmp_path: Path, statements: tuple[str, ...]
+) -> None:
+    # 0010 is proved on SQLite by every trigger it installs, each on artifact:
+    # one name alone would stamp it while the runner never installs the rest.
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with engine.begin() as connection:
+        for statement in statements:
+            connection.exec_driver_sql(statement)
+        connection.exec_driver_sql("DROP TABLE db_upgrade")  # the shape before the channel
+    engine.dispose()
+
+    verified, remainder = Context(Config(home=tmp_path)).channel_plan()
+
+    assert "0010_artifact_role_report" not in [upgrade.name for upgrade in verified]
+    assert [upgrade.name for upgrade in remainder] == ["0010_artifact_role_report"]
+
+
 def test_the_data_channel_applies_only_after_the_db_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
