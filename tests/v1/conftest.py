@@ -306,6 +306,7 @@ def drop_since_artifact_role(connection: Any) -> None:
     package, 0010's role triggers), then the role."""
     lift_append_only_guards(connection, "advisory", "advisory_package")
     for statement in (
+        "DROP TRIGGER decision_reject_update",  # 0013's, which names the move columns
         "ALTER TABLE decision DROP COLUMN to_fingerprint",
         "ALTER TABLE decision DROP COLUMN to_fingerprint_algo",
         "ALTER TABLE decision DROP COLUMN from_fingerprint",
@@ -318,5 +319,16 @@ def drop_since_artifact_role(connection: Any) -> None:
         "DROP TRIGGER artifact_role_report_update",
         "DROP TRIGGER artifact_reject_rowid_update",
         "ALTER TABLE artifact DROP COLUMN role",
+        _guard_as_of("0007_decision_challenged_cvss_vector", "decision_reject_update"),
     ):
         connection.exec_driver_sql(statement)
+
+
+def _guard_as_of(script: str, trigger: str) -> str:
+    """The SQLite `trigger` as the channel's `script` created it."""
+    from traust_core.v1 import contracts
+    from traust_core.v1.repositories.sql import Dialect
+
+    [upgrade] = [u for u in contracts.shipped_db_upgrades(Dialect.SQLITE) if u.name == script]
+    *_, created = [s for s in upgrade.statements if f"CREATE TRIGGER {trigger}" in s]
+    return created
