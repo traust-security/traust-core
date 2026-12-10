@@ -57,6 +57,7 @@ from traust_core.v1.models.inventory import (
     Ownership,
     OwnershipSource,
     Product,
+    ProductMembership,
     RecordedRelease,
     RefName,
     Release,
@@ -1416,28 +1417,46 @@ class PortfolioService:
         with self._uow as uow:
             return uow.repository_refs.list_scanned_lines(repository_ids)
 
+    def product_membership_by_ref(
+        self, repository_ref_ids: Collection[UUID]
+    ) -> dict[UUID, tuple[ProductMembership, ...]]:
+        """The product releases shipping each commit, by ref id, (slug, name, version) each;
+        a commit no release ships ships nothing."""
+        with self._uow as uow:
+            linked: defaultdict[UUID, set[UUID]] = defaultdict(set)
+            for c in uow.components.list_for_refs(repository_ref_ids):
+                linked[c.repository_ref_id].add(c.release_id)
+            wanted = {rid for rids in linked.values() for rid in rids}
+            releases = {r.id: r for r in uow.releases.list_by_ids(wanted)}
+            products = {
+                p.id: p for p in uow.products.list_by_ids({r.product_id for r in releases.values()})
+            }
+        return {
+            ref_id: tuple(
+                sorted(
+                    (
+                        ProductMembership(
+                            slug=products[r.product_id].slug,
+                            name=products[r.product_id].name,
+                            version=r.version,
+                        )
+                        for r in (releases[rid] for rid in rids if rid in releases)
+                        if r.product_id in products
+                    ),
+                    key=lambda m: (m.slug, m.version),
+                )
+            )
+            for ref_id, rids in linked.items()
+        }
+
     def product_slugs_by_ref(
         self, repository_ref_ids: Collection[UUID]
     ) -> dict[UUID, tuple[str, ...]]:
         """The slugs of the products shipping each commit, by ref id; a commit no release
         ships ships nothing."""
-        with self._uow as uow:
-            linked: defaultdict[UUID, set[UUID]] = defaultdict(set)
-            for c in uow.components.list_for_refs(repository_ref_ids):
-                linked[c.repository_ref_id].add(c.release_id)
-            releases = {
-                r.id: r.product_id
-                for r in uow.releases.list_by_ids({rid for rids in linked.values() for rid in rids})
-                if r.id is not None
-            }
-            slugs = {
-                p.id: p.slug
-                for p in uow.products.list_by_ids(set(releases.values()))
-                if p.id is not None
-            }
         return {
-            ref_id: tuple(sorted({slugs[releases[rid]] for rid in rids if rid in releases}))
-            for ref_id, rids in linked.items()
+            ref_id: tuple(sorted({m.slug for m in members}))
+            for ref_id, members in self.product_membership_by_ref(repository_ref_ids).items()
         }
 
     def list_product_refs_of(

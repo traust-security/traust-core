@@ -32,6 +32,14 @@ class Product(Entity):
     name: str
 
 
+class ProductMembership(Model):
+    """A product release shipping a commit: an impact answer's product rollup joins these."""
+
+    slug: str
+    name: str
+    version: str
+
+
 class Release(Entity):
     product_id: UUID
     version: str

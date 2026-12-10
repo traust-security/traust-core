@@ -14,6 +14,7 @@ from traust_core.v1.models.dependencies import (
     AffectedDependency,
     ImpactAnswer,
     ImpactExport,
+    ImpactGroupBy,
     ImpactInput,
     parse_advisory_identifier,
 )
@@ -56,14 +57,21 @@ def affected(advisory_id: UUID, exposure: Exposure, _: Caller) -> list[AffectedD
 
 
 @router.get("/v1/advisories/{identifier}/impact", responses=PROBLEMS(401, 404, 422))
-def advisory_impact(identifier: str, exposure: Exposure, _: Caller) -> ImpactAnswer:
+def advisory_impact(
+    identifier: str,
+    exposure: Exposure,
+    _: Caller,
+    group_by: ImpactGroupBy = ImpactGroupBy.REPOSITORY,
+) -> ImpactAnswer:
     """Every tracked ref's outcome for the advisory (any id its source knows, or its recorded
     id): rows for the refs using its ecosystems, counts for the proven rest and every gap, what
     a fill could fix, and how old the head observations are. Each in-range row carries its
     evidence grade — a range match alone is `likely_affected`; `affected` and `not_observed`
     rest on a reachability verdict recorded at that exact head — and the answer's caveats name
-    what its evidence cannot see."""
-    return exposure.impact(_advisory(identifier))
+    what its evidence cannot see. The rollup folds the same rows as asked: repositories (the
+    engineer's view) or products with releases (prod-sec's; rows no release ships stay in
+    `unshipped`)."""
+    return exposure.impact(_advisory(identifier), group_by=group_by)
 
 
 @router.post("/v1/advisories/{identifier}/impact/fill", responses=PROBLEMS(401, 403, 404, 422))
