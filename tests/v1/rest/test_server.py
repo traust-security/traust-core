@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from datetime import timedelta
 from pathlib import Path
@@ -18,7 +19,13 @@ from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.identity import Credential
 from traust_core.v1.providers.model_catalog import RegistryModelCatalog
 from traust_core.v1.rest import server
-from traust_core.v1.services.retention import ArtifactRetention, Pruned, Sweep
+from traust_core.v1.services.retention import (
+    ArtifactRetention,
+    OrphanedObjects,
+    Orphans,
+    Pruned,
+    Sweep,
+)
 
 REGISTRY = Path(__file__).parents[2] / "fixtures" / "operations" / "model-registry.yaml"
 
@@ -192,6 +199,70 @@ def test_sweep_passes_full_through_to_the_pass(
     server.main(["--config", str(config), "sweep", "--full"])
 
     assert asked == [True]
+
+
+@pytest.mark.parametrize(
+    ("argv", "applied", "found", "status"),
+    [
+        (["--orphans"], False, Orphans(listed=9, orphaned=2, young=1), None),
+        (["--orphans", "--apply"], True, Orphans(listed=9, orphaned=2, deleted=2), None),
+        (
+            ["--orphans", "--apply"],
+            True,
+            Orphans(listed=4, orphaned=1, stopped="RepositoryError"),
+            1,
+        ),
+    ],
+)
+def test_sweep_orphans_runs_the_orphan_pass_without_a_retention_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    applied: bool,
+    found: Orphans,
+    status: int | None,
+) -> None:
+    asked: list[bool] = []
+
+    def sweep(*, apply: bool) -> Orphans:
+        asked.append(apply)
+        return found
+
+    monkeypatch.setattr(
+        Context, "orphans", lambda self, uow: cast(OrphanedObjects, SimpleNamespace(sweep=sweep))
+    )
+
+    if status is None:
+        server.main(["--config", str(local(tmp_path)), "sweep", *argv])
+    else:
+        with pytest.raises(SystemExit) as raised:
+            server.main(["--config", str(local(tmp_path)), "sweep", *argv])
+        assert raised.value.code == status
+
+    out = capsys.readouterr().out.strip()
+    assert asked == [applied]
+    assert out.startswith(
+        f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past 7 days, "
+        f"0:00:00, {found.deleted} deleted, {found.young} still inside it"
+    )
+    assert out.endswith("stopped on RepositoryError") is (status is not None)
+
+
+def test_sweep_orphans_apply_deletes_an_old_orphan_from_the_configured_store(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = local(tmp_path)
+    root = Config.from_file(config).artifacts_path()
+    orphan = root / "artifacts" / "verification" / f"{'a' * 64}.json"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_bytes(b"{}")
+    os.utime(orphan, (0, 0))
+
+    server.main(["--config", str(config), "sweep", "--orphans", "--apply"])
+
+    assert "1 orphaned" in capsys.readouterr().out
+    assert not orphan.exists()
 
 
 def test_db_upgrade_plans_reports_and_exits_by_state(

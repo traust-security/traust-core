@@ -9,6 +9,7 @@ import uuid
 import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from typing import Protocol, runtime_checkable
@@ -59,6 +60,15 @@ class ObjectStore(Protocol):
         ...
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]: ...
+
+
+@runtime_checkable
+class WriteTimes(Protocol):
+    """Optional: when the bytes at a key were last written, so a pass can spare fresh ones."""
+
+    def written_at(self, key: ObjectKey) -> datetime | None:
+        """The last write's time; None when the key holds no bytes."""
+        ...
 
 
 @runtime_checkable
@@ -195,6 +205,15 @@ class LocalObjectStore:
 
     def exists(self, key: ObjectKey) -> bool:
         return self._path(self._rooted(missing_ok=True), key).is_file()
+
+    def written_at(self, key: ObjectKey) -> datetime | None:
+        try:
+            modified = self._path(self._rooted(), key).stat().st_mtime
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: stat {key} failed") from e
+        return datetime.fromtimestamp(modified, UTC)
 
     def delete(self, key: ObjectKey) -> None:
         # Silent on a missing key, like every object store's delete: a pass that lost a race

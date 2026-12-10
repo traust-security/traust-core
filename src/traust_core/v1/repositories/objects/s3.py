@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from contextlib import closing
+from datetime import datetime
 from typing import Literal, Protocol, TypedDict
 
 from traust_core.v1.errors import ConfigError, NotFoundError, RepositoryError, ValidationError
@@ -41,6 +42,10 @@ class _S3Delete(TypedDict, total=False):
     DeleteMarker: bool
 
 
+class _S3Head(TypedDict, total=False):
+    LastModified: datetime
+
+
 class _S3Versioning(TypedDict, total=False):
     Status: Literal["Enabled", "Suspended"]
 
@@ -53,7 +58,7 @@ class S3Client(Protocol):
     def list_objects_v2(self, *, Bucket: str, Prefix: str, MaxKeys: int) -> _S3Page: ...
     def put_object(self, *, Bucket: str, Key: str, Body: bytes) -> object: ...
     def get_object(self, *, Bucket: str, Key: str) -> _S3Read: ...
-    def head_object(self, *, Bucket: str, Key: str) -> object: ...
+    def head_object(self, *, Bucket: str, Key: str) -> _S3Head: ...
     def delete_object(self, *, Bucket: str, Key: str) -> _S3Delete: ...
     def get_bucket_versioning(self, *, Bucket: str) -> _S3Versioning: ...
     def get_paginator(self, operation_name: Literal["list_objects_v2"]) -> _S3Paginator: ...
@@ -162,6 +167,19 @@ class S3ObjectStore:
         except BotoCoreError as e:
             raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
         return True
+
+    def written_at(self, key: ObjectKey) -> datetime | None:
+        try:
+            head = self._client.head_object(Bucket=self._bucket, Key=self._name(key))
+        except ClientError as e:
+            if self._is_missing(e, key):
+                return None
+            raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
+        except BotoCoreError as e:
+            raise RepositoryError(f"S3ObjectStore: head {key} failed") from e
+        if "LastModified" not in head:
+            raise RepositoryError(f"S3ObjectStore: head {key} states no write time")
+        return head["LastModified"]
 
     def delete(self, key: ObjectKey) -> None:
         # S3 answers success for a missing key by design, which is the port's contract too.

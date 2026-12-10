@@ -130,3 +130,10 @@ def test_retention_expired_page_walks_the_time_ordered_kind_index(explained: Pro
         lambda unit: unit.artifacts.list_imported_before("report", datetime.now(UTC), limit=500)
     )
     fast(expired, "idx_artifact_imported_kind", 20)
+
+
+def test_orphan_pass_reads_every_uri_in_one_statement(explained: Profile) -> None:
+    # The orphan pass's one database read: the whole table's uris, once per pass (an operator's
+    # maintenance command, never a request path), so a scan is its plan; the budget bounds it.
+    (uris,) = explained(lambda unit: unit.artifacts.uris())
+    assert uris.execution_ms < 2_000, uris.plan

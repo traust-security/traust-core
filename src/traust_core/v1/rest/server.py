@@ -20,6 +20,7 @@ from traust_core.v1.models.operations import WorkerId
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.rest.roles import Role
 from traust_core.v1.services.reports import ReportWorker
+from traust_core.v1.services.retention import ORPHAN_GRACE
 
 _REST_EXTRA = {"fastapi", "starlette", "uvicorn"}
 _UNTRUSTED = "this config does not trust its local issuer: set identity.trust_local: true"
@@ -37,7 +38,10 @@ def main(argv: list[str] | None = None) -> None:
         print(_token(config, args.identity, machine=args.machine))
         return
     if args.command == "sweep":
-        _sweep(config, full=args.full)
+        if args.orphans:
+            _sweep_orphans(config, apply=args.apply)
+        else:
+            _sweep(config, full=args.full)
         return
     if args.command == "db":
         raise SystemExit(_db_upgrade(Context(config), args))
@@ -148,6 +152,21 @@ def _sweep(config: Config, *, full: bool = False) -> None:
             + ("" if pruned.complete else f", stopped on {pruned.stopped}")
         )
     if not swept.complete:
+        raise SystemExit(1)
+
+
+def _sweep_orphans(config: Config, *, apply: bool) -> None:
+    """The one-shot orphan pass: staged artifact bytes no row names, past the grace period.
+    It only counts them unless `apply`; a store failure fails the command."""
+    context = Context(config)
+    context.configure_logging()
+    found = context.orphans(context.unit_of_work(SqlTraustUnitOfWork)).sweep(apply=apply)
+    print(
+        f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past "
+        f"{ORPHAN_GRACE}, {found.deleted} deleted, {found.young} still inside it"
+        + ("" if found.complete else f", stopped on {found.stopped}")
+    )
+    if not found.complete:
         raise SystemExit(1)
 
 
@@ -293,6 +312,14 @@ def _parser() -> argparse.ArgumentParser:
         "--full",
         action="store_true",
         help="walk each kind from its oldest expired row, ignoring where the last pass stopped",
+    )
+    sweep.add_argument(
+        "--orphans",
+        action="store_true",
+        help="instead, count the staged artifact bytes no row names, past the grace period",
+    )
+    sweep.add_argument(
+        "--apply", action="store_true", help="with --orphans, delete the bytes it counts"
     )
     db = commands.add_parser("db", help="the store's db-contract channel")
     db_commands = db.add_subparsers(dest="db_command", required=True)

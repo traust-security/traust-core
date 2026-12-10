@@ -81,6 +81,11 @@ class JsonInput:
         return raw
 
 
+# Producer companions `record_companion` gives a row of their own, under
+# `artifacts/<schema>/<digest>-<kind>`; rendered companions have none.
+RECORDED_COMPANIONS = frozenset({ResultKind.REMEDIATION_PATCH})
+
+
 @dataclass(frozen=True, slots=True)
 class Companion(Generic[A]):
     kind: ResultKind
@@ -209,6 +214,11 @@ class ArtifactLane:
         expired."""
         with self._uow as uow:
             return uow.artifacts.uris_kept(kind, cutoff)
+
+    def named(self) -> set[str]:
+        """Every uri some row names."""
+        with self._uow as uow:
+            return uow.artifacts.uris()
 
 
 class AssessmentLog:
@@ -671,7 +681,7 @@ class ArtifactPublisher:
         spec = self._specs.get(artifact.name)
         artifact = spec.artifact.parse(artifact.payload)
         self._check_secrets(spec.name, "$", artifact.text_fragments())
-        if not isinstance(artifact, RemediationArtifact) or kind != ResultKind.REMEDIATION_PATCH:
+        if not isinstance(artifact, RemediationArtifact) or kind not in RECORDED_COMPANIONS:
             raise ValidationError(
                 f"{artifact.name}: only remediation reports with "
                 f"{ResultKind.REMEDIATION_PATCH.value} may retain producer-generated companions"
@@ -682,7 +692,6 @@ class ArtifactPublisher:
         if sha256_hex(payload) != expected_digest:
             raise IntegrityError(f"{artifact.name}: companion diff digest does not match report")
         self._check_companion(spec.name, kind, payload)
-        # NEED(artifacts: orphaned object GC): collect bytes left unreferenced by metadata rollback.
         stored = self._objects.put(
             ObjectKey.parse(f"artifacts/{artifact.schema}/{expected_digest}-{kind.value}"), payload
         )

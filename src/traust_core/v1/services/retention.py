@@ -5,30 +5,45 @@ pruned document keeps its row (id, digest, uri) and its content answers 404, whi
 still reads. Kinds the config does not name are kept forever, and assessment-held documents are
 never pruned — they are the audit record, not a cadence's snapshot.
 
-A window bounds the bytes some artifact row names. Bytes no row names — a report's companions,
-written beside it under `artifacts/<schema>/<digest>-<kind>` — are the orphaned-object GC's,
-which is still a NEED in `services.artifact_publishing`.
+A window bounds the bytes some artifact row names. Bytes no row names are what a recording left
+when its transaction rolled back after staging; `OrphanedObjects` removes those once they are
+older than a grace period. Rendered companions, which never get a row, are left alone.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
+from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from traust_core.v1.errors import NotFoundError, RepositoryError, ValidationError
+from traust_core.v1.errors import ConfigError, NotFoundError, RepositoryError, ValidationError
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.base import Dto
 from traust_core.v1.providers.clock import Clock
-from traust_core.v1.repositories.objects.store import ObjectKey, ObjectStore, ReclamationCheck
+from traust_core.v1.repositories.objects.store import (
+    ObjectKey,
+    ObjectStore,
+    ReclamationCheck,
+    WriteTimes,
+)
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
-from traust_core.v1.services.artifact_publishing import ArtifactLane
+from traust_core.v1.services.artifact_publishing import RECORDED_COMPANIONS, ArtifactLane
 
 log = logging.getLogger(__name__)
 _BATCH = 500  # expired documents read per page of one kind's pass
 _CURSOR = "state/retention/{kind}.json"  # where a kind's pass resumes, in the store it prunes
+# Staging and its transaction share one call; bytes younger than this may still be published.
+ORPHAN_GRACE = timedelta(days=7)
+_ARTIFACTS = "artifacts"
+_STAGED = re.compile(
+    r"[0-9a-f]{64}(\.json|-("
+    + "|".join(sorted(re.escape(k.value) for k in RECORDED_COMPANIONS))
+    + "))"
+)
 
 
 class Pruned(Dto):
@@ -207,3 +222,79 @@ class ArtifactRetention:
             self._objects.put(key, json.dumps(document).encode())
         except RepositoryError as e:
             log.warning("artifact retention kind=%s: cursor not saved (%s)", kind, type(e).__name__)
+
+
+class Orphans(Dto):
+    """One orphan pass: artifact objects listed, unnamed bytes past the grace period (deleted
+    when applied), unnamed bytes still inside it, and the store failure that ended the pass."""
+
+    listed: int = 0
+    orphaned: int = 0
+    deleted: int = 0
+    young: int = 0
+    stopped: str | None = None
+
+    @property
+    def complete(self) -> bool:
+        return self.stopped is None
+
+
+class OrphanedObjects:
+    """Delete the staged artifact bytes no row names once they are past `ORPHAN_GRACE`: what a
+    recording left when its transaction rolled back after staging."""
+
+    def __init__(self, objects: ObjectStore, uow: AssessmentsUnitOfWork, clock: Clock) -> None:
+        self._objects = objects
+        self._rows = ArtifactLane(uow)
+        self._clock = clock
+
+    def sweep(self, *, apply: bool) -> Orphans:
+        """Count the orphans; delete them only when `apply`."""
+        if not isinstance(self._objects, WriteTimes):
+            raise ConfigError("the object store cannot tell when bytes were written")
+        tally: Counter[str] = Counter()
+        stopped = None
+        cutoff = self._clock.now() - ORPHAN_GRACE
+        try:
+            self._objects.ready()
+            if apply and isinstance(self._objects, ReclamationCheck):
+                self._objects.check_reclamation()
+            named = self._rows.named()
+            for key in self._objects.list(_ARTIFACTS):
+                tally["listed"] += 1
+                if str(key) in named or not _staged(key):
+                    continue
+                # Bytes a row came to name since `named` was read were staged for it just now
+                # (an identical document's bytes are rewritten), so they are inside the grace.
+                try:
+                    written = self._objects.written_at(key)
+                    if written is None:
+                        continue
+                    if written > cutoff:
+                        tally["young"] += 1
+                        continue
+                    tally["orphaned"] += 1
+                    if apply:
+                        self._objects.delete(key)
+                        tally["deleted"] += 1
+                except ValidationError:
+                    continue  # a key that resolves outside the store is never touched
+        except RepositoryError as e:
+            log.warning("orphan sweep stopped after %d deleted: %s", tally["deleted"], e)
+            stopped = type(e).__name__
+        found = Orphans(**tally, stopped=stopped)
+        if found.orphaned or found.young:
+            log.info(
+                "orphan sweep listed=%d orphaned=%d deleted=%d young=%d",
+                found.listed,
+                found.orphaned,
+                found.deleted,
+                found.young,
+            )
+        return found
+
+
+def _staged(key: ObjectKey) -> bool:
+    """`artifacts/<schema>/<digest>.json`, or a recorded companion beside it."""
+    parts = str(key).split("/")
+    return len(parts) == 3 and _STAGED.fullmatch(parts[2]) is not None

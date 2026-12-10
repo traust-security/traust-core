@@ -92,3 +92,13 @@ def test_uris_kept_is_the_rows_retention_would_not_remove(
 
     assert kept == {current.uri, held.uri}
     assert expired.uri not in kept
+
+
+def test_uris_is_every_rows_uri(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
+    imported = _imported(seed, "artifacts/repo-liveness/imported.json")
+    held = _held(seed, "artifacts/security-audit/held.json", kind="security-audit")
+
+    uris = uow.artifacts.uris()
+
+    assert {imported.uri, held.uri} <= uris
+    assert "artifacts/repo-liveness/unnamed.json" not in uris

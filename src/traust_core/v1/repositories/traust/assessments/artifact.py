@@ -67,6 +67,10 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         row (never pruned) and every row published at or after `since`."""
         ...
 
+    def uris(self) -> set[str]:
+        """Every row's `uri`: the bytes some row names (one read of the whole table)."""
+        ...
+
     def list_for_assessment(
         self,
         assessment_id: UUID,
@@ -192,6 +196,10 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
         # No DISTINCT: the caller builds a set, and the sort it forces costs seconds at volume.
         stmt = sa.select(c.uri).where(c.kind == kind, kept)
         return set(self._execute(f"uris kept for {kind}", stmt).scalars())
+
+    def uris(self) -> set[str]:
+        # No DISTINCT, as for uris_kept: the caller builds a set.
+        return set(self._execute("every uri", sa.select(self.table.c.uri)).scalars())
 
     def latest_for_assessment(self, assessment_id: UUID, kind: str) -> Artifact | None:
         """The assessment's newest document of `kind`; None when it holds none."""

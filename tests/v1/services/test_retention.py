@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import os
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import boto3
 import pytest
@@ -11,14 +13,26 @@ from moto import mock_aws
 
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import Seed, apart
-from traust_core.v1.errors import NotFoundError, RepositoryError, ValidationError
+from tests.v1.services import test_artifact_publishing as publishing
+from traust_core.v1.errors import ConfigError, NotFoundError, RepositoryError, ValidationError
+from traust_core.v1.models.artifacts import TriageArtifact
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.providers.clock import FixedClock
-from traust_core.v1.repositories import InMemoryObjectStore
+from traust_core.v1.repositories import InMemoryObjectStore, LocalObjectStore
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects.s3 import S3ObjectStore
 from traust_core.v1.repositories.objects.store import ObjectKey, ObjectStore
-from traust_core.v1.services.retention import _CURSOR, ArtifactRetention
+from traust_core.v1.services.artifact_publishing import (
+    ArtifactPublisher,
+    PublishSpec,
+    PublishSpecs,
+)
+from traust_core.v1.services.retention import (
+    _CURSOR,
+    ORPHAN_GRACE,
+    ArtifactRetention,
+    OrphanedObjects,
+)
 
 engine, uow, seed = table_fixtures.engine, table_fixtures.uow, table_fixtures.seed
 retention_module = importlib.import_module("traust_core.v1.services.retention")
@@ -526,3 +540,139 @@ def test_a_cursor_the_store_refuses_costs_a_full_walk_and_never_a_failure(
 
     assert pruned is not None and pruned.complete and pruned.deleted == 1
     assert not store.exists(ObjectKey.parse(old.uri))
+
+
+# orphaned objects
+
+DAY = timedelta(days=1)
+NOW = datetime(2026, 12, 10, 12, tzinfo=UTC)
+
+
+def _hex(n: int) -> str:
+    return f"{n:064x}"
+
+
+def _aged(store: LocalObjectStore, root: Path, key: str, age: timedelta) -> ObjectKey:
+    stored = ObjectKey.parse(key)
+    store.put(stored, key.encode())
+    when = (NOW - age).timestamp()
+    os.utime(root / key, (when, when))
+    return stored
+
+
+def _orphans(uow: SqlTraustUnitOfWork, store: ObjectStore) -> OrphanedObjects:
+    return OrphanedObjects(store, uow, FixedClock(NOW))
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_staged_bytes_no_row_names_go_once_past_the_grace_period(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, apply: bool
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    old = ORPHAN_GRACE + DAY
+    orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", old)
+    patch = _aged(store, tmp_path, f"artifacts/remediation/{_hex(2)}-remediation-patch.diff", old)
+    young = _aged(store, tmp_path, f"artifacts/verification/{_hex(3)}.json", ORPHAN_GRACE - DAY)
+    named = _aged(store, tmp_path, f"artifacts/verification/{_hex(4)}.json", old)
+    seed.artifact(kind="verification", digest=_hex(4), uri=str(named))
+    kept = [
+        _aged(store, tmp_path, f"artifacts/triage/{_hex(5)}-triage.md", old),
+        _aged(store, tmp_path, f"artifacts/triage/nested/{_hex(6)}.json", old),
+        _aged(store, tmp_path, "artifacts/triage/hand-placed.json", old),
+        _aged(store, tmp_path, f"feeds/osv/{_hex(7)}.json", old),
+        _aged(store, tmp_path, "state/retention/repo-liveness.json", old),
+    ]
+
+    found = _orphans(uow, store).sweep(apply=apply)
+
+    assert (found.listed, found.orphaned, found.young, found.complete) == (7, 2, 1, True)
+    assert found.deleted == (2 if apply else 0)
+    assert store.exists(orphan) is not apply and store.exists(patch) is not apply
+    assert all(store.exists(key) for key in (young, named, *kept))
+
+
+def test_bytes_rewritten_since_they_were_listed_are_spared(
+    uow: SqlTraustUnitOfWork, tmp_path: Path
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", ORPHAN_GRACE + DAY)
+
+    class Restaged(LocalObjectStore):
+        def written_at(self, key: ObjectKey) -> datetime | None:
+            return NOW  # the identical document was staged again after the listing
+
+    found = _orphans(uow, Restaged(tmp_path)).sweep(apply=True)
+
+    assert (found.orphaned, found.young, found.deleted) == (0, 1, 0)
+    assert store.exists(key)
+
+
+def test_a_rolled_back_publication_is_what_the_orphan_pass_reclaims(
+    uow: SqlTraustUnitOfWork, tmp_path: Path
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    publisher = ArtifactPublisher(PublishSpecs(PublishSpec(TriageArtifact)), store, uow)
+    doc = TriageArtifact.parse(publishing.triage_with(publishing.FINDING))
+    staged = publisher.stage(doc)
+    (written,) = staged.objects
+    stamp = (NOW - ORPHAN_GRACE - DAY).timestamp()
+    os.utime(tmp_path / str(written.key), (stamp, stamp))
+    assert store.exists(written.key)  # the transaction that would name it never committed
+
+    found = _orphans(uow, store).sweep(apply=True)
+
+    assert found.deleted == 1 and not store.exists(written.key)
+
+
+def test_a_store_that_cannot_tell_write_times_is_refused(uow: SqlTraustUnitOfWork) -> None:
+    with pytest.raises(ConfigError, match="when bytes were written"):
+        _orphans(uow, InMemoryObjectStore()).sweep(apply=True)
+
+
+def test_a_store_failure_stops_the_orphan_pass(uow: SqlTraustUnitOfWork, tmp_path: Path) -> None:
+    store = LocalObjectStore(tmp_path)
+    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", ORPHAN_GRACE + DAY)
+
+    class Refusing(LocalObjectStore):
+        def delete(self, key: ObjectKey) -> None:
+            raise RepositoryError("store unavailable")
+
+    found = _orphans(uow, Refusing(tmp_path)).sweep(apply=True)
+
+    assert (found.stopped, found.orphaned, found.deleted) == ("RepositoryError", 1, 0)
+    assert store.exists(key)
+
+
+def test_local_write_times_follow_the_last_write_and_a_missing_key_has_none(
+    tmp_path: Path,
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    key = _aged(store, tmp_path, "artifacts/verification/a.json", DAY)
+    assert store.written_at(key) == NOW - DAY
+    store.put(key, b"again")
+    assert store.written_at(key) > NOW - DAY
+    assert store.written_at(ObjectKey.parse("artifacts/verification/gone.json")) is None
+
+
+def test_s3_orphan_pass_reads_write_times_and_deletes_only_unnamed_staged_bytes(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    bucket = "orphaned-artifacts"
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket=bucket)
+        store = S3ObjectStore(bucket, client=client)
+        orphan = ObjectKey.parse(f"artifacts/verification/{_hex(1)}.json")
+        named = ObjectKey.parse(f"artifacts/verification/{_hex(2)}.json")
+        for key in (orphan, named):
+            store.put(key, b"{}")
+        seed.artifact(kind="verification", digest=_hex(2), uri=str(named))
+        written = store.written_at(orphan)
+        assert written is not None and written.tzinfo is not None
+        assert store.written_at(ObjectKey.parse("artifacts/verification/gone.json")) is None
+        later = OrphanedObjects(store, uow, FixedClock(written + ORPHAN_GRACE + DAY))
+
+        found = later.sweep(apply=True)
+
+        assert (found.orphaned, found.deleted, found.complete) == (1, 1, True)
+        assert not store.exists(orphan) and store.exists(named)
