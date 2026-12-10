@@ -495,9 +495,10 @@ class OrderQueryRequest(Model):
                 and value is not None
             ):
                 datetime.fromisoformat(value)
-            elif self.sort_by is OrderSortBy.ID:
-                if value is None or UUID(value) != position.order_id:
-                    raise ValueError("invalid id position")
+            elif self.sort_by is OrderSortBy.ID and (
+                value is None or UUID(value) != position.order_id
+            ):
+                raise ValueError("invalid id position")
             return position
         except (ValueError, TypeError) as error:
             raise ValidationError("invalid or mismatched order query cursor") from error

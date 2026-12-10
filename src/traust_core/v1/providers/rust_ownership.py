@@ -2734,9 +2734,12 @@ class _Walk:
                     continue
                 if any(_idents(self.src, a) & ids for a in _args(n)):
                     return True
-            elif n.type == "index_expression" and len(n.named_children) == 2:
-                if _idents(self.src, n.named_children[1]) & ids:
-                    return True
+            elif (
+                n.type == "index_expression"
+                and len(n.named_children) == 2
+                and _idents(self.src, n.named_children[1]) & ids
+            ):
+                return True
         return False
 
     def add(
