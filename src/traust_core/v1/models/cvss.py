@@ -82,6 +82,12 @@ class CvssPublisher(Model):
         return self
 
 
+def vendor_names_publisher(source: CvssSource | None, publisher: CvssPublisher | None) -> None:
+    """A vendor's statement, and only a vendor's, names its publisher."""
+    if (source is CvssSource.VENDOR) != (publisher is not None):
+        raise ValueError("a vendor's statement, and only a vendor's, names its publisher")
+
+
 class CvssScore(Model):
     """One score as one source stated it; `score` is None only for a 4.0 vector stated alone.
     A vendor's statement, and only a vendor's, names its `publisher`."""
@@ -97,8 +103,7 @@ class CvssScore(Model):
 
     @pydantic.model_validator(mode="after")
     def _vendor_named(self) -> Self:
-        if (self.source is CvssSource.VENDOR) != (self.publisher is not None):
-            raise ValueError("a vendor's statement, and only a vendor's, names its publisher")
+        vendor_names_publisher(self.source, self.publisher)
         return self
 
 
