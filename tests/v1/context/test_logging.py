@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
+import os
 import stat
+from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +14,7 @@ from uuid import UUID
 import pydantic
 import pytest
 
+import traust_core.v1.context.logging as core_logging
 from traust_core.v1.context import (
     Config,
     Context,
@@ -265,19 +269,82 @@ def test_logging_refuses_a_symlink_file(tmp_path: Path) -> None:
     assert target.read_text() == "untouched"
 
 
-def test_logging_names_an_unwritable_directory_not_a_symlink(tmp_path: Path) -> None:
+def _denied(flag: int) -> Callable[..., int]:
+    """os.open that refuses with EACCES whenever the call carries ``flag``."""
+    real = os.open
+
+    def refuse(path: str | Path, flags: int, *args: object, **kwargs: object) -> int:
+        if flags & flag:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    return refuse
+
+
+def test_logging_names_a_denied_log_file_not_a_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # EACCES must report permission, not the symlink banner that sent real
-    # debugging down the wrong path (an 0700 dir owned by another uid).
-    directory = tmp_path / "not-yours"
-    directory.mkdir(mode=0o500)
-    file = directory / "traust.log"
-    try:
+    # debugging down the wrong path. Injected, so success can never read as a
+    # privileged run: setup that returns is a failure here.
+    file = tmp_path / "logs" / "traust.log"
+    monkeypatch.setattr(core_logging.os, "open", _denied(os.O_CREAT))
+    with pytest.raises(ConfigError) as refused:
         Context(Config(home=tmp_path, logging=LoggingConfig(file=file))).configure_logging()
-    except ConfigError as error:
-        assert "is not writable" in str(error)
-        assert "symlink" not in str(error)
-    else:  # a root-running test process bypasses mode bits — skip, not lie
-        pytest.skip("test process cannot be denied by mode bits")
+    assert f"logging file {file} is not writable: {os.strerror(errno.EACCES)}" in str(refused.value)
+    assert "symlink" not in str(refused.value)
+
+
+def test_logging_names_a_denied_log_directory_not_its_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the incident: a real 0700 directory owned by another uid refuses the open
+    # of the directory itself, before any file is tried
+    file = tmp_path / "logs" / "traust.log"
+    file.parent.mkdir(mode=0o700)
+    monkeypatch.setattr(core_logging.os, "open", _denied(os.O_DIRECTORY))
+    with pytest.raises(ConfigError) as refused:
+        Context(Config(home=tmp_path, logging=LoggingConfig(file=file))).configure_logging()
+    message = str(refused.value)
+    assert f"logging directory {file.parent} is not accessible: {os.strerror(errno.EACCES)}" in (
+        message
+    )
+    assert "real directory" not in message
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses mode bits")
+def test_logging_names_an_unreadable_directory_on_the_real_filesystem(tmp_path: Path) -> None:
+    directory = tmp_path / "not-yours"
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o000)
+    try:
+        with pytest.raises(ConfigError, match="is not accessible"):
+            Context(
+                Config(home=tmp_path, logging=LoggingConfig(file=directory / "traust.log"))
+            ).configure_logging()
+    finally:
+        directory.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses mode bits")
+def test_logging_names_an_unwritable_directory_on_the_real_filesystem(tmp_path: Path) -> None:
+    directory = tmp_path / "read-only"
+    directory.mkdir(mode=0o500)
+    with pytest.raises(ConfigError, match="is not writable"):
+        Context(
+            Config(home=tmp_path, logging=LoggingConfig(file=directory / "traust.log"))
+        ).configure_logging()
+
+
+def test_logging_refuses_a_symlinked_directory(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir(mode=0o700)
+    link = tmp_path / "logs"
+    link.symlink_to(target)
+    with pytest.raises(ConfigError, match="must be a real directory"):
+        Context(
+            Config(home=tmp_path, logging=LoggingConfig(file=link / "traust.log"))
+        ).configure_logging()
 
 
 def test_text_format_escapes_structured_fields(tmp_path: Path) -> None:
