@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import JsonValue
+from pydantic import ValidationError as PydanticValidationError
+from referencing import Registry, Resource
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
@@ -22,7 +25,9 @@ from traust_core.v1.models.cvss import (
     CvssPublisher,
     CvssScore,
     CvssSource,
+    CvssStatement,
     FindingPackage,
+    SelectedCvss,
     csaf_scores,
     cve_list_scores,
     cvss_base_score,
@@ -33,6 +38,7 @@ from traust_core.v1.models.cvss import (
     rh_cve_scores,
     score_of,
 )
+from traust_core.v1.services.exposure import stored_build
 from traust_core.v1.services.findings.cvss import covers, effective
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "dependencies" / "cvss"
@@ -40,6 +46,8 @@ V31 = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 8.1
 V31_CRIT = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 9.8
 V30 = "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"  # 9.1
 V40 = "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+# the publisher a vendor's feed declares (`feeds.yaml` `publisher`)
+VENDOR = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
 
 
 def _raw(name: str) -> bytes:
@@ -72,7 +80,7 @@ def parse_cve_list(doc: Any) -> tuple[CvssScore, ...]:
 
 
 def parse_csaf(doc: Any, cve_id: str) -> tuple[CvssScore, ...]:
-    return csaf_scores(json.dumps(doc).encode(), cve_id)
+    return csaf_scores(json.dumps(doc).encode(), cve_id, publisher=VENDOR)
 
 
 def _by(scores: tuple[CvssScore, ...]) -> set[tuple[str, str, Decimal | None]]:
@@ -445,6 +453,66 @@ def test_a_product_scope_names_every_product_it_references() -> None:
         CvssProductScope.model_validate({"scored": ["a", "a"], "products": {"a": {}}})
 
 
+def test_a_vendor_document_whose_feed_declares_no_publisher_is_refused() -> None:
+    with pytest.raises(ValidationError, match="declares no publisher"):
+        rh_cve_scores(_raw("rhcve-CVE-2021-44228.json"))
+    with pytest.raises(ValidationError, match="declares no publisher"):
+        csaf_scores(_raw("csaf-cve-2021-44228.json"), "CVE-2021-44228")
+
+
+def test_only_a_vendors_statement_names_a_publisher() -> None:
+    with pytest.raises(PydanticValidationError):
+        CvssScore(source=CvssSource.VENDOR, version="3.1", vector=V31, score=None, document="x")
+    with pytest.raises(PydanticValidationError):
+        score_of(CvssSource.NIST, V31, document="nvd:CVE-2099-1", publisher=VENDOR)
+    with pytest.raises(PydanticValidationError):
+        CvssPublisher(name="Example Vendor PSIRT", namespace="vendor.example")  # not absolute
+
+
+def _legacy_build(advisory: str) -> bytes:
+    """An advisory CVSS build stored before traust-contracts#214, its vendor named `red-hat`."""
+    vendor = {
+        "source": "red-hat",
+        "version": "3.1",
+        "vector": V31_CRIT,
+        "score": "9.8",
+        "document": "rh-cve:CVE-2021-44228",
+        "scored_by": "redhat",
+        "acquired_at": None,
+    }
+    nist = vendor | {"source": "nist", "document": "nvd:CVE-2021-44228", "scored_by": "nvd"}
+    return json.dumps({"scores": {advisory: [nist, vendor]}, "unreadable": []}).encode()
+
+
+def test_a_stored_red_hat_build_reads_its_vendor_statements_as_vendor_with_the_publisher() -> None:
+    advisory = "00000000-0000-4000-8000-000000000001"
+    build = stored_build(_legacy_build(advisory), {"rh-cve": VENDOR})
+    (nist, vendor) = next(iter(build.scores.values()))
+    assert nist.source is CvssSource.NIST and nist.publisher is None
+    assert (vendor.source, vendor.publisher, vendor.score) == (
+        CvssSource.VENDOR,
+        VENDOR,
+        Decimal("9.8"),
+    )
+    assert build.unreadable == ()
+
+
+def test_a_stored_red_hat_statement_no_feed_names_is_left_out_and_its_documents_unreadable() -> (
+    None
+):
+    advisory = "00000000-0000-4000-8000-000000000001"
+    build = stored_build(_legacy_build(advisory), {})
+    assert [s.source for s in next(iter(build.scores.values()))] == [CvssSource.NIST]
+    assert build.unreadable == ("rh-cve-documents",)
+
+
+def test_the_build_model_reads_only_its_own_shape_and_leaves_the_rename_to_the_reader() -> None:
+    # which stored `red-hat` statements become `vendor` is configuration, the service's call
+    advisory = "00000000-0000-4000-8000-000000000001"
+    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+        AdvisoryCvss.from_bytes(_legacy_build(advisory))
+
+
 def test_every_document_together_ranks_nist_first_and_keeps_every_source() -> None:
     every = [
         *parse_nvd(_doc("nvd-CVE-2021-44228.json")),
@@ -462,51 +530,15 @@ def test_every_document_together_ranks_nist_first_and_keeps_every_source() -> No
     ]
 
 
-def _legacy_build(source: str = "red-hat") -> bytes:
-    stated = {
-        "source": source,
-        "version": "3.1",
-        "vector": V31_CRIT,
-        "score": "9.8",
-        "document": "rh-cve:CVE-2099-0101",
-        "scored_by": "example",
-        "acquired_at": None,
-    }
-    nist = {**stated, "source": "nist", "document": "nvd:CVE-2099-0101", "scored_by": "nist"}
-    advisory = "00000000-0000-4000-8000-000000000001"
-    return json.dumps({"scores": {advisory: [nist, stated]}, "unreadable": []}).encode()
-
-
-def test_a_build_stored_before_the_vendor_source_reads_its_old_value_as_the_vendor() -> None:
-    build = AdvisoryCvss.from_bytes(_legacy_build(), {"rh-cve": VENDOR})
-    (scores,) = build.scores.values()
-    assert [(s.source, s.publisher) for s in scores] == [
-        (CvssSource.NIST, None),
-        (CvssSource.VENDOR, VENDOR),
-    ]
-    assert build.unreadable == ()
-
-
-def test_an_old_vendor_statement_no_feed_names_is_left_out_and_reads_stale() -> None:
-    build = AdvisoryCvss.from_bytes(_legacy_build())
-    (scores,) = build.scores.values()
-    assert [s.source for s in scores] == [CvssSource.NIST]
-    assert build.unreadable == ("rh-cve-documents",)  # the build status reads it stale
-
-
 @pytest.mark.parametrize("unreadable", [1, "rh-cve-documents", [1], {"a": 1}])
 def test_a_malformed_stored_build_is_refused_never_a_crash(unreadable: object) -> None:
-    body = json.loads(_legacy_build())
+    advisory = "00000000-0000-4000-8000-000000000001"
+    body = json.loads(_legacy_build(advisory))
     body["unreadable"] = unreadable
     with pytest.raises(ValidationError, match="not an advisory CVSS build"):
-        AdvisoryCvss.from_bytes(json.dumps(body).encode(), {"rh-cve": VENDOR})
-
-
-def test_a_build_with_the_retired_value_elsewhere_is_still_refused() -> None:
+        stored_build(json.dumps(body).encode(), {"rh-cve": VENDOR})
     with pytest.raises(ValidationError, match="not an advisory CVSS build"):
-        AdvisoryCvss.from_bytes(b"not json")
-    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
-        AdvisoryCvss.from_bytes(_legacy_build("unknown-source"), {"rh-cve": VENDOR})
+        stored_build(b"not json", {"rh-cve": VENDOR})
 
 
 # ---- precedence and ties --------------------------------------------------------------------
@@ -1153,3 +1185,100 @@ def test_narrowing_never_scans_the_scored_products(matched: tuple[str, ...]) -> 
     shown = scope.narrowed(_Asked(matched))
     assert (shown.matched, shown.scored_count) == (matched, 500)
     assert _Asked.asked <= len(matched)
+
+
+def _finding_records_def(name: str) -> Draft202012Validator:
+    """A validator for one `$defs` entry of the finding-records view contract, beside every
+    view it references."""
+    views = contracts.schema_dir().parents[1] / "views_schema" / "v1"
+    registry: Registry = Registry().with_resources(
+        (str(view["$id"]), Resource.from_contents(view))
+        for view in (
+            contracts.view_schema(p.name.removesuffix(".schema.json"))
+            for p in sorted(views.glob("*.schema.json"))
+        )
+    )
+    uri = contracts.view_schema("finding-records")["$id"]
+    return Draft202012Validator({"$ref": f"{uri}#/$defs/{name}"}, registry=registry)
+
+
+@pytest.mark.parametrize(
+    ("source", "document"),
+    [(CvssSource.NIST, "nvd:CVE-2099-1"), (CvssSource.SCANNER, "occurrence:x")],
+)
+def test_a_statement_and_its_selection_carry_the_contracts_null_publisher_and_scope(
+    source: CvssSource, document: str
+) -> None:
+    # traust-contracts#214: every statement names `publisher` and `product_scope`, null for
+    # every source but a vendor's
+    stated = score_of(source, V31, document=document)
+    assert stated is not None
+    statement = CvssStatement.of(stated)
+    selected = SelectedCvss(**statement.model_dump())
+    for name, shown in (("cvss_statement", statement), ("selected_cvss", selected)):
+        body = shown.model_dump(mode="json")
+        assert body["publisher"] is None and body["product_scope"] is None
+        assert list(_finding_records_def(name).iter_errors(body)) == []
+    assert statement.stated() == stated
+
+
+def test_a_stored_build_with_a_score_where_its_list_belongs_is_unreadable() -> None:
+    advisory = "00000000-0000-4000-8000-000000000001"
+    score = {
+        "source": "nist",
+        "version": "3.1",
+        "vector": V31_CRIT,
+        "score": "9.8",
+        "document": "nvd:CVE-2021-44228",
+        "scored_by": "nvd",
+        "acquired_at": None,
+    }
+    malformed = json.dumps({"scores": {advisory: score}, "unreadable": []}).encode()
+    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+        stored_build(malformed, {"rh-cve": VENDOR})
+
+
+def test_two_vendors_with_one_name_are_two_statements() -> None:
+    other = CvssPublisher(name=VENDOR.name, namespace="urn:example:another-vendor")
+    made = [
+        score_of(
+            CvssSource.VENDOR,
+            V31,
+            document="rh-cve:CVE-2099-1",
+            scored_by=VENDOR.name,
+            publisher=publisher,
+        )
+        for publisher in (VENDOR, other)
+    ]
+    assert [s.publisher for s in distinct(made)] == [VENDOR, other]
+
+
+def test_a_malformed_stored_red_hat_statement_refuses_the_build_named_or_not() -> None:
+    advisory = "00000000-0000-4000-8000-000000000001"
+    body = json.loads(_legacy_build(advisory))
+    del body["scores"][advisory][1]["version"]  # the vendor's statement, now no whole score
+    raw = json.dumps(body).encode()
+    for publishers in ({}, {"rh-cve": VENDOR}):
+        with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+            stored_build(raw, publishers)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"score": "5.0"},  # a score its vector doesn't compute (9.8)
+        {"vector": "CVSS:3.1/AV:N/AC:L"},  # a vector no calculator scores
+        {"version": "3.0"},  # a version its vector disagrees with
+        {"score": None},  # no score, which a stored statement always carried
+    ],
+)
+def test_a_stored_red_hat_statement_that_isnt_a_trustworthy_score_refuses_the_build(
+    change: dict[str, str | None],
+) -> None:
+    advisory = "00000000-0000-4000-8000-000000000001"
+    body = json.loads(_legacy_build(advisory))
+    body["scores"][advisory][1].update(change)  # the vendor's statement
+    raw = json.dumps(body).encode()
+    for publishers in ({}, {"rh-cve": VENDOR}):
+        with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+            stored_build(raw, publishers)

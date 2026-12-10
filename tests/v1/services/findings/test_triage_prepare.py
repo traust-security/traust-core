@@ -74,6 +74,8 @@ def test_prepare_gives_each_reported_finding_with_its_locations(engine: Engine) 
     assert items[f1.id].locations == (a, b)
     assert (items[f2.id].occurrence, items[f2.id].locations) == (o2, ())
     assert got.findings.baseline == got.findings.precedents == ()
+    # no document binds these rows: their advisory evidence is unknown, never "no gap"
+    assert items[f1.id].stated is None and items[f2.id].stated is None
 
 
 def test_an_assessment_with_nothing_reported_has_no_items(engine: Engine) -> None:

@@ -363,7 +363,7 @@ def channel_stamped(engine: Engine) -> bool:
 # never stamped here, only run. One column is a proof of presence, not of
 # shape: a store whose columns arrived by hand is its operator's to resolve.
 # A script that adds no column is proved by the object it creates instead
-# (its PostgreSQL constraint, its SQLite trigger).
+# (its PostgreSQL constraint, every SQLite trigger it installs on its table).
 _Sentinel = Callable[[sa.Inspector, bool], bool]
 
 
@@ -378,17 +378,22 @@ def _column(table: str, column: str, ops: bool = False) -> _Sentinel:
     return carries
 
 
-def _object(table: str, constraint: str, trigger: str) -> _Sentinel:
+def _object(table: str, constraint: str, triggers: tuple[str, ...]) -> _Sentinel:
     def carries(inspector: sa.Inspector, postgres: bool) -> bool:
         if postgres:
             checks = inspector.get_check_constraints(table, schema="traust")
             return any(c["name"] == constraint for c in checks)
+        # every trigger the script installs, each on its table: one name alone
+        # would stamp the script while the runner never installs the rest
         with inspector.bind.connect() as connection:
-            return bool(
-                connection.exec_driver_sql(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?", (trigger,)
-                ).fetchone()
-            )
+            installed = {
+                str(name)
+                for (name,) in connection.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?",
+                    (table,),
+                )
+            }
+        return set(triggers) <= installed
 
     return carries
 
@@ -425,7 +430,15 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
     ("0009_artifact_role", _column("artifact", "role")),
     (
         "0010_artifact_role_report",
-        _object("artifact", "chk_artifact_role_report", "artifact_role_report_update"),
+        _object(
+            "artifact",
+            "chk_artifact_role_report",
+            (
+                "artifact_role_report_insert",
+                "artifact_role_report_update",
+                "artifact_reject_rowid_update",
+            ),
+        ),
     ),
     ("0011_finding_package", _column("finding", "package_id")),
     (

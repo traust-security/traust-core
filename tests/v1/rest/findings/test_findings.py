@@ -91,7 +91,7 @@ def test_a_scored_finding_sends_its_computed_band_not_a_word(
             "scored_by": None,
             "document": f"occurrence:{body['occurrence']['id']}",
             "acquired_at": None,
-            "publisher": None,
+            "publisher": None,  # traust-contracts#214: null for every source but a vendor's
             "product_scope": None,
             "reason": "precedence",
         },

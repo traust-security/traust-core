@@ -534,3 +534,13 @@ def test_the_adjudicators_dependency_block_is_the_reports_finding_dependency() -
     block = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
     assert set(MatchDependency.model_fields) <= set(block["properties"])
     assert set(block["required"]) <= set(MatchDependency.model_fields)
+
+
+def test_a_rows_dependency_block_reads_every_field_the_report_contract_states() -> None:
+    """`FindingDependency` forbids extra fields, so a contract field it lacks (#215's `fork`)
+    would read a valid row as unreadable in a prepared triage item."""
+    from traust_core.v1 import contracts
+    from traust_core.v1.models.findings import FindingDependency
+
+    block = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
+    assert set(FindingDependency.model_fields) == set(block["properties"])

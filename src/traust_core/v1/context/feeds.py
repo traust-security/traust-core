@@ -85,7 +85,7 @@ class _License(_Strict):
 
 
 class _Publisher(_Strict):
-    """The vendor a source's CVE-wide CVSS records are published by, as CSAF names one."""
+    """The vendor a source's CVSS statements are published by, as CSAF names one."""
 
     name: str = pydantic.Field(min_length=1)
     namespace: str
@@ -126,7 +126,7 @@ class _Source(_Strict):
     # the header an API key travels in; the key's variable is the deployment's (traust.yaml
     # `feeds.api_keys`), never this registry
     api_key_header: str | None = None
-    # who publishes a vendor source's CVE-wide CVSS records (a CSAF document names its own)
+    # the vendor that publishes a source's CVSS statements (its CVE records, its CSAF VEX)
     publisher: _Publisher | None = None
     # documentation the registry carries for adopters; nothing acts on it
     summary: str | None = None
@@ -319,12 +319,16 @@ def load_feed_sources(
     api_keys: Mapping[str, str] | None = None,
     api_key_variables: Mapping[str, str] | None = None,
     unset_api_keys: Mapping[str, str] | None = None,
+    declared: dict[str, CvssPublisher | None] | None = None,
 ) -> tuple[FeedSource, ...]:
     """A provider per source queried per identifier (a live source, or a cached one's documents)
     or carrying a probe: documents on demand, liveness from its probe. `access: disabled` opts a
-    source out."""
+    source out. `declared`, when given, is filled with every source's publisher (a disabled
+    one's included) from the same read the providers come from."""
     found = []
     registry = _load(path).sources
+    if declared is not None:
+        declared.update(_publishers(registry))
     keys = dict(api_keys or {})
     # every configured source, its variable set or not: an unset one runs keyless only on a
     # source that could carry the key
@@ -385,6 +389,19 @@ def load_feed_sources(
             )
         )
     return tuple(found)
+
+
+def declared_publishers(path: Path) -> dict[str, CvssPublisher | None]:
+    """The publisher each source of the registry at `path` declares, by source name, read now
+    and without registering anything: a caller keeps the result as its snapshot."""
+    return _publishers(_load(path).sources)
+
+
+def _publishers(sources: Mapping[str, _Source]) -> dict[str, CvssPublisher | None]:
+    return {
+        name: None if source.publisher is None else CvssPublisher(**source.publisher.model_dump())
+        for name, source in sources.items()
+    }
 
 
 def check_api_key_sources(path: Path, names: Iterable[str]) -> None:

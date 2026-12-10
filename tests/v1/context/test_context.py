@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 
-from tests.v1.conftest import drop_since_artifact_role
+from tests.v1.conftest import drop_since_artifact_role, drop_since_finding_package
 from tests.v1.example.repository import SqlTaskUnitOfWork, metadata
 from traust_core.v1 import contracts
 from traust_core.v1.context import Config, Context, StoreState
@@ -638,6 +638,51 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
     assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
     probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
     assert not probe.has_table("db_upgrade")  # planning wrote nothing
+
+
+@pytest.mark.parametrize(
+    "statements",
+    [
+        pytest.param(  # a partial set: only the update guard survived
+            (
+                "DROP TRIGGER artifact_role_report_insert",
+                "DROP TRIGGER artifact_reject_rowid_update",
+            ),
+            id="partial",
+        ),
+        pytest.param(  # every name is there, one guard on the wrong table
+            (
+                "DROP TRIGGER artifact_role_report_update",
+                "CREATE TRIGGER artifact_role_report_update BEFORE UPDATE ON repository "
+                "BEGIN SELECT 1; END",
+            ),
+            id="wrong-table",
+        ),
+    ],
+)
+def test_a_pre_channel_store_missing_0010s_guards_is_never_stamped_as_carrying_them(
+    tmp_path: Path, statements: tuple[str, ...]
+) -> None:
+    # 0010 is proved on SQLite by every trigger it installs, each on artifact:
+    # one name alone would stamp it while the runner never installs the rest.
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with engine.begin() as connection:
+        # a store missing 0010's guards predates 0011 too: its finding package goes first
+        drop_since_finding_package(connection)
+        for statement in statements:
+            connection.exec_driver_sql(statement)
+        connection.exec_driver_sql("DROP TABLE db_upgrade")  # the shape before the channel
+    engine.dispose()
+
+    verified, remainder = Context(Config(home=tmp_path)).channel_plan()
+
+    assert "0010_artifact_role_report" not in [upgrade.name for upgrade in verified]
+    assert [upgrade.name for upgrade in remainder] == [
+        "0010_artifact_role_report",
+        "0011_finding_package",
+        "0012_advisory_append_only",
+        "0013_decision_rebaseline_move",
+    ]
 
 
 def test_the_data_channel_applies_only_after_the_db_contract(

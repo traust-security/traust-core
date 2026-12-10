@@ -27,7 +27,14 @@ def _directory_descriptor(path: Path) -> int:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as error:
-        raise ConfigError(f"logging directory {path} must be a real directory") from error
+        # a symlink (ELOOP) or a non-directory (ENOTDIR) is the wrong type; any
+        # other errno - a 0700 directory owned by another uid reports EACCES -
+        # names its real cause, never a type it doesn't have
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ConfigError(f"logging directory {path} must be a real directory") from error
+        raise ConfigError(
+            f"logging directory {path} is not accessible: {error.strerror}"
+        ) from error
     mode = stat.S_IMODE(os.fstat(descriptor).st_mode)
     if mode & 0o022:
         os.close(descriptor)

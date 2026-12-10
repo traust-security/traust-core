@@ -159,6 +159,10 @@ sources:
     max_age_hours: 24
     cadence: daily
     ident: cve
+    # The vendor its CSAF VEX documents' CVSS scores are published by (`csaf_scores`).
+    publisher:
+      name: Red Hat Product Security
+      namespace: https://www.redhat.com
     probe:
       ident: CVE-2021-44228
     consumers:

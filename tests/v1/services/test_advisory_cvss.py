@@ -4,10 +4,9 @@ ranked build of every authority's scores, and its read, parsed once per publicat
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -28,13 +27,18 @@ from tests.v1.services.test_advisory_names import (
     finding,
 )
 from traust_core.v1.errors import ConfigError, RepositoryError, ServiceError, ValidationError
-from traust_core.v1.models.cvss import AdvisoryCvss, CvssSource
+from traust_core.v1.models.assessment import Artifact
+from traust_core.v1.models.cvss import AdvisoryCvss, CvssPublisher, CvssSource
 from traust_core.v1.models.feed_documents import AdvisoryCvssNotBuilt
+from traust_core.v1.models.integrity import sha256_hex
+from traust_core.v1.models.operations import FeedSnapshot
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import FixedClock
-from traust_core.v1.providers.feeds import FeedProvider, FeedSource
+from traust_core.v1.providers.feeds import FeedProvider, FeedSource, FeedStatus
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
-from traust_core.v1.repositories.objects import InMemoryObjectStore
+from traust_core.v1.repositories.objects import InMemoryObjectStore, ObjectKey
+from traust_core.v1.services import exposure as exposure_module
+from traust_core.v1.services.artifact_publishing import record_artifact
 from traust_core.v1.services.exposure import (
     ADVISORY_CVSS_FEED,
     AdvisoryCvssCache,
@@ -45,27 +49,37 @@ from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, Taxo
 
 NVD = "https://nvd.test/cves?cveId=CVE-2021-44228"
 OSV = f"https://osv.test/v1/vulns/{LOG4SHELL_GHSA}"
+VENDOR_DOCS = "https://vendor.test/cve/CVE-2021-44228.json"
+# the advisory sources, and a vendor's CVE records, as these tests serve them
+SOURCES = {**TEMPLATES, "rh-cve": ("https://vendor.test/cve/{ident_upper}.json", "cve")}
+EXAMPLE_VENDOR = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
 
 
 class World:
     """One store and one cache shared by every service it wires, as the Context shares them."""
 
-    def __init__(self, db: Engine, sources: tuple[str, ...] = ("nvd", "ghsa")) -> None:
+    def __init__(
+        self,
+        db: Engine,
+        sources: tuple[str, ...] = ("nvd", "ghsa"),
+        publishers: Mapping[str, CvssPublisher] | None = None,
+    ) -> None:
         self.engine = db
         self.http = Http()
         self.objects = InMemoryObjectStore()
-        self.cache = AdvisoryCvssCache()
+        self.cache: AdvisoryCvssCache | None = AdvisoryCvssCache()
         self.sources = sources
+        self.publishers = dict(publishers or {})  # each feed's declared `publisher`
         self.at = AT
 
     def service(self) -> ExposureService:
         registry: ProviderRegistry[FeedSource] = ProviderRegistry("feed-source")
         for name in self.sources:
-            template, ident = TEMPLATES[name]
+            template, ident = SOURCES[name]
             source = FeedSource(
                 name, template, template=template, ident=ident, post=False, probe=None,
                 http=self.http, probe_http=self.http,  # type: ignore[arg-type]
-                clock=FixedClock(self.at),
+                clock=FixedClock(self.at), publisher=self.publishers.get(name),
             )  # fmt: skip
             registry.register(name, lambda source=source: source)
         uow = SqlTraustUnitOfWork(self.engine)
@@ -82,6 +96,7 @@ class World:
     def serve_log4shell(self) -> None:
         self.http.answers[NVD] = (FIXTURES / "nvd-CVE-2021-44228.json").read_bytes()
         self.http.answers[OSV] = (FIXTURES / "osv-GHSA-jfh8-c2jp-5v3q.json").read_bytes()
+        self.http.answers[VENDOR_DOCS] = (FIXTURES / "rhcve-CVE-2021-44228.json").read_bytes()
 
     def builds(self) -> list[UUID]:
         """Each build snapshot's artifact id, oldest first."""
@@ -231,15 +246,15 @@ def test_an_unchanged_rebuild_after_a_failed_read_serves_its_scores(
     finding(world.engine, canonical.id)
     world.serve_log4shell()
     world.service().refresh_advisory_documents()
-    real = AdvisoryCvss.from_bytes
+    real = exposure_module.stored_build
 
-    def flaky(raw: bytes, publishers: object = None) -> AdvisoryCvss:
+    def flaky(raw: bytes, publishers: Mapping[str, CvssPublisher]) -> AdvisoryCvss:
         raise ValidationError("not an advisory CVSS build (1 problem(s))")
 
-    monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(flaky))
+    monkeypatch.setattr(exposure_module, "stored_build", flaky)
     assert canonical.id is not None
     assert world.service().advisory_cvss([canonical.id]).unreadable
-    monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(real))
+    monkeypatch.setattr(exposure_module, "stored_build", real)
     world.at = AT + timedelta(days=1)
     world.service().refresh_advisory_cvss()  # the same bytes: the same artifact, a new snapshot
     builds = world.builds()
@@ -297,10 +312,10 @@ def test_an_unreadable_build_reads_as_unreadable_and_is_not_fresh(
     world.serve_log4shell()
     world.service().refresh_advisory_documents()
 
-    def corrupt(raw: bytes, publishers: object = None) -> AdvisoryCvss:
+    def corrupt(raw: bytes, publishers: Mapping[str, CvssPublisher]) -> AdvisoryCvss:
         raise ValidationError("not an advisory CVSS build (1 problem(s))")
 
-    monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(corrupt))
+    monkeypatch.setattr(exposure_module, "stored_build", corrupt)
     assert canonical.id is not None
     read = world.service().advisory_cvss([canonical.id])
     assert (dict(read.scores), read.built_at, read.unreadable) == ({}, AT, True)
@@ -382,13 +397,13 @@ def test_the_build_is_in_feed_freshness_once_made_and_names_the_document_refresh
 
 def counting(monkeypatch: pytest.MonkeyPatch) -> Callable[[], int]:
     calls: list[int] = []
-    real = AdvisoryCvss.from_bytes
+    real = exposure_module.stored_build
 
-    def parse(raw: bytes, publishers: Any = None) -> AdvisoryCvss:
+    def parse(raw: bytes, publishers: Mapping[str, CvssPublisher]) -> AdvisoryCvss:
         calls.append(1)
         return real(raw, publishers)
 
-    monkeypatch.setattr(AdvisoryCvss, "from_bytes", staticmethod(parse))
+    monkeypatch.setattr(exposure_module, "stored_build", parse)
     return lambda: len(calls)
 
 
@@ -470,3 +485,123 @@ def test_a_new_build_restamps_the_findings_naming_its_advisories(world: World) -
     with SqlTraustUnitOfWork(world.engine) as uow:
         (shown,) = views.views(uow, [uow.findings.get(named.id)])
     assert stored() == shown.effective_severity == "critical"  # Log4Shell's authority band
+
+
+# ---- a vendor's statements (traust-contracts#214) --------------------------------------------
+
+
+def _build_status(world: World) -> FeedStatus:
+    [status] = [s for s in world.service().feed_statuses() if s.name == ADVISORY_CVSS_FEED]
+    return status
+
+
+def test_a_vendor_feeds_statements_are_named_by_the_publisher_it_declares(
+    engine: Engine,  # noqa: F811
+) -> None:
+    world = World(engine, ("nvd", "rh-cve"), {"rh-cve": EXAMPLE_VENDOR})
+    canonical = advisory(engine, LOG4SHELL)
+    finding(engine, canonical.id)
+    world.serve_log4shell()
+    world.service().refresh_advisory_documents()
+    assert canonical.id is not None
+    scores = world.service().advisory_cvss([canonical.id]).scores[canonical.id]
+    assert {(s.source, s.publisher) for s in scores} >= {
+        (CvssSource.NIST, None),
+        (CvssSource.VENDOR, EXAMPLE_VENDOR),
+    }
+    assert _build_status(world).last_error is None
+
+
+def test_a_publisher_declared_on_another_source_names_nothing_and_breaks_no_build(
+    engine: Engine,  # noqa: F811
+) -> None:
+    world = World(engine, ("nvd",), {"nvd": EXAMPLE_VENDOR})
+    canonical = advisory(engine, LOG4SHELL)
+    finding(engine, canonical.id)
+    world.serve_log4shell()
+    world.service().refresh_advisory_documents()
+    assert canonical.id is not None
+    scores = world.service().advisory_cvss([canonical.id]).scores[canonical.id]
+    assert [(s.source, s.publisher) for s in scores][:1] == [(CvssSource.NIST, None)]
+
+
+def test_a_vendor_feed_that_declares_no_publisher_leaves_the_build_stale(
+    engine: Engine,  # noqa: F811
+) -> None:
+    world = World(engine, ("nvd", "rh-cve"))  # an older registry: no `publisher` on the feed
+    canonical = advisory(engine, LOG4SHELL)
+    finding(engine, canonical.id)
+    world.serve_log4shell()
+    world.service().refresh_advisory_documents()
+    assert canonical.id is not None
+    read = world.service().advisory_cvss([canonical.id])
+    assert CvssSource.VENDOR not in {s.source for s in read.scores[canonical.id]}
+    status = _build_status(world)
+    assert status.fetched_at is None  # never fresh while a whole source scores nothing
+    assert status.last_error is not None and "rh-cve-documents" in status.last_error
+
+
+def _store_build(world: World, raw: bytes) -> None:
+    """A stored `advisory-cvss` build's bytes, as they were written."""
+    key = ObjectKey.parse(f"feeds/{ADVISORY_CVSS_FEED}/{sha256_hex(raw)}.json")
+    ref = world.objects.put(key, raw)
+    with SqlTraustUnitOfWork(world.engine) as uow:
+        artifact = record_artifact(uow, Artifact(digest=ref.sha256, kind="feed", uri=str(key)))
+        assert artifact.id is not None
+        uow.feed_snapshots.add(
+            FeedSnapshot(
+                run_order_id=None, artifact_id=artifact.id, feed=ADVISORY_CVSS_FEED, retrieved_at=AT
+            )
+        )
+        uow.commit()
+
+
+def test_an_embedders_own_service_reads_an_older_builds_vendor_statements(
+    engine: Engine,  # noqa: F811
+) -> None:
+    world = World(engine, ("nvd", "rh-cve"), {"rh-cve": EXAMPLE_VENDOR})
+    world.cache = None  # no cache handed in: the service makes its own
+    canonical = advisory(engine, LOG4SHELL)
+    assert canonical.id is not None
+    legacy = {
+        "source": "red-hat",  # the vendor source's value before traust-contracts#214
+        "version": "3.1",
+        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+        "score": "10.0",
+        "document": f"rh-cve:{LOG4SHELL}",
+        "scored_by": "redhat",
+        "acquired_at": None,
+    }
+    _store_build(world, json.dumps({"scores": {str(canonical.id): [legacy]}}).encode())
+    read = world.service().advisory_cvss([canonical.id])
+    [vendor] = read.scores[canonical.id]
+    assert (vendor.source, vendor.publisher) == (CvssSource.VENDOR, EXAMPLE_VENDOR)
+    assert not read.unreadable
+
+
+def test_a_feed_provider_that_fails_to_start_never_blocks_a_score_read(
+    engine: Engine,  # noqa: F811
+) -> None:
+    world = World(engine, ("nvd", "rh-cve"), {"rh-cve": EXAMPLE_VENDOR})
+    canonical = advisory(engine, LOG4SHELL)
+    finding(engine, canonical.id)
+    world.serve_log4shell()
+    world.service().refresh_advisory_documents()
+    assert canonical.id is not None
+    sources = world.service()._feed_sources
+
+    def broken() -> FeedSource:
+        raise ConfigError("an unrelated feed provider fails to start")
+
+    sources.register("ghsa", broken)  # a lazy provider, never asked for while reading scores
+    uow = SqlTraustUnitOfWork(world.engine)
+    service = ExposureService(
+        uow,
+        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),
+        feeds=ProviderRegistry[FeedProvider]("feed"),
+        feed_sources=sources,
+        objects=world.objects,
+        clock=FixedClock(world.at),
+    )
+    scores = service.advisory_cvss([canonical.id]).scores[canonical.id]
+    assert CvssSource.VENDOR in {s.source for s in scores}

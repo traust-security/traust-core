@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import JsonValue, TypeAdapter, computed_field
+from pydantic import ValidationError as ModelValidationError
 
 from traust_core.v1.errors import (
     ConfigError,
@@ -42,9 +43,11 @@ from traust_core.v1.models.base import Model
 from traust_core.v1.models.below_range import advisory_ids
 from traust_core.v1.models.common import Page, PageRequest, Provenance, TimeBucket
 from traust_core.v1.models.cvss import (
+    LEGACY_VENDOR_SOURCE,
     AdvisoryCvss,
     CvssPublisher,
     CvssScore,
+    CvssSource,
     FindingPackage,
     csaf_scores,
     cve_list_scores,
@@ -52,6 +55,7 @@ from traust_core.v1.models.cvss import (
     osv_scores,
     record_ids,
     rh_cve_scores,
+    score_of,
 )
 from traust_core.v1.models.dependencies import (
     Advisory,
@@ -221,16 +225,18 @@ _ADVISORY_DOCUMENT_SOURCES = {
     "vex": "cve",
     "ghsa": "ghsa",
 }
-# each source's scores from a kept document: (bytes, the identifier asked for, when it was
-# fetched, the publisher its feed declares)
-_Parse = Callable[[bytes, str, datetime | None, CvssPublisher | None], tuple[CvssScore, ...]]
-_SCORES_OF: dict[str, _Parse] = {
-    "cve-list": lambda raw, _, at, __: cve_list_scores(raw, acquired_at=at),
-    "nvd": lambda raw, _, at, __: nvd_scores(raw, acquired_at=at),
-    "rh-cve": lambda raw, _, at, by: rh_cve_scores(raw, acquired_at=at, publisher=by),
-    "vex": lambda raw, cve, at, _: csaf_scores(raw, cve, acquired_at=at),
-    "ghsa": lambda raw, _, at, __: osv_scores(raw, acquired_at=at),
+_SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
+    "cve-list": cve_list_scores,
+    "nvd": nvd_scores,
+    "ghsa": osv_scores,
 }
+# a vendor's own documents: each statement is named by the publisher its feed declares
+# (`feeds.yaml` `publisher`); another source's declared publisher names nothing
+_VENDOR_SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
+    "rh-cve": rh_cve_scores,
+}
+# a vendor's CSAF VEX: each document names its own publisher and scores per product (D2)
+_CSAF_SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {"vex": csaf_scores}
 # the record name each source's parser gives its scores' `document` (`osv:` for GHSA records)
 _DOCUMENT_PREFIX = {
     "cve-list": "cve-list",
@@ -327,6 +333,10 @@ _JUDGED = frozenset(
 # The safe answers: each holds only once every other advisory ecosystem's absence is covered.
 _SAFE = frozenset(
     {ImpactState.VERSION_NOT_IN_RANGE, ImpactState.NOT_OBSERVED, ImpactState.NOT_IMPORTED}
+)
+# A row classification that would make the match not affected, were the evidence settled.
+_ELIMINATING = frozenset(
+    {ImpactClassification.VERSION_NOT_IN_RANGE, ImpactClassification.NOT_IMPORTED}
 )
 # A row is its worst pin: the most exposed answer wins, safe ones only when every pin is safe.
 _ROW_RANK = {
@@ -466,8 +476,11 @@ class ExposureService:
         self._checkout = checkout
         self._ops = ops
         self._finding_service = findings
-        cache = advisory_cvss or AdvisoryCvssCache(lambda: vendor_publishers(self._feed_sources))
-        self._advisory_cvss = AdvisoryCvssReader(objects, cache)
+        # an embedder's own cache reads an older build by the publishers its registry declares
+        self._advisory_cvss = AdvisoryCvssReader(
+            objects,
+            advisory_cvss or AdvisoryCvssCache(lambda: vendor_publishers(self._feed_sources)),
+        )
 
     def refresh_feeds(
         self, feeds: Sequence[FeedName] | None = None, run_order_id: UUID | None = None
@@ -1775,6 +1788,12 @@ class ExposureService:
                 log.warning("%s unreadable; it scores nothing: %s", _documents_feed(source), e)
                 unreadable.append(_documents_feed(source))
                 continue
+            if source in _VENDOR_SCORES_OF and self._feed_sources.get(source).publisher is None:
+                # a vendor's statements need the publisher its feed declares: with none, the
+                # whole source scores nothing, a gap the build's freshness names
+                log.warning("%s: its feed declares no publisher; it scores nothing", source)
+                unreadable.append(_documents_feed(source))
+                continue
             if manifest is not None:
                 manifests[source] = manifest
             elif any(_names_for(source, a) for a in advisories):
@@ -1823,8 +1842,12 @@ class ExposureService:
         every score from the record asked for (a source can answer with another one)."""
         raw = self._objects.read(_document_object(source, entry.digest), entry.digest)
         _checked_record(source, identifier, raw)
+        if source in _CSAF_SCORES_OF:  # each document names its own publisher and products (D2)
+            return _CSAF_SCORES_OF[source](raw, identifier, acquired_at=entry.acquired_at)
+        if source not in _VENDOR_SCORES_OF:
+            return _SCORES_OF[source](raw, acquired_at=entry.acquired_at)
         publisher = self._feed_sources.get(source).publisher
-        return _SCORES_OF[source](raw, identifier, entry.acquired_at, publisher)
+        return _VENDOR_SCORES_OF[source](raw, acquired_at=entry.acquired_at, publisher=publisher)
 
     def advisories_for(self, finding_id: UUID) -> list[Advisory]:
         """The advisory a finding is about, canonical first, then every alias (CVE, GHSA, OSV
@@ -2062,6 +2085,10 @@ class ExposureService:
                 result = result.model_copy(
                     update={
                         "outcome": MatchOutcome.FINDING,
+                        # filed though its row eliminates: the block says why it stands
+                        "dependency": result.dependency.model_copy(
+                            update={"gap": ImpactState.UNDETERMINED}
+                        ),
                         "unverified": True,
                         "gap": ImpactState.UNDETERMINED,
                         "rationale": "its impact analysis failed this run, so what it recorded "
@@ -2120,12 +2147,15 @@ class ExposureService:
             observed = _observed(found)
             if conflict is None:
                 conflict = disagreeing[0]
+            # filed though its row would eliminate it: the contract's marker says why it stands
+            standing = classification in _ELIMINATING and found is not None
             return MatchAdjudication(
                 dependency=dependency.model_copy(
                     update={
                         "classification": classification,
                         "evidence_level": evidence,
                         "impact_artifact": str(found.analysis.artifact_id) if found else None,
+                        "gap": ImpactState.UNDETERMINED if standing else None,
                     }
                 ),
                 aliases=aliases,
@@ -2277,11 +2307,10 @@ class ExposureService:
                 + (f" ({dependency.vulnerable_range})" if dependency.vulnerable_range else ""),
             )
         if found is None:
+            # no row, no classification (traust report-structure.md): the rationale says why
             return finding(
                 f"{version} is in the stated range and no impact analysis of this commit is "
-                "recorded: the manifest's likely_affected ceiling",
-                classification=ImpactClassification.LIKELY_AFFECTED,
-                evidence=evidence,
+                "recorded: run `impact analyze` for the commit",
             )
         classification = found.analysis.classification
         if classification == ImpactClassification.AFFECTED:
@@ -3846,14 +3875,104 @@ class AdvisoryCvssRead(Model):
     unreadable: bool = False
 
 
-def vendor_publishers(sources: ProviderRegistry[FeedSource]) -> dict[str, CvssPublisher]:
-    """The publisher each registered vendor source declares, by its scores' document kind: what
-    names a vendor statement a build stored before the `vendor` source was."""
+def document_publishers(declared: Mapping[str, CvssPublisher | None]) -> dict[str, CvssPublisher]:
+    """The publisher each vendor source declares (`declared`, by feed name), by its scores'
+    document kind: what names a vendor statement a build stored before the `vendor` source was.
+    A publisher declared on any other source names nothing."""
     return {
         _DOCUMENT_PREFIX[name]: publisher
-        for name in sources.names()
-        if name in _DOCUMENT_PREFIX and (publisher := sources.get(name).publisher) is not None
+        for name, publisher in declared.items()
+        if name in _VENDOR_SCORES_OF and publisher is not None
     }
+
+
+def vendor_publishers(sources: ProviderRegistry[FeedSource]) -> dict[str, CvssPublisher]:
+    """The publisher each registered vendor source declares, by document kind: only the vendor
+    sources are built, so another feed's provider never stands between a read and its build."""
+    vendors = [name for name in sources.names() if name in _VENDOR_SCORES_OF]
+    return document_publishers({name: sources.get(name).publisher for name in vendors})
+
+
+def stored_build(raw: bytes, publishers: Mapping[str, CvssPublisher]) -> AdvisoryCvss:
+    """A stored `advisory-cvss` build. One from before the vendor source was named `vendor`
+    reads its old value as it, named by the publisher its document source declares
+    (`publishers`, by document kind). A statement no declared publisher names is left out, and
+    its source's documents are listed unreadable, so the build reads stale until it is rebuilt."""
+    try:
+        body = json.loads(raw)
+    except ValueError as e:
+        raise ValidationError("not an advisory CVSS build (not JSON)") from e
+    unreadable = body.get("unreadable", []) if isinstance(body, dict) else None
+    if (
+        isinstance(body, dict)
+        and isinstance(body.get("scores"), dict)
+        and isinstance(unreadable, list)
+        and all(isinstance(u, str) for u in unreadable)
+    ):
+        body = _renamed_vendor(body, publishers)
+    return AdvisoryCvss.from_body(body)
+
+
+# stands in for a declared publisher while a stored vendor statement's own fields are checked
+_UNNAMED = {"name": "unnamed", "namespace": "urn:traust:unnamed-publisher"}
+
+
+def _check_legacy(entry: dict[str, object]) -> None:
+    """A stored `red-hat` statement must be a whole, trustworthy score, named or not: its fields
+    of their types, and its vector one `score_of` scores to the stated score. One that isn't
+    makes the build malformed, never quietly left out or served."""
+    try:
+        stored = CvssScore.model_validate(
+            entry | {"source": CvssSource.VENDOR.value, "publisher": _UNNAMED}
+        )
+    except ModelValidationError as e:
+        raise ValidationError(
+            f"not an advisory CVSS build ({e.error_count()} problem(s) in a vendor statement)"
+        ) from e
+    again = score_of(
+        stored.source,
+        stored.vector,
+        document=stored.document,
+        version=stored.version,
+        stated=stored.score,
+        scored_by=stored.scored_by,
+        acquired_at=stored.acquired_at,
+        publisher=stored.publisher,
+    )
+    # `score_of` always computes a score, so a stored statement always carried one
+    if again is None or again.score != stored.score:
+        raise ValidationError(
+            "not an advisory CVSS build (a vendor statement's vector, version and score disagree)"
+        )
+
+
+def _renamed_vendor(
+    body: dict[str, object], publishers: Mapping[str, CvssPublisher]
+) -> dict[str, object]:
+    scores, unreadable = body["scores"], list(body.get("unreadable") or ())
+    assert isinstance(scores, dict) and isinstance(unreadable, list)
+    kept: dict[str, object] = {}
+    for advisory, stated in scores.items():
+        if not isinstance(stated, list):
+            kept[advisory] = stated  # not a build's shape: validation refuses it as stored
+            continue
+        renamed: list[object] = []
+        for entry in stated:
+            if not isinstance(entry, dict) or entry.get("source") != LEGACY_VENDOR_SOURCE:
+                renamed.append(entry)
+                continue
+            _check_legacy(entry)  # malformed, it refuses the build whether or not it is renamed
+            kind = str(entry.get("document", "")).split(":", 1)[0]
+            publisher = publishers.get(kind)
+            if publisher is None:
+                if (feed := f"{kind}-documents") not in unreadable:
+                    unreadable.append(feed)
+                continue
+            vendor = CvssSource.VENDOR.value
+            named = {"source": vendor, "publisher": publisher.model_dump(mode="json")}
+            renamed.append(entry | named)
+        kept[advisory] = renamed
+    return body | {"scores": kept, "unreadable": sorted(unreadable)}
 
 
 class AdvisoryCvssCache:
@@ -3896,7 +4015,7 @@ class AdvisoryCvssCache:
             try:
                 if raw is None:
                     raise lost
-                parsed: AdvisoryCvss | None = AdvisoryCvss.from_bytes(raw, publishers)
+                parsed: AdvisoryCvss | None = stored_build(raw, publishers)
             except (ValidationError, NotFoundError, IntegrityError) as e:
                 log.error(
                     "advisory CVSS build %s is unreadable (%s); no authority scores until the next",

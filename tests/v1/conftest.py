@@ -300,10 +300,9 @@ def lift_append_only_guards(connection: Any, *tables: str) -> None:
             connection.exec_driver_sql(f"ALTER TABLE traust.{table} DISABLE TRIGGER USER")
 
 
-def drop_since_artifact_role(connection: Any) -> None:
-    """A SQLite store back to its shape before contracts 0009 (the artifact role): every later
-    script's shape goes first (0013's rebaseline move, 0012's advisory guards, 0011's finding
-    package, 0010's role triggers), then the role."""
+def drop_since_finding_package(connection: Any) -> None:
+    """A SQLite store back to its shape before contracts 0011 (the finding package): 0013's
+    rebaseline move and 0012's advisory guards go first, then 0011's columns and index."""
     lift_append_only_guards(connection, "advisory", "advisory_package")
     for statement in (
         "DROP TRIGGER decision_reject_update",  # 0013's, which names the move columns
@@ -311,15 +310,25 @@ def drop_since_artifact_role(connection: Any) -> None:
         "ALTER TABLE decision DROP COLUMN to_fingerprint_algo",
         "ALTER TABLE decision DROP COLUMN from_fingerprint",
         "ALTER TABLE decision DROP COLUMN from_fingerprint_algo",
+        _guard_as_of("0007_decision_challenged_cvss_vector", "decision_reject_update"),
         "DROP INDEX idx_finding_package",
         "ALTER TABLE finding DROP COLUMN fork",
         "ALTER TABLE finding DROP COLUMN distribution",
         "ALTER TABLE finding DROP COLUMN package_id",
+    ):
+        connection.exec_driver_sql(statement)
+
+
+def drop_since_artifact_role(connection: Any) -> None:
+    """A SQLite store back to its shape before contracts 0009 (the artifact role): every later
+    script's shape goes first (`drop_since_finding_package`, then 0010's role triggers), then
+    the role."""
+    drop_since_finding_package(connection)
+    for statement in (
         "DROP TRIGGER artifact_role_report_insert",
         "DROP TRIGGER artifact_role_report_update",
         "DROP TRIGGER artifact_reject_rowid_update",
         "ALTER TABLE artifact DROP COLUMN role",
-        _guard_as_of("0007_decision_challenged_cvss_vector", "decision_reject_update"),
     ):
         connection.exec_driver_sql(statement)
 

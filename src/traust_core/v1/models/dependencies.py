@@ -21,7 +21,7 @@ from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
 from traust_core.v1.models.base import AppendOnly, Entity, Model
 from traust_core.v1.models.common import RepoPath
 from traust_core.v1.models.cvss import cvss_base_score
-from traust_core.v1.models.findings import SkillInput
+from traust_core.v1.models.findings import FindingDependency, SkillInput
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.vocabulary import (
     DependencyEvidenceLevel,
@@ -1206,18 +1206,13 @@ class MatchOutcome(StrEnum):
     NOT_AFFECTED = "not_affected"
 
 
-class MatchDependency(Model):
+class MatchDependency(FindingDependency):
     """The report's `finding.dependency` block for the match, filled from the impact row."""
 
     advisory: AdvisoryIdentifier
-    module: str
     ecosystem: Ecosystem
     installed_version: Version
-    vulnerable_range: str | None = None
     fixed_version: Version | None = None
-    classification: ImpactClassification | None = None
-    evidence_level: DependencyEvidenceLevel | None = None
-    impact_artifact: str | None = None
 
 
 class RangeStatement(Model):

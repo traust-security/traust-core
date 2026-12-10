@@ -371,7 +371,7 @@ class FeedSource:
         if max_bytes < 1:
             raise ConfigError(f"{name}: a document size cap is at least one byte")
         self.name = name
-        self.publisher = publisher  # who publishes its CVE-wide CVSS records, when a vendor
+        self.publisher = publisher  # who publishes its CVSS statements, when a vendor
         self._max_bytes = max_bytes
         self.max_age = max_age  # how old its kept documents may be (`max_age_hours`)
         self.url = url

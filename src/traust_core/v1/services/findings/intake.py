@@ -78,6 +78,12 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+
+class UnboundRowError(ValidationError):
+    """A stored document's row the current identity rules can't fingerprint: the document's
+    content, never the store's, so a reader may leave its findings unknown."""
+
+
 CATEGORY = "category"
 # A finding's OWASP Top 10 for LLM Applications categories, one label each.
 OWASP_LLM = "owasp-llm"
@@ -334,29 +340,47 @@ class FindingIntake:
         advisories: StoredAdvisories | None = None,
     ) -> list[UUID | None]:
         """Each findings row's admitted finding, in row order (None for a row that identifies
-        none, such as one still held for its rebaseline review): computed from the stored
-        document, never from today's feed (D31). Stacked fingerprints, each looked up exactly
-        (a finding's current fingerprint, a retained claim's, or a recorded move's `from`) and
-        bound to the one finding of them this assessment admitted: a row's child is the
-        exposure its stated dependency was filed under, read as the store held it when its
-        audit was recorded (`with_exposures(as_of=...)`; advisories and their links are
-        append-only); its base, its own `v3`. The child, else the base. `strict` refuses an
-        admitted finding no row covers. Identities are read once for the whole document."""
+        none, such as one still held for its rebaseline review, or two: `row_candidates`)."""
+        rows = [
+            next(iter(bound)) if len(bound) == 1 else None
+            for bound in self.row_candidates(assessment, doc, advisories=advisories)
+        ]
+        if strict and {f for f in rows if f is not None} != set(self._admitted(assessment)):
+            raise IntegrityError(
+                f"assessment {assessment.id}: report labels do not cover its admitted findings"
+            )
+        return rows
+
+    def row_candidates(
+        self,
+        assessment: Assessment,
+        doc: ReportArtifact | VulnFindingsArtifact,
+        *,
+        advisories: StoredAdvisories | None = None,
+    ) -> list[frozenset[UUID]]:
+        """Each findings row's admitted findings, in row order: empty for a row that identifies
+        none, one for a bound row. Computed from the stored document, never from today's feed
+        (D31): stacked fingerprints, each looked up exactly (a finding's current fingerprint, a
+        retained claim's, or a recorded move's `from`) among the findings this assessment
+        admitted. A row's child is the exposure its stated dependency was filed under, read as
+        the store held it when its audit was recorded (`with_exposures(as_of=...)`; advisories
+        and their links are append-only); its base, its own `v3`. The child, else the base. A
+        row with no identity the rules can compute raises `UnboundRowError`. Identities are
+        read once for the whole document."""
         assert assessment.id is not None
+        admitted = set(self._admitted(assessment))
         with self._uow as uow:
             _, repository = self._inventory.resolve(assessment.repository_ref_id)
             assert repository.id is not None
             repository_id = repository.id
-            admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)}
             identities, _ = self._claimed_identities(uow, repository_id)
             moved = self._moved_from(uow, repository_id)
 
-            def admitted_by(candidate: FindingCandidate) -> UUID | None:
+            def admitted_by(candidate: FindingCandidate) -> frozenset[UUID]:
                 key = self._fingerprint(repository, self._validate(candidate), "intake binding")
                 match = self._match(uow, repository_id, (key.algo, key.value), identities)
-                named = {match.id} if match is not None else set()
-                hits = (named | moved.get((key.algo, key.value), set())) & admitted
-                return next(iter(hits)) if len(hits) == 1 else None
+                named = {match.id} if match is not None and match.id is not None else set()
+                return frozenset((named | moved.get((key.algo, key.value), set())) & admitted)
 
             reported = (
                 FindingCandidate.of_scan(doc.findings, repository_id)
@@ -364,15 +388,31 @@ class FindingIntake:
                 else FindingCandidate.of_report(doc.findings, repository_id)
             )
             filed = exposures.with_exposures(doc, reported, advisories, as_of=assessment.created_at)
-            rows: list[UUID | None] = []
+            rows: list[frozenset[UUID]] = []
             for plain, candidate in zip(reported, filed, strict=True):
-                child = admitted_by(candidate) if candidate is not plain else None
-                rows.append(child or admitted_by(plain))
-        if strict and {f for f in rows if f is not None} != admitted:
-            raise IntegrityError(
-                f"assessment {assessment.id}: report labels do not cover its admitted findings"
-            )
+                found: frozenset[UUID] | None = None
+                refused: ValidationError | None = None
+                for tried in ((candidate,) if candidate is not plain else ()) + (plain,):
+                    try:
+                        bound = admitted_by(tried)
+                    except ValidationError as error:
+                        refused = error
+                        continue
+                    if bound or found is None:
+                        found = bound
+                    if bound:
+                        break
+                if found is None:
+                    raise UnboundRowError(
+                        f"assessment {assessment.id}: row {len(rows)} has no identity"
+                    ) from refused
+                rows.append(found)
         return rows
+
+    def _admitted(self, assessment: Assessment) -> list[UUID]:
+        assert assessment.id is not None
+        with self._uow as uow:
+            return [o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)]
 
     def _claimed_identities(
         self, uow: TraustUnitOfWork, repository_id: UUID
