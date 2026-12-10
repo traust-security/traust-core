@@ -1785,6 +1785,9 @@ class VerificationService:
         if warnings := check_verification(doc):
             log.warning("verification report has %d warnings", len(warnings))
         meta = doc.metadata
+        occurred_at = provenance.occurred_at
+        if occurred_at.tzinfo is None:  # UTC on every store, as the SQLite binder reads it
+            occurred_at = occurred_at.replace(tzinfo=UTC)
         if meta.fix_repository:
             raise ValidationError(
                 "metadata.fix_repository: record a cross-repo fix per finding (cross_repo), on "
@@ -1855,10 +1858,10 @@ class VerificationService:
                             meta.original_commit,
                             ref,
                             self._fixed_work_refs(
-                                list(verdicts), doc, ref, work_item_id, provenance.occurred_at
+                                list(verdicts), doc, ref, work_item_id, occurred_at
                             ),
                         ),
-                        occurred_at=provenance.occurred_at,
+                        occurred_at=occurred_at,
                     ),
                     published,
                     digest,
@@ -1906,8 +1909,8 @@ class VerificationService:
     ) -> list[RepositoryRef]:
         """The commits of the work items whose fix the report verified (only the order's own,
         when it names one): opened by then on its original commit (on its original ref, when it
-        states one), their recorded fix branch and commit its patched ref and commit, those on
-        one line together covering every verified finding."""
+        states one), their recorded fix branch and commit its patched ref and commit, all on one
+        line and together covering every verified finding."""
         meta = doc.metadata
         if patched.name is None:
             return []
@@ -1919,20 +1922,22 @@ class VerificationService:
         if not at:
             return []
         wanted = set(finding_ids)
-        # stored times are aware; a provenance time without an offset is UTC, as storage reads it
-        until = occurred_at if occurred_at.tzinfo else occurred_at.replace(tzinfo=UTC)
         refs = {r.id: r for r in at}
         covered: defaultdict[str | UUID, set[UUID]] = defaultdict(set)
         for i in self._remediation.fixed_on(list(refs), patched.name, patched.sha):  # type: ignore[arg-type]
             if (
                 wanted & set(i.finding_ids)
                 and work_item_id in (None, i.work_item_id)
-                and i.opened_at <= until
+                and i.opened_at <= occurred_at
             ):
                 ref = refs[i.repository_ref_id]
                 covered[ref.name or i.repository_ref_id].update(i.finding_ids)
-        lines = {line for line, ids in covered.items() if wanted <= ids}
-        return [r for r in at if (r.name or r.id) in lines]
+        if len(covered) > 1:
+            log.warning("work items on several lines are fixed by %s", patched.sha)
+        if len(covered) != 1:
+            return []
+        ((line, ids),) = covered.items()
+        return [r for r in at if (r.name or r.id) == line] if wanted <= ids else []
 
     def _audit_of(
         self,

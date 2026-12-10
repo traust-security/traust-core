@@ -1274,16 +1274,54 @@ def test_work_items_on_two_lines_never_pool_their_findings_into_one_line(
     assert all(findings.on_ref(world.base.id)[i].is_open() for i in range(2))
 
 
-def test_a_report_time_without_an_offset_is_read_as_utc(
+def test_a_full_match_on_one_line_and_a_partial_one_on_another_is_ambiguous(
     service: VerificationService,
     remediation: RemediationService,
     context: Context,
     engine: Engine,
 ) -> None:
-    world = World(engine)
+    world = World(engine, findings=2)
+    with SqlTraustUnitOfWork(engine) as uow:
+        release = Seed(uow).repository_ref(world.repo, name="release-1", sha=BASE_SHA)
+        uow.commit()
     audited(engine, world, world.base)
     fixed_on_branch(remediation, world, world.base)
+    item = remediation.open([world.ids[0]], release.id)  # type: ignore[arg-type]
+    remediation.record_progress(item.work_item_id, RemediationStatus("forked"))
+    remediation.record(
+        remediation_report(
+            [world.ids[0]],
+            fork__fix_branch=BRANCH,
+            fork__fix_commit=PATCHED_SHA,
+            metadata__date="2026-10-24",
+        ),
+        remediation_provenance(),
+    )
+    got = service.record(report(world), provenance())
+    assert baseline_of(engine, got.verification_id) is None
+    findings = context.services().findings
+    assert all(findings.on_ref(world.base.id)[i].is_open() for i in range(2))
+
+
+def test_a_report_time_without_an_offset_is_utc_where_stored_and_where_matched(
+    service: VerificationService,
+    remediation: RemediationService,
+    context: Context,
+    engine: Engine,
+) -> None:
+    if engine.dialect.name == "postgresql":
+        engine.dispose()
+        sa.event.listen(
+            engine,
+            "connect",
+            lambda dbapi, _: dbapi.cursor().execute("SET TIME ZONE 'Asia/Tokyo'"),
+        )
+    world = World(engine)
+    audited(engine, world, world.base)
+    item = fixed_on_branch(remediation, world, world.base)
     got = service.record(report(world), provenance(at=WHEN.replace(tzinfo=None)))
+    assert got.verified_at == WHEN
+    assert item.work_item_id in got.work_item_ids
     assert baseline_of(engine, got.verification_id) is not None
     assert not context.services().findings.on_ref(world.base.id)[0].is_open()
 
