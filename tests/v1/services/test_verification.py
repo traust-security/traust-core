@@ -1242,6 +1242,52 @@ def test_a_work_item_the_report_did_not_verify_never_lends_its_line(
     assert findings.on_ref(release.id)[0].is_open()
 
 
+def test_work_items_on_two_lines_never_pool_their_findings_into_one_line(
+    service: VerificationService,
+    remediation: RemediationService,
+    context: Context,
+    engine: Engine,
+) -> None:
+    world = World(engine, findings=2)
+    with SqlTraustUnitOfWork(engine) as uow:
+        release = Seed(uow).repository_ref(world.repo, name="release-1", sha=BASE_SHA)
+        uow.commit()
+    audited(engine, world, world.base)
+    for ref, finding_id, date in (
+        (world.base, world.ids[0], "2026-10-23"),
+        (release, world.ids[1], "2026-10-24"),
+    ):
+        item = remediation.open([finding_id], ref.id)  # type: ignore[arg-type]
+        remediation.record_progress(item.work_item_id, RemediationStatus("forked"))
+        remediation.record(
+            remediation_report(
+                [finding_id],
+                fork__fix_branch=BRANCH,
+                fork__fix_commit=PATCHED_SHA,
+                metadata__date=date,
+            ),
+            remediation_provenance(),
+        )
+    got = service.record(report(world), provenance())
+    assert baseline_of(engine, got.verification_id) is None
+    findings = context.services().findings
+    assert all(findings.on_ref(world.base.id)[i].is_open() for i in range(2))
+
+
+def test_a_report_time_without_an_offset_is_read_as_utc(
+    service: VerificationService,
+    remediation: RemediationService,
+    context: Context,
+    engine: Engine,
+) -> None:
+    world = World(engine)
+    audited(engine, world, world.base)
+    fixed_on_branch(remediation, world, world.base)
+    got = service.record(report(world), provenance(at=WHEN.replace(tzinfo=None)))
+    assert baseline_of(engine, got.verification_id) is not None
+    assert not context.services().findings.on_ref(world.base.id)[0].is_open()
+
+
 def test_a_statement_is_never_both_a_validity_and_a_resolution(
     context: Context, engine: Engine
 ) -> None:

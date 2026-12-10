@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, overload
 from urllib.parse import urlsplit
@@ -1906,8 +1906,8 @@ class VerificationService:
     ) -> list[RepositoryRef]:
         """The commits of the work items whose fix the report verified (only the order's own,
         when it names one): opened by then on its original commit (on its original ref, when it
-        states one), their recorded fix branch and commit its patched ref and commit, together
-        covering every verified finding."""
+        states one), their recorded fix branch and commit its patched ref and commit, those on
+        one line together covering every verified finding."""
         meta = doc.metadata
         if patched.name is None:
             return []
@@ -1919,16 +1919,20 @@ class VerificationService:
         if not at:
             return []
         wanted = set(finding_ids)
-        items = [
-            i
-            for i in self._remediation.fixed_on([r.id for r in at], patched.name, patched.sha)  # type: ignore[misc]
-            if wanted & set(i.finding_ids)
-            and work_item_id in (None, i.work_item_id)
-            and i.opened_at <= occurred_at
-        ]
-        if not wanted <= {f for i in items for f in i.finding_ids}:
-            return []
-        return [r for r in at if r.id in {i.repository_ref_id for i in items}]
+        # stored times are aware; a provenance time without an offset is UTC, as storage reads it
+        until = occurred_at if occurred_at.tzinfo else occurred_at.replace(tzinfo=UTC)
+        refs = {r.id: r for r in at}
+        covered: defaultdict[str | UUID, set[UUID]] = defaultdict(set)
+        for i in self._remediation.fixed_on(list(refs), patched.name, patched.sha):  # type: ignore[arg-type]
+            if (
+                wanted & set(i.finding_ids)
+                and work_item_id in (None, i.work_item_id)
+                and i.opened_at <= until
+            ):
+                ref = refs[i.repository_ref_id]
+                covered[ref.name or i.repository_ref_id].update(i.finding_ids)
+        lines = {line for line, ids in covered.items() if wanted <= ids}
+        return [r for r in at if (r.name or r.id) in lines]
 
     def _audit_of(
         self,
