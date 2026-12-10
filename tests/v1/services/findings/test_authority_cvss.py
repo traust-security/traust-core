@@ -33,6 +33,7 @@ from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.operations import FeedSnapshot
 from traust_core.v1.models.vocabulary import Severity
 from traust_core.v1.providers.clock import FixedClock
+from traust_core.v1.providers.feeds import FeedSource
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey
 from traust_core.v1.services import exposure as exposure_module
@@ -443,3 +444,23 @@ def test_a_stored_view_naming_the_red_hat_source_still_reads(
     read = _revalidate(model, stored)
     entries = read.top if isinstance(read, FindingsRollup) else read.accepted
     assert [e.cvss_source for e in entries] == [CvssSource.VENDOR]
+
+
+def test_a_disabled_vendor_feed_still_names_an_older_builds_vendor(context: Context) -> None:
+    # one feed registered, the vendor's not (disabled, or never registered): its registry still
+    # declares the vendor's publisher
+    context.feed_sources.register(
+        "nvd",
+        lambda: FeedSource(
+            "nvd", "https://nvd.test/{ident_upper}", template="https://nvd.test/{ident_upper}",
+            ident="cve", post=False, probe=None, http=None, probe_http=None,  # type: ignore[arg-type]
+            clock=FixedClock(T0),
+        ),
+    )  # fmt: skip
+    advisory_id, finding_id = reported(context)
+    publish_bytes(context, _legacy(advisory_id))
+    shown = view(context, finding_id)
+    assert shown.cvss is not None and shown.cvss.selected is not None
+    assert shown.cvss.selected.source is CvssSource.VENDOR
+    assert shown.cvss.selected.publisher is not None
+    _records_validate(shown)

@@ -35,11 +35,11 @@ class CvssSource(StrEnum):
 
 
 # the vendor source's value before traust-contracts#214, in builds stored before it
-_LEGACY_VENDOR = "red-hat"
+LEGACY_VENDOR_SOURCE = "red-hat"
 
 
 def _current_source(value: object) -> object:
-    return CvssSource.VENDOR.value if value == _LEGACY_VENDOR else value
+    return CvssSource.VENDOR.value if value == LEGACY_VENDOR_SOURCE else value
 
 
 # who stated a score, as a stored view reads it: one written before traust-contracts#214 named
@@ -152,59 +152,23 @@ class AdvisoryCvss(Model):
         return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 
     @classmethod
-    def from_bytes(
-        cls, raw: bytes, publishers: Mapping[str, CvssPublisher] | None = None
-    ) -> AdvisoryCvss:
-        """A stored build; one from before the vendor source was named `vendor` reads its old
-        value as it, named by the publisher its document source declares (`publishers`, by
-        document kind). A statement no declared publisher names is left out, and its source's
-        documents are listed unreadable, so the build reads stale until it is rebuilt."""
+    def from_bytes(cls, raw: bytes) -> AdvisoryCvss:
         try:
-            body = json.loads(raw)
-        except ValueError as e:
-            raise ValidationError("not an advisory CVSS build (not JSON)") from e
-        unreadable = body.get("unreadable", []) if isinstance(body, dict) else None
-        if (
-            isinstance(body, dict)
-            and isinstance(body.get("scores"), dict)
-            and isinstance(unreadable, list)
-            and all(isinstance(u, str) for u in unreadable)
-        ):
-            body = _renamed_vendor(body, publishers or {})
+            return cls.model_validate_json(raw)
+        except pydantic.ValidationError as e:
+            raise ValidationError(
+                f"not an advisory CVSS build ({e.error_count()} problem(s))"
+            ) from e
+
+    @classmethod
+    def from_body(cls, body: object) -> AdvisoryCvss:
+        """A build from its parsed JSON body, refused as `from_bytes` refuses one."""
         try:
             return cls.model_validate(body)
         except pydantic.ValidationError as e:
             raise ValidationError(
                 f"not an advisory CVSS build ({e.error_count()} problem(s))"
             ) from e
-
-
-def _renamed_vendor(
-    body: dict[str, object], publishers: Mapping[str, CvssPublisher]
-) -> dict[str, object]:
-    scores, unreadable = body["scores"], list(body.get("unreadable") or ())
-    assert isinstance(scores, dict)
-    kept: dict[str, object] = {}
-    for advisory, stated in scores.items():
-        if not isinstance(stated, list):
-            kept[advisory] = stated  # not a build's shape: validation refuses it as stored
-            continue
-        renamed: list[object] = []
-        for entry in stated:
-            if not isinstance(entry, dict) or entry.get("source") != _LEGACY_VENDOR:
-                renamed.append(entry)
-                continue
-            kind = str(entry.get("document", "")).split(":", 1)[0]
-            publisher = publishers.get(kind)
-            if publisher is None:
-                if (feed := f"{kind}-documents") not in unreadable:
-                    unreadable.append(feed)
-                continue
-            vendor = CvssSource.VENDOR.value
-            named = {"source": vendor, "publisher": publisher.model_dump(mode="json")}
-            renamed.append(entry | named)
-        kept[advisory] = renamed
-    return body | {"scores": kept, "unreadable": sorted(unreadable)}
 
 
 class EffectiveCvss(Model):

@@ -31,6 +31,7 @@ from traust_core.v1.models.cvss import (
     rh_cve_scores,
     score_of,
 )
+from traust_core.v1.services.exposure import stored_build
 from traust_core.v1.services.findings.cvss import effective
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "dependencies" / "cvss"
@@ -208,7 +209,7 @@ def _legacy_build(advisory: str) -> bytes:
 
 def test_a_stored_red_hat_build_reads_its_vendor_statements_as_vendor_with_the_publisher() -> None:
     advisory = "00000000-0000-4000-8000-000000000001"
-    build = AdvisoryCvss.from_bytes(_legacy_build(advisory), {"rh-cve": VENDOR})
+    build = stored_build(_legacy_build(advisory), {"rh-cve": VENDOR})
     (nist, vendor) = next(iter(build.scores.values()))
     assert nist.source is CvssSource.NIST and nist.publisher is None
     assert (vendor.source, vendor.publisher, vendor.score) == (
@@ -223,9 +224,16 @@ def test_a_stored_red_hat_statement_no_feed_names_is_left_out_and_its_documents_
     None
 ):
     advisory = "00000000-0000-4000-8000-000000000001"
-    build = AdvisoryCvss.from_bytes(_legacy_build(advisory))
+    build = stored_build(_legacy_build(advisory), {})
     assert [s.source for s in next(iter(build.scores.values()))] == [CvssSource.NIST]
     assert build.unreadable == ("rh-cve-documents",)
+
+
+def test_the_build_model_reads_only_its_own_shape_and_leaves_the_rename_to_the_reader() -> None:
+    # which stored `red-hat` statements become `vendor` is configuration, the service's call
+    advisory = "00000000-0000-4000-8000-000000000001"
+    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+        AdvisoryCvss.from_bytes(_legacy_build(advisory))
 
 
 def test_every_document_together_ranks_nist_first_and_keeps_every_source() -> None:
@@ -557,7 +565,7 @@ def test_a_stored_build_with_a_score_where_its_list_belongs_is_unreadable() -> N
     }
     malformed = json.dumps({"scores": {advisory: score}, "unreadable": []}).encode()
     with pytest.raises(ValidationError, match="not an advisory CVSS build"):
-        AdvisoryCvss.from_bytes(malformed)
+        stored_build(malformed, {"rh-cve": VENDOR})
 
 
 def test_two_vendors_with_one_name_are_two_statements() -> None:

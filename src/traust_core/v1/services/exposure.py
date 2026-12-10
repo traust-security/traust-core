@@ -41,9 +41,11 @@ from traust_core.v1.models.base import Model
 from traust_core.v1.models.below_range import advisory_ids
 from traust_core.v1.models.common import Page, PageRequest, Provenance, TimeBucket
 from traust_core.v1.models.cvss import (
+    LEGACY_VENDOR_SOURCE,
     AdvisoryCvss,
     CvssPublisher,
     CvssScore,
+    CvssSource,
     cve_list_scores,
     nvd_scores,
     osv_scores,
@@ -3762,8 +3764,58 @@ def document_publishers(declared: Mapping[str, CvssPublisher | None]) -> dict[st
 
 
 def vendor_publishers(sources: ProviderRegistry[FeedSource]) -> dict[str, CvssPublisher]:
-    """The publisher each registered vendor source declares, by document kind."""
-    return document_publishers({name: sources.get(name).publisher for name in sources.names()})
+    """The publisher each registered vendor source declares, by document kind: only the vendor
+    sources are built, so another feed's provider never stands between a read and its build."""
+    vendors = [name for name in sources.names() if name in _VENDOR_SCORES_OF]
+    return document_publishers({name: sources.get(name).publisher for name in vendors})
+
+
+def stored_build(raw: bytes, publishers: Mapping[str, CvssPublisher]) -> AdvisoryCvss:
+    """A stored `advisory-cvss` build. One from before the vendor source was named `vendor`
+    reads its old value as it, named by the publisher its document source declares
+    (`publishers`, by document kind). A statement no declared publisher names is left out, and
+    its source's documents are listed unreadable, so the build reads stale until it is rebuilt."""
+    try:
+        body = json.loads(raw)
+    except ValueError as e:
+        raise ValidationError("not an advisory CVSS build (not JSON)") from e
+    unreadable = body.get("unreadable", []) if isinstance(body, dict) else None
+    if (
+        isinstance(body, dict)
+        and isinstance(body.get("scores"), dict)
+        and isinstance(unreadable, list)
+        and all(isinstance(u, str) for u in unreadable)
+    ):
+        body = _renamed_vendor(body, publishers)
+    return AdvisoryCvss.from_body(body)
+
+
+def _renamed_vendor(
+    body: dict[str, object], publishers: Mapping[str, CvssPublisher]
+) -> dict[str, object]:
+    scores, unreadable = body["scores"], list(body.get("unreadable") or ())
+    assert isinstance(scores, dict) and isinstance(unreadable, list)
+    kept: dict[str, object] = {}
+    for advisory, stated in scores.items():
+        if not isinstance(stated, list):
+            kept[advisory] = stated  # not a build's shape: validation refuses it as stored
+            continue
+        renamed: list[object] = []
+        for entry in stated:
+            if not isinstance(entry, dict) or entry.get("source") != LEGACY_VENDOR_SOURCE:
+                renamed.append(entry)
+                continue
+            kind = str(entry.get("document", "")).split(":", 1)[0]
+            publisher = publishers.get(kind)
+            if publisher is None:
+                if (feed := f"{kind}-documents") not in unreadable:
+                    unreadable.append(feed)
+                continue
+            vendor = CvssSource.VENDOR.value
+            named = {"source": vendor, "publisher": publisher.model_dump(mode="json")}
+            renamed.append(entry | named)
+        kept[advisory] = renamed
+    return body | {"scores": kept, "unreadable": sorted(unreadable)}
 
 
 class AdvisoryCvssCache:
@@ -3806,7 +3858,7 @@ class AdvisoryCvssCache:
             try:
                 if raw is None:
                     raise lost
-                parsed: AdvisoryCvss | None = AdvisoryCvss.from_bytes(raw, publishers)
+                parsed: AdvisoryCvss | None = stored_build(raw, publishers)
             except (ValidationError, NotFoundError, IntegrityError) as e:
                 log.error(
                     "advisory CVSS build %s is unreadable (%s); no authority scores until the next",

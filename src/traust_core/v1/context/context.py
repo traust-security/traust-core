@@ -379,6 +379,7 @@ class Context:
         self.sources: ProviderRegistry[SourceProvider] = ProviderRegistry("source")
         self.feeds: ProviderRegistry[FeedProvider] = ProviderRegistry("feed")
         self.feed_sources: ProviderRegistry[FeedSource] = ProviderRegistry("feed-source")
+        self._feeds_registry = SHIPPED_FEEDS  # the registry the feeds were (or will be) read from
         self.advisories: AdvisoryLookup | None = None
         self.package_sources: PackageSources | None = None
         self.pqc_scanner: PqcScanner | None = None
@@ -566,6 +567,7 @@ class Context:
         # fixing it starts clean
         # the names first, so no error about a variable can echo an unregistered name
         check_api_key_sources(registry, self.config.feeds.api_keys)
+        self._feeds_registry = registry
         api_keys = self.config.feeds.api_key_values()
         unset = self.config.feeds.unset_api_keys()
         feeds = load_feeds(registry, http=self.http, clock=self.clock)
@@ -669,11 +671,11 @@ class Context:
         return AdvisoryCvssCache(self._vendor_publishers)
 
     def _vendor_publishers(self) -> dict[str, CvssPublisher]:
-        """The publishers an older build's vendor statements take: the registered feeds', or,
-        before any feed is registered (in-process reads need none), the shipped registry's."""
-        if self.feed_sources.names():
-            return vendor_publishers(self.feed_sources)
-        return document_publishers(declared_publishers(SHIPPED_FEEDS))
+        """The publishers an older build's vendor statements take: every one the feeds registry
+        declares, a disabled feed's or one not yet registered included (in-process reads
+        register none), with each registered feed's own on top."""
+        declared = document_publishers(declared_publishers(self._feeds_registry))
+        return declared | vendor_publishers(self.feed_sources)
 
     @cached_property
     def window_memo(self) -> WindowMemo:
