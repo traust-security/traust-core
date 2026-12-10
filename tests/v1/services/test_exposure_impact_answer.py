@@ -25,7 +25,6 @@ from traust_core.v1.models.dependencies import (
     AffectedSpan,
     DependencyEvidenceLevel,
     DependencyVia,
-    ImpactGroupBy,
     ImpactState,
     Version,
 )
@@ -207,7 +206,7 @@ def test_every_state_over_the_tracked_fleet(engine: Engine, tmp_path: Path) -> N
     answer = exposure(engine, tool, objects).impact(CVE)
     assert answer.ecosystems == (Ecosystem.NPM,)
     assert answer.advisory_id is not None
-    by_state = {row.state: row for row in answer.rows}
+    by_state = {row.state: row for row in answer.branches}
     assert set(by_state) == {
         ImpactState.LIKELY_AFFECTED,
         ImpactState.VERSION_NOT_IN_RANGE,
@@ -267,7 +266,7 @@ def test_products_shipping_each_row(engine: Engine, tmp_path: Path) -> None:
     ingest(engine, tool, objects, head.id, AFFECTED, tmp_path / "a", locked=True)
 
     answer = exposure(engine, tool, objects).impact(CVE)
-    [row] = answer.rows
+    [row] = answer.branches
     assert row.state is ImpactState.LIKELY_AFFECTED
     assert row.product_slugs == ("ocp",)
 
@@ -287,7 +286,7 @@ def test_an_advisory_naming_nothing_modelled_answers_empty(engine: Engine) -> No
     answer = exposure(engine, tool, objects, NOTHING).impact(NOTHING.identifier)
     assert answer.ecosystems == ()
     assert answer.unmodeled_ecosystems == ("alpm",)
-    assert answer.rows == ()
+    assert answer.branches == ()
     assert answer.counts == {}
     assert answer.complete is True
 
@@ -295,7 +294,7 @@ def test_an_advisory_naming_nothing_modelled_answers_empty(engine: Engine) -> No
 def test_no_tracked_refs_answer_empty(engine: Engine) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     answer = exposure(engine, tool, objects).impact(CVE)
-    assert answer.rows == ()
+    assert answer.branches == ()
     assert answer.counts == {}
     assert answer.complete is True
 
@@ -328,6 +327,48 @@ def test_fill_queues_the_gap_orders_in_one_batch(engine: Engine, tmp_path: Path)
         for repo in (gap_repo, other_gap)
         for asset in ("repo_state", "manifest_sbom")
     )
+    assert sorted(batch_orders(engine, batch.id)) == expected
+
+
+def test_a_repository_scoped_read_answers_only_those_repositories(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        mine = seed.repository()
+        yours = seed.repository()
+        mine_ref = default_ref(uow, seed, repository=mine)
+        default_ref(uow, seed, repository=yours)
+        uow.commit()
+        assert mine.id is not None
+
+    ingest(engine, tool, objects, mine_ref, AFFECTED, tmp_path / "a", locked=True)
+
+    answer = exposure(engine, tool, objects).impact(CVE, repository_ids=[mine.id])
+    assert [g.repository_id for g in answer.repositories] == [mine.id]
+    assert [b.branch for b in answer.branches] == ["main"]
+    # counts recount the slice: the other repo's gap is not the caller's to learn
+    assert answer.counts == {ImpactState.LIKELY_AFFECTED: 1}
+
+
+def test_a_repository_scoped_fill_queues_only_that_repository(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        scanned = default_ref(uow, seed)
+        gap_repo, other_gap = seed.repository(), seed.repository()
+        uow.commit()
+        default_ref(uow, seed, repository=gap_repo)
+        default_ref(uow, seed, repository=other_gap)
+    ingest(engine, tool, objects, scanned, OTHER_NPM, tmp_path / "a", locked=True)
+
+    service = filled(engine, tool, objects)
+    batch = service.fill(CVE, OPERATOR, repository_id=gap_repo.id)
+    assert batch is not None and batch.id is not None
+    expected = sorted((asset, gap_repo.id, "planned") for asset in ("repo_state", "manifest_sbom"))
     assert sorted(batch_orders(engine, batch.id)) == expected
 
 
@@ -403,7 +444,7 @@ def test_a_fixed_version_behind_an_unresolved_manifest_is_not_proven(
     ingest(engine, tool, objects, fixed, FIXED, tmp_path / "a", locked=False)
 
     answer = exposure(engine, tool, objects).impact(CVE)
-    by_state = {row.state: row for row in answer.rows}
+    by_state = {row.state: row for row in answer.branches}
     row = by_state[ImpactState.UNRESOLVED_MANIFEST]
     assert row.reason == "ui/package.json"
     [dep] = row.dependencies  # what the SBOM does say is kept as evidence
@@ -491,7 +532,7 @@ def test_an_advisory_stating_one_package_twice_keeps_every_span(
     ).encode()
     ingest(engine, tool, objects, head, raw, tmp_path / "a", locked=True)
     answer = exposure(engine, tool, objects, repeated).impact(CVE)
-    [row] = answer.rows
+    [row] = answer.branches
     assert row.state is ImpactState.LIKELY_AFFECTED
 
 
@@ -513,7 +554,7 @@ def test_a_verdict_recorded_at_the_head_upgrades_the_row(
 
     service = exposure(engine, tool, objects, findings=True)
     answer = service.impact(CVE)
-    assert answer.rows[0].state is ImpactState.LIKELY_AFFECTED  # the range match alone
+    assert answer.branches[0].state is ImpactState.LIKELY_AFFECTED  # the range match alone
 
     [prepared] = service.prepare(answer.advisory_id, head)  # type: ignore[arg-type]
     doc = prepared.model_copy(
@@ -528,7 +569,7 @@ def test_a_verdict_recorded_at_the_head_upgrades_the_row(
     ).document("4.17.20")
     service.record(head, doc, provenance())
 
-    [row] = service.impact(CVE).rows
+    [row] = service.impact(CVE).branches
     assert row.state is ImpactState.AFFECTED  # reachability recorded at this exact ref
     assert row.evidence == graded
 
@@ -556,7 +597,7 @@ def test_a_recorded_not_observed_demotes_and_another_refs_record_does_not(
     ).document("4.17.20")
     service.record(head, doc, provenance())
 
-    by_ref = {row.repository_ref_id: row for row in service.impact(CVE).rows}
+    by_ref = {row.repository_ref_id: row for row in service.impact(CVE).branches}
     assert by_ref[head].state is ImpactState.NOT_OBSERVED  # govulncheck demoted it
     assert by_ref[other].state is ImpactState.LIKELY_AFFECTED  # no record at that ref
 
@@ -580,7 +621,7 @@ def test_a_carrier_through_a_base_image_is_held_never_not_imported(
     ingest(engine, tool, objects, head, OTHER_NPM, tmp_path / "a", locked=True)
 
     answer = exposure(engine, tool, objects).impact(CVE)
-    [row] = answer.rows
+    [row] = answer.branches
     assert row.state is ImpactState.LIKELY_AFFECTED  # the image's hold, not a verdict
     [dep] = row.dependencies
     assert (dep.version, dep.via) == (Version("4.17.20"), DependencyVia.TRANSITIVE)
@@ -609,7 +650,7 @@ def test_an_unprotected_ecosystem_never_asserts_absence(engine: Engine, tmp_path
     ingest(engine, tool, objects, head, raw, tmp_path / "a", locked=True)
 
     answer = exposure(engine, tool, objects, go_advisory).impact(CVE)
-    [row] = answer.rows
+    [row] = answer.branches
     assert row.state is ImpactState.UNDETERMINED  # syft's silence proves nothing for go
     assert "no manifest coverage rule" in row.reason
     assert any("absence is unproven" in c for c in answer.caveats)
@@ -657,7 +698,7 @@ def test_one_packages_verdict_never_clears_another_held_on_the_ref(
     ingest(engine, tool, objects, head, BOTH_IN_RANGE, tmp_path / "a", locked=True)
     service = exposure(engine, tool, objects, TWO, findings=True)
     _record(service, head, "lodash", ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED)
-    [row] = service.impact(CVE).rows
+    [row] = service.impact(CVE).branches
     assert row.state is ImpactState.LIKELY_AFFECTED
     assert {d.name for d in row.dependencies} == {"lodash", "minimist"}
 
@@ -672,12 +713,12 @@ def test_a_rescan_holding_another_in_range_version_drops_the_old_verdict(
     ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
     service = exposure(engine, tool, objects, findings=True)
     _record(service, head, "lodash", ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED)
-    assert service.impact(CVE).rows[0].state is ImpactState.NOT_OBSERVED
+    assert service.impact(CVE).branches[0].state is ImpactState.NOT_OBSERVED
     rescanned = json.dumps(
         {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:npm/lodash@4.17.15"}]}
     ).encode()
     ingest(engine, tool, objects, head, rescanned, tmp_path / "b", locked=True)
-    [row] = service.impact(CVE).rows
+    [row] = service.impact(CVE).branches
     assert row.state is ImpactState.LIKELY_AFFECTED  # never the stale verdict's not_observed
 
 
@@ -703,7 +744,7 @@ def test_a_fixed_pin_in_one_ecosystem_never_proves_an_uncovered_other_absent(
         head = default_ref(uow, Seed(uow))
     ingest(engine, tool, objects, head, FIXED, tmp_path / "a", locked=True)
     answer = exposure(engine, tool, objects, mixed).impact(CVE)
-    [row] = answer.rows
+    [row] = answer.branches
     assert row.state is ImpactState.UNDETERMINED and "go" in (row.reason or "")
     assert [d.version for d in row.dependencies] == [Version("4.17.21")]
     assert answer.complete is False
@@ -741,7 +782,7 @@ def test_a_dependency_declared_only_in_setup_py_is_never_absent(
     answer = exposure(engine, tool, objects, PYPI).impact(CVE)
     assert ImpactState.NOT_IMPORTED not in answer.counts
     assert ImpactState.NOT_IN_ECOSYSTEM not in answer.counts
-    [row] = answer.rows
+    [row] = answer.branches
     assert (row.state, row.reason) == (ImpactState.UNRESOLVED_MANIFEST, "py/setup.py")
 
 
@@ -780,7 +821,7 @@ def test_a_scan_from_a_probe_without_the_ecosystems_rules_is_coverage_unknown(
     assert answer.complete is False
 
 
-def test_the_repository_rollup_groups_branches_and_ranks_the_worst_state(
+def test_the_repository_rollup_groups_branches_and_ranks_the_status(
     engine: Engine, tmp_path: Path
 ) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
@@ -800,11 +841,13 @@ def test_the_repository_rollup_groups_branches_and_ranks_the_worst_state(
     assert group.branch_count == 2
     assert group.affected_count == 1
     # a judged-dangerous branch outranks the never-scanned gap
-    assert group.worst_state is ImpactState.LIKELY_AFFECTED
+    assert group.status is ImpactState.LIKELY_AFFECTED
     assert {b.branch for b in group.branches} == {"main", "dev"}
     assert all(b.repository_url == repo.url for b in group.branches)
-    assert answer.products == ()  # the default grouping answers repositories only
-    assert answer.unshipped is None
+    # every answer carries every rollup; no products modeled means the repo rides unassigned
+    assert answer.products == ()
+    assert answer.unassigned is not None
+    assert answer.unassigned.repository_ids == (repo.id,)
 
 
 def test_a_gap_outranks_a_proven_safe_branch_in_a_group(engine: Engine, tmp_path: Path) -> None:
@@ -820,10 +863,10 @@ def test_a_gap_outranks_a_proven_safe_branch_in_a_group(engine: Engine, tmp_path
 
     [group] = exposure(engine, tool, objects).impact(CVE).repositories
     # unknown is never read as safe: the gap is the repository's worst state
-    assert group.worst_state is ImpactState.NO_SBOM
+    assert group.status is ImpactState.NO_SBOM
 
 
-def test_the_product_rollup_groups_by_release_and_keeps_unshipped_rows(
+def test_the_product_rollup_references_repos_by_id_and_lanes_the_unassigned(
     engine: Engine, tmp_path: Path
 ) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
@@ -841,15 +884,49 @@ def test_the_product_rollup_groups_by_release_and_keeps_unshipped_rows(
     ingest(engine, tool, objects, shipped.id, AFFECTED, tmp_path / "a", locked=True)
     ingest(engine, tool, objects, own.id, AFFECTED, tmp_path / "b", locked=True)
 
-    answer = exposure(engine, tool, objects).impact(CVE, group_by=ImpactGroupBy.PRODUCT)
+    answer = exposure(engine, tool, objects).impact(CVE)
+    canonical = {g.repository_id: g for g in answer.repositories}
     [group] = answer.products
     assert (group.slug, group.name) == ("ocp", product.name)
+    assert group.status is ImpactState.LIKELY_AFFECTED
+    assert group.branch_count == 1
+    assert group.affected_count == 1
     [by_release] = group.releases
     assert by_release.version == "4.16.0"
-    [repo_group] = by_release.repositories
-    assert repo_group.repository_id == shipped.repository_id
-    [unshipped] = answer.unshipped.repositories
-    assert unshipped.repository_id == own.repository_id
+    assert by_release.status is ImpactState.LIKELY_AFFECTED
+    assert by_release.branch_count == 1
+    assert by_release.repository_ids == (shipped.repository_id,)
+    [membership] = canonical[shipped.repository_id].products
+    assert (membership.slug, membership.version) == ("ocp", "4.16.0")
+    assert answer.unassigned is not None
+    assert answer.unassigned.repository_ids == (own.repository_id,)
     # membership overlaps by design; the answer's counts stay per-ref
     assert answer.counts[ImpactState.LIKELY_AFFECTED] == 2
-    assert answer.repositories == ()  # the product grouping answers products only
+
+
+def test_releases_order_newest_first_and_the_answer_carries_aliases(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        ref = seed.repository_ref(name="main")
+        product = seed.product(slug="ocp")
+        for version in ("4.9.0", "4.10.0", "4.16.0"):
+            seed.component(seed.release(product, version=version), ref)
+        uow.commit()
+        assert ref.id is not None
+
+    ingest(engine, tool, objects, ref.id, AFFECTED, tmp_path / "a", locked=True)
+
+    aliased = AdvisoryRecord(
+        identifier=CVE,
+        source="osv",
+        aliases=(AdvisoryIdentifier("GHSA-2026-0001"),),
+        affected=LODASH.affected,
+    )
+    answer = exposure(engine, tool, objects, aliased).impact(CVE)
+    assert answer.aliases == (AdvisoryIdentifier("GHSA-2026-0001"),)
+    [group] = answer.products
+    # 4.10.0 after 4.9.0: numeric order, not lexicographic
+    assert [r.version for r in group.releases] == ["4.16.0", "4.10.0", "4.9.0"]

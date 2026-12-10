@@ -963,7 +963,7 @@ class RepositoryImpactGroup(Model):
 
     repository_id: UUID
     url: str | None = None
-    worst_state: ImpactState
+    status: ImpactState
     branch_count: int
     affected_count: int  # affected or likely_affected branches
     products: tuple[ProductMembership, ...] = ()
@@ -971,48 +971,53 @@ class RepositoryImpactGroup(Model):
 
 
 class ReleaseImpactGroup(Model):
-    """One product release's part of an impact answer: its repositories and their branches."""
+    """One release's slice: repositories by id reference (no nested copies), with rollups."""
 
     version: str
-    repositories: tuple[RepositoryImpactGroup, ...] = ()
+    status: ImpactState
+    branch_count: int
+    affected_count: int  # affected or likely_affected branches
+    repository_ids: tuple[UUID, ...] = ()
 
 
 class ProductImpactGroup(Model):
-    """One product's part of an impact answer, by release."""
+    """One product, by release (newest first); counts roll up distinct lines once."""
 
     slug: str
     name: str
+    status: ImpactState
+    branch_count: int
+    affected_count: int  # affected or likely_affected distinct branches
     releases: tuple[ReleaseImpactGroup, ...] = ()
 
 
-class UnshippedImpact(Model):
-    """The answer's rows no product release ships — an engineer's own repository, an
-    unattached branch: reported, never silently dropped from the product view."""
+class UnassignedImpact(Model):
+    """Repositories no product release ships: an integrity signal (the assignment may be
+    stale), by id reference — never silently dropped from the product view."""
 
-    repositories: tuple[RepositoryImpactGroup, ...] = ()
+    repository_ids: tuple[UUID, ...] = ()
 
 
 class ImpactAnswer(Model):
-    """The whole-fleet answer for one advisory. Rows carry the refs whose SBOM uses the
-    advisory's ecosystems; the judged rest and every gap are counts by state. The rollup
-    (group_by) folds the same rows: repositories by default, products on request."""
+    """The whole-fleet answer for one advisory, carrying every rollup of the same branches
+    (repositories, products, unassigned) so the client derives its views; `group_by` is
+    reserved and no longer selects."""
 
     advisory_id: UUID | None
     identifier: AdvisoryIdentifier
+    aliases: tuple[AdvisoryIdentifier, ...] = ()
     ecosystems: tuple[Ecosystem, ...] = ()
     unmodeled_ecosystems: tuple[str, ...] = ()
-    rows: tuple[RefImpact, ...] = ()
+    branches: tuple[RefImpact, ...] = ()
     counts: dict[ImpactState, int] = Field(default_factory=dict)
     caveats: tuple[str, ...] = ()
     complete: bool = True
     fixable: int = 0
     # the oldest time a tracked line's head was last confirmed (named at import or observation)
     as_of: datetime | None = None
-    # the requested rollup of the same rows (group_by=repository)
     repositories: tuple[RepositoryImpactGroup, ...] = ()
-    # the product rollup (group_by=product): rows no release ships stay in unshipped
     products: tuple[ProductImpactGroup, ...] = ()
-    unshipped: UnshippedImpact | None = None
+    unassigned: UnassignedImpact | None = None
 
 
 class ImpactScopeMember(Model):

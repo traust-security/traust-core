@@ -62,23 +62,30 @@ def advisory_impact(
     exposure: Exposure,
     _: Caller,
     group_by: ImpactGroupBy = ImpactGroupBy.REPOSITORY,
+    repository_ids: list[UUID] | None = None,
 ) -> ImpactAnswer:
     """Every tracked ref's outcome for the advisory (any id its source knows, or its recorded
-    id): rows for the refs using its ecosystems, counts for the proven rest and every gap, what
-    a fill could fix, and how old the head observations are. Each in-range row carries its
-    evidence grade — a range match alone is `likely_affected`; `affected` and `not_observed`
-    rest on a reachability verdict recorded at that exact head — and the answer's caveats name
-    what its evidence cannot see. The rollup folds the same rows as asked: repositories (the
-    engineer's view) or products with releases (prod-sec's; rows no release ships stay in
-    `unshipped`)."""
-    return exposure.impact(_advisory(identifier), group_by=group_by)
+    id): branch rows for the refs using its ecosystems, counts for the proven rest and every
+    gap, what a fill could fix, and how old the head observations are. Each in-range row
+    carries its evidence grade — a range match alone is `likely_affected`; `affected` and
+    `not_observed` rest on a reachability verdict recorded at that exact head — and the
+    answer's caveats name what its evidence cannot see. The answer always carries every
+    rollup of the same branches: `repositories` (canonical), `products` with releases that
+    reference them by id, and the `unassigned` integrity lane; `group_by` is reserved."""
+    return exposure.impact(_advisory(identifier), group_by=group_by, repository_ids=repository_ids)
 
 
 @router.post("/v1/advisories/{identifier}/impact/fill", responses=PROBLEMS(401, 403, 404, 422))
-def fill_advisory_impact(identifier: str, exposure: Exposure, caller: Caller) -> RunBatch | None:
+def fill_advisory_impact(
+    identifier: str,
+    exposure: Exposure,
+    caller: Caller,
+    repository_id: UUID | None = None,
+) -> RunBatch | None:
     """Queue the orders that complete the advisory's answer, in one batch; the running fill's
-    batch when one is already going; null when there is nothing to fill."""
-    return exposure.fill(_advisory(identifier), caller)
+    batch when one is already going; null when there is nothing to fill. `repository_id`
+    limits the orders to one repository: a per-repo request stays per-repo."""
+    return exposure.fill(_advisory(identifier), caller, repository_id=repository_id)
 
 
 def _advisory(identifier: str) -> AdvisoryIdentifier | UUID:
