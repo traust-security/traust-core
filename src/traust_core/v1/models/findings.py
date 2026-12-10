@@ -28,11 +28,13 @@ from traust_core.v1.models.values import canonical_decimal
 from traust_core.v1.models.vocabulary import (
     ActorKind,
     AliasMatchedBy,
+    BelowRangeVerdict,
     DecisionReason,
     DependencyEvidenceLevel,
     DispositionAssurance,
     DispositionResolution,
     DivergenceReason,
+    Ecosystem,
     EvidenceGrade,
     FindingKind,
     ImpactClassification,
@@ -1725,7 +1727,7 @@ class FindingDependency(Model):
 
     advisory: str
     module: str
-    ecosystem: str | None = None
+    ecosystem: Ecosystem | None = None
     purl: str | None = None
     vulnerable_range: str | None = None
     fixed_version: str | None = None
@@ -1734,9 +1736,17 @@ class FindingDependency(Model):
     classification: ImpactClassification | None = None
     impact_artifact: str | None = None
     # a filed match whose impact row would eliminate it: why it stands (contracts gap)
-    gap: Literal["undetermined"] | None = None
+    gap: BelowRangeVerdict | None = None
     # forked or vendored code kept in the repository, not an imported package (contracts#215)
     fork: StrictBool | None = None
+
+    @pydantic.field_validator("gap")
+    @classmethod
+    def _undetermined(cls, value: BelowRangeVerdict | None) -> BelowRangeVerdict | None:
+        # the report schema's gap admits only `undetermined`, the verdict a review leaves open
+        if value is not None and value != BelowRangeVerdict.UNDETERMINED:
+            raise ValueError(f"gap is 'undetermined' when stated, not {value.value!r}")
+        return value
 
 
 class StatedRow(Dto):

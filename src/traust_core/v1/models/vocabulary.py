@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     AliasMatchedBy = StrEnum
     AssessmentKind = StrEnum
     AuditProfile = StrEnum
+    BelowRangeVerdict = StrEnum
     BenchmarkTargetEmbargo = StrEnum
     BenchmarkTargetEvidenceKind = StrEnum
     BenchmarkTargetInjectionClass = StrEnum
@@ -107,6 +108,7 @@ else:
     AliasMatchedBy = contracts.enum("alias-matched-by")
     AssessmentKind = contracts.enum("assessment-kind")
     AuditProfile = contracts.enum("audit-profile")
+    BelowRangeVerdict = contracts.enum("below-range-verdict")
     BenchmarkTargetEmbargo = contracts.enum("benchmark-target-embargo")
     BenchmarkTargetEvidenceKind = contracts.enum("benchmark-target-evidence-kind")
     BenchmarkTargetInjectionClass = contracts.enum("benchmark-target-injection-class")

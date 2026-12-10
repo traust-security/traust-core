@@ -255,12 +255,6 @@ class BelowRangeInput(Model):
     status: BelowRangeStatus
 
 
-class BelowRangeVerdict(StrEnum):
-    APPLICABLE = "applicable"
-    NOT_APPLICABLE = "not_applicable"
-    UNDETERMINED = "undetermined"
-
-
 class BelowRangeScan(Model):
     """The recorded packets of one commit, and the impact assessment holding them."""
 

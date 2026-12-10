@@ -41,7 +41,12 @@ from traust_core.v1.models.dependencies import (
     ScannerMatch,
     Version,
 )
-from traust_core.v1.models.vocabulary import Ecosystem, ImpactClassification, ImpactGovulncheck
+from traust_core.v1.models.vocabulary import (
+    BelowRangeVerdict,
+    Ecosystem,
+    ImpactClassification,
+    ImpactGovulncheck,
+)
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
 from traust_core.v1.services.exposure import ExposureService, _Recorded
@@ -201,7 +206,7 @@ def test_a_range_conflict_over_a_recorded_out_of_range_row_is_an_undetermined_fi
     assert result.range_conflict
     assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
     assert result.dependency.impact_artifact == str(artifact)
-    assert result.dependency.gap is ImpactState.UNDETERMINED
+    assert result.dependency.gap is BelowRangeVerdict.UNDETERMINED
 
 
 def test_a_recorded_safe_verdict_on_an_in_range_pin_is_an_undetermined_finding(
@@ -214,7 +219,7 @@ def test_a_recorded_safe_verdict_on_an_in_range_pin_is_an_undetermined_finding(
     assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
     assert result.dependency.classification is ImpactClassification.NOT_IMPORTED
     assert result.dependency.impact_artifact == str(artifact)
-    assert result.dependency.gap is ImpactState.UNDETERMINED
+    assert result.dependency.gap is BelowRangeVerdict.UNDETERMINED
 
 
 def test_an_eliminated_match_and_a_settled_finding_carry_no_gap(
@@ -354,7 +359,7 @@ def test_an_uncovered_other_ecosystem_keeps_an_out_of_range_pin_a_finding(
     [result] = service.adjudicate(head, [match("4.17.21")]).results
     assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
     assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
-    assert result.dependency.gap is ImpactState.UNDETERMINED  # filed, though its row is out
+    assert result.dependency.gap is BelowRangeVerdict.UNDETERMINED  # filed, though its row is out
     assert "go" in result.rationale
 
 
@@ -424,7 +429,7 @@ def test_an_advisory_whose_analysis_failed_is_never_eliminated(
     assert "failed this run" in result.rationale
     # its block still names the eliminating row, so it says why the match stands
     assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
-    assert result.dependency.gap is ImpactState.UNDETERMINED
+    assert result.dependency.gap is BelowRangeVerdict.UNDETERMINED
     [other] = service.adjudicate(head, [match("4.17.21")], unanalysed=[GHSA]).results
     assert other.outcome is MatchOutcome.NOT_AFFECTED
     assert other.dependency.gap is None

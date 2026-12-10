@@ -697,20 +697,23 @@ def test_an_unreadable_row_is_refused_and_the_gap_is_one_vocabulary() -> None:
     from traust_core.v1 import contracts
     from traust_core.v1.models.dependencies import ImpactState, MatchDependency
     from traust_core.v1.models.findings import FindingDependency, StatedRow
+    from traust_core.v1.models.vocabulary import BelowRangeVerdict
 
     with pytest.raises(pydantic.ValidationError):
         StatedRow.model_validate({"dependency": {"advisory": "x", "module": "y", "gap": "stale"}})
     with pytest.raises(pydantic.ValidationError):  # the marker is the contract's boolean
         StatedRow.model_validate({"advisory_backed": "yes"})
     assert StatedRow.model_validate({"id": "X-1", "title": "t"}) == StatedRow()
-    [literal, _] = typing.get_args(FindingDependency.model_fields["gap"].annotation)
-    assert typing.get_args(literal) == (ImpactState.UNDETERMINED.value,)
+    [verdict, _] = typing.get_args(FindingDependency.model_fields["gap"].annotation)
+    assert verdict is BelowRangeVerdict
     assert (
         MatchDependency.model_fields["gap"].annotation
         == FindingDependency.model_fields["gap"].annotation
     )
+    # the one value the contract admits, spelled as the adjudicator's own gap state
     schema = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
-    assert schema["properties"]["gap"]["enum"] == [ImpactState.UNDETERMINED.value]
+    assert schema["properties"]["gap"]["enum"] == [BelowRangeVerdict.UNDETERMINED.value]
+    assert BelowRangeVerdict.UNDETERMINED.value == ImpactState.UNDETERMINED.value
 
 
 def _gapped(row: dict[str, Any]) -> dict[str, Any]:
