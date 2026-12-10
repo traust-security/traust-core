@@ -22,6 +22,7 @@ from traust_core.v1.context import Config, Context
 from traust_core.v1.context import context as context_module
 from traust_core.v1.context.config import SHIPPED_FEEDS
 from traust_core.v1.errors import ConfigError, RepositoryError
+from traust_core.v1.models.artifacts import InsightBuildsArtifact
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.cvss import (
     AdvisoryCvss,
@@ -51,7 +52,12 @@ from traust_core.v1.services import exposure as exposure_module
 from traust_core.v1.services.artifact_publishing import record_artifact
 from traust_core.v1.services.exposure import ADVISORY_CVSS_FEED, AdvisoryCvssReader
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
-from traust_core.v1.services.insight import _census_row, _revalidate, _sarif_result
+from traust_core.v1.services.insight import (
+    CENSUS_VIEWS,
+    _census_row,
+    _revalidate,
+    _sarif_result,
+)
 
 HUMAN = "human:analyst@example.com"
 CVE = "CVE-2026-0101"
@@ -655,3 +661,29 @@ def test_a_rows_publisher_is_a_vendors_and_only_a_vendors(row: type) -> None:
         row(**base, cvss_source=CvssSource.NIST, cvss_publisher=EXAMPLE_VENDOR)
     with pytest.raises(pydantic.ValidationError, match="names its publisher"):
         row(**{**base, "cvss_score": None}, cvss_publisher=EXAMPLE_VENDOR)
+
+
+@pytest.mark.parametrize("name", [ViewName.FINDINGS_ROLLUP, ViewName.FINDINGS_TREND])
+def test_a_stored_census_from_before_the_publisher_folds_only_that_view(
+    context: Context, name: ViewName
+) -> None:
+    """The stored census as a build before this change wrote it: the view whose vendor row
+    names no publisher is dropped and served by the fold, naming the vendor; its siblings
+    still serve from the census."""
+    advisory_id, _ = reported(context, accepted=name is ViewName.FINDINGS_TREND)
+    publish(context, {advisory_id: (_vendor_score(),)})
+    insight = context.services().insight
+    views = {n.value: insight.build(n, ViewFilter()).model_dump(mode="json") for n in CENSUS_VIEWS}
+    key = "top" if name is ViewName.FINDINGS_ROLLUP else "accepted"
+    del views[name.value][key][0]["cvss_publisher"]
+    # as record_builds stamps it: the newest person statement folded, so nothing supersedes it
+    newest = insight._decisions.newest_person_statement()  # type: ignore[union-attr]
+    folded_after = None if newest is None else newest.isoformat()
+    document = {"built_at": T0.isoformat(), "folded_after": folded_after, "views": views}
+    insight._builds.publish_artifact(InsightBuildsArtifact.from_document(document))  # type: ignore[union-attr]
+    folded = insight.serve(name, ViewFilter())
+    assert folded.built_at is None  # the fold, not the stored census
+    [entry] = _entries(folded.model)
+    assert (entry.cvss_source, entry.cvss_publisher) == (CvssSource.VENDOR, EXAMPLE_VENDOR)
+    for sibling in set(CENSUS_VIEWS) - {name}:
+        assert insight.serve(sibling, ViewFilter()).built_at is not None, sibling
