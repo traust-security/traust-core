@@ -1,6 +1,5 @@
 """Reports as jobs: a request answers with the last ready build of the same request (200),
-or the build queued or already in flight (202); a build that failed answers 409, naming
-why. The file downloads once it is ready."""
+or the build queued or already in flight (202). The file downloads once it is ready."""
 
 from __future__ import annotations
 
@@ -8,7 +7,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Response
 
-from traust_core.v1.errors import ConflictError
 from traust_core.v1.models.insight import ReportFormat
 from traust_core.v1.models.reports import Report, ReportRequest, ReportStatus
 from traust_core.v1.rest.common.deps import Caller, CoreServices
@@ -36,19 +34,14 @@ _FILE = {
 }
 
 
-@router.post("/v1/reports", responses={**PROBLEMS(401, 422, 409), 202: {"model": Report}})
+@router.post("/v1/reports", responses={**PROBLEMS(401, 422), 202: {"model": Report}})
 def request_report(
     request: ReportRequest, caller: Caller, services: CoreServices, response: Response
 ) -> Report:
     """The last ready build of this report, format and scope whose file is still stored (200),
-    even while a newer one builds; else the build queued or already in flight (202). 409 only
-    when the answered order finished without a file. `refresh` builds anew; two callers asking
-    at once share one build."""
+    even while a newer one builds; else the build queued or already in flight (202). `refresh`
+    builds anew; two callers asking at once share one build."""
     report = services.reports.request(request, caller)
-    if report.status is ReportStatus.FAILED:
-        raise ConflictError(
-            f"report {report.order_id} failed: {report.reason or 'the build left no file'}"
-        )
     if report.status is not ReportStatus.READY:
         response.status_code = 202
     return report

@@ -1735,6 +1735,8 @@ class FindingDependency(Model):
     impact_artifact: str | None = None
     # a filed match whose impact row would eliminate it: why it stands (contracts gap)
     gap: Literal["undetermined"] | None = None
+    # forked or vendored code kept in the repository, not an imported package (contracts#215)
+    fork: StrictBool | None = None
 
 
 class StatedRow(Dto):

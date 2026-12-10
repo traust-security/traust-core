@@ -724,16 +724,19 @@ traust-server --config traust.yaml db upgrade            # plan: names, hashes, 
 traust-server --config traust.yaml db upgrade --apply    # the deliberate call
 ```
 
-Exit 0: current, applied, or no local store yet (a local open creates it; a configured
-database is its deployment's to provision). Exit 1: pending without
-`--apply`, version 0, or a channel refusal. The Python behind it, for embedders:
+The same command applies core's data channel (the Python backfills in
+`traust_core.v1.data_migrations`) after the db contract's scripts, since a configured open
+refuses a store behind either. Exit 0: current, applied, or no local store yet (a local open
+creates it; a configured database is its deployment's to provision). Exit 1: pending
+without `--apply`, version 0, or a channel refusal. The Python behind it, for embedders:
 
 ```python
 ctx = Context.from_file(Path("traust.yaml"))
 plan = ctx.store_status()  # empty | version_0 | behind | current
-for upgrade in ctx.pending_db_upgrades():
+for upgrade in ctx.pending_db_upgrades():  # a pre-channel store: what its first apply runs
     print(upgrade.name, upgrade.sha256[:12], upgrade.destructive or "")
 applied = ctx.apply_db_upgrades()  # the deliberate call
+entries = ctx.apply_data_migrations()  # then the data channel (ctx.pending_data_migrations())
 ```
 
 A script that declares a destructive reason (`-- destructive: …` in its header) applies

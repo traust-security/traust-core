@@ -216,3 +216,193 @@ def test_an_existing_store_gets_the_report_artifacts_roles(
                 for row in conn.exec_driver_sql(f"SELECT id, role FROM {artifact_table}")
             }
         assert again == rows
+
+
+def _entries(monkeypatch: pytest.MonkeyPatch, *entries: data_migrations.DataMigration) -> None:
+    monkeypatch.setattr(data_migrations, "ENTRIES", (*data_migrations.ENTRIES, *entries))
+
+
+def _stamped_by_another_runner(engine: sa.Engine, cvss: object) -> None:
+    with engine.begin() as conn:  # an overlapping deploy job stamped it while this one ran
+        entry = data_migrations.DataMigration("9001_raced", _stamped_by_another_runner)
+        conn.exec_driver_sql(data_migrations._insert(engine), (entry.name, entry.sha256))
+
+
+def _missing_table(engine: sa.Engine, cvss: object) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE secret_named_table SET col = 1")
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_an_entry_another_runner_stamped_meanwhile_is_not_a_crash(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        _entries(
+            monkeypatch, data_migrations.DataMigration("9001_raced", _stamped_by_another_runner)
+        )
+        applied = data_migrations.run(engine, cvss=None)
+        assert [entry.name for entry in applied] == ["9001_raced"]
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_failed_entry_names_itself_never_its_statement(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        _entries(monkeypatch, data_migrations.DataMigration("9002_fails", _missing_table))
+        with pytest.raises(data_migrations.DataMigrationError) as failed:
+            data_migrations.run(engine, cvss=None)
+        assert "9002_fails" in str(failed.value)
+        assert "secret_named_table" not in str(failed.value)  # the statement stays in its cause
+        assert failed.value.__cause__ is not None
+
+
+@pytest.mark.integration
+def test_overlapping_runners_apply_an_entry_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    ran: list[str] = []
+
+    def slow(engine: sa.Engine, cvss: object) -> None:
+        ran.append("ran")
+        time.sleep(0.5)
+
+    with contract_db("postgres", tmp_path) as engine:
+        _entries(monkeypatch, data_migrations.DataMigration("9003_slow", slow))
+        errors: list[BaseException] = []
+
+        def deploy_job() -> None:
+            try:
+                data_migrations.run(engine, cvss=None)
+            except BaseException as error:
+                errors.append(error)
+
+        jobs = [threading.Thread(target=deploy_job) for _ in range(2)]
+        for job in jobs:
+            job.start()
+        for job in jobs:
+            job.join()
+
+        assert errors == [] and ran == ["ran"]  # the second job waited, then found it stamped
+
+
+def _stamped_with_another_revision(engine: sa.Engine, cvss: object) -> None:
+    with engine.begin() as conn:  # an older runner, without the lock, stamped another revision
+        conn.exec_driver_sql(data_migrations._insert(engine), ("9004_revised", "0" * 64))
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_stamp_of_another_revision_written_meanwhile_is_refused(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with contract_db(backend, tmp_path) as engine:
+        entry = data_migrations.DataMigration("9004_revised", _stamped_with_another_revision)
+        _entries(monkeypatch, entry)
+        with pytest.raises(data_migrations.DataMigrationError, match="another revision"):
+            data_migrations.run(engine, cvss=None)
+
+
+class _CommitFailed(RuntimeError):
+    pass
+
+
+class _LockConnection:
+    def __init__(self, failing: str, *, commit_fails: bool = False) -> None:
+        self._failing = failing
+        self._commit_fails = commit_fails
+        self.locked = False
+        self.invalidated = False
+
+    def __enter__(self) -> _LockConnection:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def exec_driver_sql(self, statement: str) -> None:
+        if self._failing and self._failing in statement:
+            raise RuntimeError("SELECT pg_advisory_lock(...) on a connection that went away")
+        if "pg_advisory_lock(" in statement:
+            self.locked = True
+
+    def commit(self) -> None:
+        if self._commit_fails:
+            raise _CommitFailed("commit failed after the lock was taken")
+
+    def close(self) -> None:
+        return None
+
+    def invalidate(self) -> None:
+        self.invalidated = True
+
+
+def _postgres_like(failing: str = "", *, commit_fails: bool = False) -> sa.Engine:
+    from types import SimpleNamespace
+
+    connection = _LockConnection(failing, commit_fails=commit_fails)
+    return SimpleNamespace(  # type: ignore[return-value]
+        dialect=SimpleNamespace(name="postgresql"), connect=lambda: connection
+    )
+
+
+def test_a_runner_lock_that_cannot_be_taken_is_a_one_line_refusal() -> None:
+    with (
+        pytest.raises(data_migrations.DataMigrationError, match="runner lock") as refused,
+        data_migrations._one_runner(_postgres_like("pg_advisory_lock(")),
+    ):
+        pass
+    assert "pg_advisory_lock" not in str(refused.value)
+
+
+def test_a_lock_statement_that_fails_ends_its_session() -> None:
+    engine = _postgres_like("pg_advisory_lock(")
+    with pytest.raises(data_migrations.DataMigrationError), data_migrations._one_runner(engine):
+        pass
+    assert engine.connect().invalidated  # never pooled holding the lock
+
+
+def test_a_lock_whose_commit_fails_ends_its_session() -> None:
+    engine = _postgres_like(commit_fails=True)
+    connection = engine.connect()
+    with (
+        pytest.raises(data_migrations.DataMigrationError, match="runner lock") as refused,
+        data_migrations._one_runner(engine),
+    ):
+        pass
+    assert connection.locked  # the lock was held when its commit failed
+    assert isinstance(refused.value.__cause__, _CommitFailed)
+    assert connection.invalidated  # never pooled holding the lock
+
+
+def test_a_failed_lock_release_never_hides_the_entrys_own_failure() -> None:
+    with (
+        pytest.raises(data_migrations.DataMigrationError, match="9005_entry"),
+        data_migrations._one_runner(_postgres_like("pg_advisory_unlock(")),
+    ):
+        raise data_migrations.DataMigrationError("data migration 9005_entry failed (Error)")
+
+
+def test_a_failed_lock_release_ends_the_session_instead_of_pooling_the_lock() -> None:
+    engine = _postgres_like("pg_advisory_unlock(")
+    with data_migrations._one_runner(engine):
+        pass
+    assert engine.connect().invalidated  # its close releases the lock
+
+
+def test_a_database_gone_before_the_lock_is_a_one_line_refusal() -> None:
+    from types import SimpleNamespace
+
+    def gone() -> None:
+        raise RuntimeError("connection refused to host db.internal")
+
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"), connect=gone)
+    with (
+        pytest.raises(data_migrations.DataMigrationError, match="runner lock") as refused,
+        data_migrations._one_runner(engine),  # type: ignore[arg-type]
+    ):
+        pass
+    assert "db.internal" not in str(refused.value)

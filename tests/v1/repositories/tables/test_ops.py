@@ -81,6 +81,24 @@ def test_latest_with_input_is_the_newest_order_and_filters_by_state(seed: Seed) 
     assert orders.latest_with_input("repo_state", saved_id(document)) is None
 
 
+def test_list_with_input_is_newest_first_in_states_and_bounded(seed: Seed) -> None:
+    orders = seed.uow.run_orders
+    document = seed.artifact(kind="report-input")
+    older = seed.run_order(asset="report", state="succeeded", input_artifact_id=document.id)
+    seed.uow.commit()
+    apart()
+    newer = seed.run_order(asset="report", state="degraded", input_artifact_id=document.id)
+    seed.uow.commit()
+    apart()
+    seed.run_order(asset="report", state="queued", input_artifact_id=document.id)
+    built = ("succeeded", "degraded")
+    listed = orders.list_with_input("report", saved_id(document), built, 10)
+    assert [o.id for o in listed] == [newer.id, older.id]
+    assert [o.id for o in orders.list_with_input("report", saved_id(document), built, 1)] == [
+        newer.id
+    ]
+
+
 def test_get_for_update_reads_the_order_and_refuses_unknown_ids(seed: Seed) -> None:
     order = seed.run_order(asset="feeds_cache", lane=None)
     assert seed.uow.run_orders.get_for_update(order.id) == order

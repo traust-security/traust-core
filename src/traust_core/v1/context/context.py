@@ -4,6 +4,7 @@ import csv
 import hashlib
 import logging
 import shutil
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -55,6 +56,7 @@ from traust_core.v1.errors import (
     ConfigError,
     DocumentError,
     NotFoundError,
+    StoreRefused,
     ValidationError,
 )
 from traust_core.v1.models.artifacts import (
@@ -401,6 +403,7 @@ class Context:
         # The ATT&CK coverage view raises without its catalog; threat-model lint requires both
         self.attack_catalog: AttackCatalog | None = None
         self.atlas_catalog: AtlasCatalog | None = None
+        self._opening = threading.Lock()
 
     def preflight(self, requirements: Iterable[Requirement]) -> None:
         """Refuse before any work when an enabled asset's requirement is unmet, listing every
@@ -855,6 +858,14 @@ class Context:
 
     @cached_property
     def database(self) -> Engine:
+        # cached_property no longer serializes its first call (3.12): threadpool routes race it
+        with self._opening:
+            engine: Engine | None = self.__dict__.get("database")
+            if engine is None:
+                engine = self.__dict__["database"] = self._open_store()
+            return engine
+
+    def _open_store(self) -> Engine:
         engine = self._store_engine
         local = self.config.database.url is None
         populated = data_migrations.store_populated(engine)
@@ -890,7 +901,7 @@ class Context:
                     "deployment brings it on, not this open",
                     extra={"operation": "store.bootstrap", "outcome": "refused_off_channel"},
                 )
-                raise ConfigError(
+                raise StoreRefused(
                     "the database predates the upgrade channel: bring it on with "
                     "`traust-server db upgrade --apply` (it is verified and brought "
                     "on - what it carries stamped, the rest applied), or "
@@ -927,12 +938,11 @@ class Context:
         """The db-contract upgrades this store has not run, planned not applied:
         names, hashes and declared destructive reasons. Touches no schema -
         not even the stamp table - so an operator looks before committing.
-        A store from before the channel has nothing pending yet: the first
-        ``apply`` verifies and brings it on (the scripts it carries stamped,
-        the rest applied)."""
+        A store from before the channel answers what its first ``apply`` runs:
+        the scripts it verifiably carries are stamped then, never pending."""
         engine = self._planable_store_engine()
         if not data_migrations.channel_stamped(engine):
-            return []  # off the channel: the first apply brings it on
+            return list(data_migrations.plan_channel(engine).remainder)
         try:
             return on_driver_connection(
                 engine, lambda dbapi: contracts.pending_db_upgrades(dbapi, Dialect.of(engine))
@@ -990,6 +1000,21 @@ class Context:
                 f"the db contract's upgrade channel refused this store: {error}"
             ) from error
         return stamped + ran
+
+    def apply_data_migrations(self) -> list[data_migrations.DataMigration]:
+        """Apply the data channel's pending entries after the db contract's upgrades - the
+        operator's call, never an open's."""
+        if not data_migrations.channel_stamped(self._planable_store_engine()):
+            raise ConfigError(
+                "the store is not on the db contract's channel: bring it on with "
+                "apply_db_upgrades() first (the data channel applies after it)"
+            )
+        if pending := self.pending_db_upgrades():
+            raise ConfigError(
+                f"the store is behind the db contract ({data_migrations.upgrade_plan(pending)}): "
+                "the data channel applies after its upgrades"
+            )
+        return data_migrations.run(self._planable_store_engine(), cvss=self._advisory_cvss())
 
     def store_status(self) -> StoreStatus:
         """The store's standing against the db contract, read without opening
