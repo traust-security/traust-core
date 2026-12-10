@@ -42,7 +42,7 @@ RUN uv pip install --no-deps /app/dist/*.whl
 # downloading a release at build time: no network fetch in the build.
 # Ledger signing (Config.ledger) shells out to it; deployments without
 # signing never execute it.
-FROM registry.access.redhat.com/hi/cosign:latest@sha256:6410a24ebaab5e5c608aa1058c1d0102b72dd6923bddd860358e63f525049714 AS cosign
+FROM registry.access.redhat.com/hi/cosign:latest@sha256:164c3a6b9fb5d2882bc9779b65042910974dbeb40c86e4535be57fec6b322715 AS cosign
 
 # ── Runtime stage ───────────────────────────────────────────────────
 # Minimal hardened Python runtime. Runs as a non-root user (UID 65532) by
