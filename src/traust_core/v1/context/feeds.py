@@ -387,10 +387,9 @@ def load_feed_sources(
     return tuple(found)
 
 
-@cache
 def declared_publishers(path: Path) -> dict[str, CvssPublisher | None]:
-    """The publisher each source of the registry at `path` declares, by source name: read once
-    per path, without registering anything."""
+    """The publisher each source of the registry at `path` declares, by source name, read now
+    and without registering anything: a caller keeps the result as its snapshot."""
     return {
         name: None if source.publisher is None else CvssPublisher(**source.publisher.model_dump())
         for name, source in _load(path).sources.items()

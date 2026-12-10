@@ -581,3 +581,13 @@ def test_two_vendors_with_one_name_are_two_statements() -> None:
         for publisher in (VENDOR, other)
     ]
     assert [s.publisher for s in distinct(made)] == [VENDOR, other]
+
+
+def test_a_malformed_stored_red_hat_statement_refuses_the_build_named_or_not() -> None:
+    advisory = "00000000-0000-4000-8000-000000000001"
+    body = json.loads(_legacy_build(advisory))
+    del body["scores"][advisory][1]["version"]  # the vendor's statement, now no whole score
+    raw = json.dumps(body).encode()
+    for publishers in ({}, {"rh-cve": VENDOR}):
+        with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+            stored_build(raw, publishers)

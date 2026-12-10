@@ -379,7 +379,9 @@ class Context:
         self.sources: ProviderRegistry[SourceProvider] = ProviderRegistry("source")
         self.feeds: ProviderRegistry[FeedProvider] = ProviderRegistry("feed")
         self.feed_sources: ProviderRegistry[FeedSource] = ProviderRegistry("feed-source")
-        self._feeds_registry = SHIPPED_FEEDS  # the registry the feeds were (or will be) read from
+        # the vendor publishers the feeds registry declares, as last registered (None: the
+        # shipped registry's, read on first use): a snapshot, never the file read again
+        self._declared_publishers: dict[str, CvssPublisher | None] | None = None
         self.advisories: AdvisoryLookup | None = None
         self.package_sources: PackageSources | None = None
         self.pqc_scanner: PqcScanner | None = None
@@ -567,7 +569,6 @@ class Context:
         # fixing it starts clean
         # the names first, so no error about a variable can echo an unregistered name
         check_api_key_sources(registry, self.config.feeds.api_keys)
-        self._feeds_registry = registry
         api_keys = self.config.feeds.api_key_values()
         unset = self.config.feeds.unset_api_keys()
         feeds = load_feeds(registry, http=self.http, clock=self.clock)
@@ -590,12 +591,14 @@ class Context:
             packages=package_sources,
             air_gapped=self.config.air_gapped,
         )
+        declared = declared_publishers(registry)
         for feed in feeds:
             self.feeds.register(feed.name, lambda feed=feed: feed)
         for source in sources:
             self.feed_sources.register(source.name, lambda source=source: source)
         self.package_sources = package_sources
         self.advisories = advisories
+        self._declared_publishers = declared
         # only once the feeds registered: a failed load runs nothing, keyless or not
         for source, variable in unset.items():
             log.error(
@@ -674,8 +677,9 @@ class Context:
         """The publishers an older build's vendor statements take: every one the feeds registry
         declares, a disabled feed's or one not yet registered included (in-process reads
         register none), with each registered feed's own on top."""
-        declared = document_publishers(declared_publishers(self._feeds_registry))
-        return declared | vendor_publishers(self.feed_sources)
+        if self._declared_publishers is None:
+            self._declared_publishers = declared_publishers(SHIPPED_FEEDS)
+        return document_publishers(self._declared_publishers) | vendor_publishers(self.feed_sources)
 
     @cached_property
     def window_memo(self) -> WindowMemo:

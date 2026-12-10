@@ -11,13 +11,16 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+import yaml
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import T0, Seed
 from traust_core.v1 import contracts
 from traust_core.v1.context import Config, Context
-from traust_core.v1.errors import RepositoryError
+from traust_core.v1.context import context as context_module
+from traust_core.v1.context.config import SHIPPED_FEEDS
+from traust_core.v1.errors import ConfigError, RepositoryError
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.cvss import (
     AdvisoryCvss,
@@ -464,3 +467,64 @@ def test_a_disabled_vendor_feed_still_names_an_older_builds_vendor(context: Cont
     assert shown.cvss.selected.source is CvssSource.VENDOR
     assert shown.cvss.selected.publisher is not None
     _records_validate(shown)
+
+
+def _registry(tmp_path: Path, name: str, **vendor: object) -> Path:
+    """A copy of the shipped feeds registry whose vendor feed (`rh-cve`) has `vendor` set."""
+    body = yaml.safe_load(SHIPPED_FEEDS.read_text())
+    body["sources"]["rh-cve"].update(vendor)
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(body, sort_keys=False))
+    return path
+
+
+def test_a_registry_removed_after_registration_never_fails_a_finding_read(
+    context: Context, tmp_path: Path
+) -> None:
+    registry = _registry(tmp_path, "feeds.yaml")
+    context.register_feeds(registry)
+    registry.unlink()  # an embedder's temporary registry, gone before the first read
+    advisory_id, finding_id = reported(context)
+    publish(context, {advisory_id: (stated(CvssSource.NIST, CRITICAL),)})
+    shown = view(context, finding_id)
+    assert shown.cvss is not None and shown.cvss.selected is not None
+    assert shown.cvss.selected.source is CvssSource.NIST
+
+
+def test_a_corrected_publisher_names_an_older_build_in_the_next_context(
+    context: Context, engine: Engine, tmp_path: Path
+) -> None:
+    first = {"name": "Example Vendor PSIRT", "namespace": "https://vendor.example"}
+    second = {"name": "Example Vendor Security", "namespace": "https://security.vendor.example"}
+    registry = _registry(tmp_path, "feeds.yaml", access="disabled", publisher=first)
+    context.register_feeds(registry)
+    advisory_id, finding_id = reported(context)
+    publish_bytes(context, _legacy(advisory_id))
+    shown = view(context, finding_id)
+    assert shown.cvss is not None and shown.cvss.selected is not None
+    assert shown.cvss.selected.publisher == CvssPublisher(**first)
+
+    _registry(tmp_path, "feeds.yaml", access="disabled", publisher=second)  # corrected in place
+    corrected = Context(Config(home=tmp_path), clock=FixedClock(T0 + timedelta(days=1)))
+    corrected.__dict__["database"] = engine
+    corrected.register_feeds(registry)
+    shown = corrected.services().findings.get(finding_id)
+    assert shown.cvss is not None and shown.cvss.selected is not None
+    assert shown.cvss.selected.publisher == CvssPublisher(**second)
+
+
+def test_a_failed_feed_registration_leaves_the_declared_publishers_as_they_were(
+    context: Context, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = context._vendor_publishers()
+    rejected = {"name": "Rejected Vendor", "namespace": "https://rejected.example"}
+    registry = _registry(tmp_path, "rejected.yaml", publisher=rejected)
+
+    def failing(*args: object, **kwargs: object) -> object:
+        raise ConfigError("a loader refuses the registry")
+
+    monkeypatch.setattr(context_module, "load_package_sources", failing)
+    with pytest.raises(ConfigError):
+        context.register_feeds(registry)
+    assert context._vendor_publishers() == before
+    assert CvssPublisher(**rejected) not in before.values()

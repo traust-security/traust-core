@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from pydantic import JsonValue, TypeAdapter, computed_field
+from pydantic import ValidationError as ModelValidationError
 
 from traust_core.v1.errors import (
     ConfigError,
@@ -3790,6 +3791,21 @@ def stored_build(raw: bytes, publishers: Mapping[str, CvssPublisher]) -> Advisor
     return AdvisoryCvss.from_body(body)
 
 
+# stands in for a declared publisher while a stored vendor statement's own fields are checked
+_UNNAMED = {"name": "unnamed", "namespace": "urn:traust:unnamed-publisher"}
+
+
+def _check_legacy(entry: dict[str, object]) -> None:
+    """A stored `red-hat` statement must be a whole score, named or not: one that isn't makes
+    the build malformed, never quietly left out."""
+    try:
+        CvssScore.model_validate(entry | {"source": CvssSource.VENDOR.value, "publisher": _UNNAMED})
+    except ModelValidationError as e:
+        raise ValidationError(
+            f"not an advisory CVSS build ({e.error_count()} problem(s) in a vendor statement)"
+        ) from e
+
+
 def _renamed_vendor(
     body: dict[str, object], publishers: Mapping[str, CvssPublisher]
 ) -> dict[str, object]:
@@ -3805,6 +3821,7 @@ def _renamed_vendor(
             if not isinstance(entry, dict) or entry.get("source") != LEGACY_VENDOR_SOURCE:
                 renamed.append(entry)
                 continue
+            _check_legacy(entry)  # malformed, it refuses the build whether or not it is renamed
             kind = str(entry.get("document", "")).split(":", 1)[0]
             publisher = publishers.get(kind)
             if publisher is None:
