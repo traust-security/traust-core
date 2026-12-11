@@ -60,6 +60,7 @@ from traust_core.v1.models.dependencies import (
     AdvisorySweep,
     AffectedDependency,
     AffectedPackage,
+    AnalyzerStatus,
     ArtifactSignals,
     ConsumedVersion,
     Dependency,
@@ -80,12 +81,14 @@ from traust_core.v1.models.dependencies import (
     ImpactExport,
     ImpactExportRepo,
     ImpactFilter,
+    ImpactGap,
     ImpactGroupBy,
     ImpactInput,
     ImpactPreparationScope,
     ImpactQuery,
     ImpactScopeMember,
     ImpactState,
+    ImpactVerdict,
     ItemSignals,
     MatchAdjudication,
     MatchAdjudications,
@@ -247,12 +250,16 @@ _TITLE_STOP = frozenset(
 )
 SBOM_ARTIFACT_KIND = "sbom"
 _MANIFEST_PROBE = "traust-manifest-coverage"
-_MANIFEST_PROBE_VERSION = "3"
+_MANIFEST_PROBE_VERSION = "4"
 # What an older probe's coverage can't speak for: the rules it lacked. Version 2 predates the
 # setup.py / setup.cfg rules, so its PyPI word is unknown (never clean); a pre-probe tool scan
 # also predates the containerfile rule. A rescan by the current probe restores them.
-_PROBE_UNCOVERED: dict[str, frozenset[Ecosystem]] = {"2": frozenset({Ecosystem.PYPI})}
-_LEGACY_UNCOVERED = frozenset({Ecosystem.DOCKER, Ecosystem.PYPI})
+# what each older probe never checked: "3" predates the Go rule, "2" the PyPI rules too
+_PROBE_UNCOVERED: dict[str, frozenset[Ecosystem]] = {
+    "2": frozenset({Ecosystem.PYPI, Ecosystem.GO}),
+    "3": frozenset({Ecosystem.GO}),
+}
+_LEGACY_UNCOVERED = frozenset({Ecosystem.DOCKER, Ecosystem.PYPI, Ecosystem.GO})
 IMPACT_ASSESSOR = "impact-analysis"
 SUPPLY_CHAIN = "supply-chain"
 DEEP_SCAN_CAP = 100  # more commits than this: SBOM evidence now, deep scans staged by an operator
@@ -278,12 +285,18 @@ IMPACT_FILL = "impact_fill"
 # The security pack's priorities for the fill's assets (traust/packs/security/assets.yaml):
 # a person's ask keeps the pack's own ranking.
 FILL_ASSETS = ((AssetName("repo_state"), 20), (AssetName("manifest_sbom"), 25))
+IMPACT_ANALYZE = "impact_analyze"
+# the deterministic evidence asset: one order per repository; its work asks core which
+# advisories each tracked head still needs a verdict for (orders carry no advisory)
+ANALYZE_ASSETS = ((AssetName("impact_evidence"), 30),)
 REACHED_THROUGH = "reached through a base image or an internal library; not listed itself"
 SURFACE = "{} surface: manifest-level, no reachability"
 UNRESOLVED = "not in the SBOM, but these manifests could not be resolved: {}"
 SHARED_FIX = "fix commits not mined: the advisory names several packages they can't tell apart"
 UNKNOWN_COVERAGE = "not in the SBOM, whose coverage is unknown for this ecosystem"
 _UNORDERABLE = "a held version can't be ordered against the advisory's spans"
+_ABSENCE_UNPROVEN = "absence unproven: no manifest coverage rule for "
+_RECORDED = "recorded "  # a recorded verdict the read can't map to a judged state
 # The skill's ceiling contract: manifest evidence caps at likely_affected; only a reachability
 # tier (govulncheck, joern) recorded at this head says affected.
 _CAVEAT_SURFACES = (
@@ -358,6 +371,7 @@ _COVERAGE_GAPS = frozenset(
     }
 )
 _UNCHECKED = "coverage unknown: the manifest scan predates a rule for this ecosystem"
+_DOCUMENT = "coverage unknown: the SBOM was given as a document, and no scan replaces one"
 _TICK = timedelta(microseconds=1)
 # The evidence ladder's order: symbol > symbol-usage > binary > manifest > none.
 _LEVEL_RANK = {
@@ -762,6 +776,22 @@ class ExposureService:
     ) -> dict[UUID, ManifestScanCoverage]:
         """Scan-bound gaps and probe currency, including legacy non-Docker coverage."""
         return self._probe_coverages(refs)
+
+    def manifest_scan_due(self, refs: Collection[RepositoryRef]) -> set[UUID]:
+        """The refs a manifest scan would improve: no SBOM yet, or one an older probe recorded
+        (its coverage misses a rule since added). An SBOM given as a document is never replaced
+        by a scan, so it is never due."""
+        scanned = [r for r in refs if r.manifest_sbom_id and r.manifest_sbom_assessment_id]
+        coverage = self._probe_coverages(scanned) if scanned else {}
+        return {
+            r.id
+            for r in refs
+            if r.id is not None
+            and (
+                r.manifest_sbom_id is None
+                or (r.manifest_sbom_assessment_id is not None and not coverage[r.id].current_probe)
+            )
+        }
 
     def _probe_coverages(
         self, refs: Collection[RepositoryRef], *, requeue: bool = False
@@ -1948,7 +1978,9 @@ class ExposureService:
         membership = portfolio.product_membership_by_ref(ref_ids)
         repository_ids = {r.repository_id for r in tracked}
         with self._uow as uow:
-            urls = {r.id: r.url for r in uow.repositories.list_by_ids(repository_ids) if r.id}
+            repositories = [r for r in uow.repositories.list_by_ids(repository_ids) if r.id]
+        urls = {r.id: r.url for r in repositories}
+        upstream_of = {r.id: r.upstream_id for r in repositories if r.upstream_id}
         rows = [
             r.model_copy(
                 update={
@@ -1956,6 +1988,7 @@ class ExposureService:
                         sorted({m.slug for m in membership.get(r.repository_ref_id, ())})
                     ),
                     "repository_url": urls.get(r.repository_id),
+                    "gap": _gap(r.state, r.reason),
                 }
             )
             for r in rows
@@ -1969,9 +2002,21 @@ class ExposureService:
                 "(a ref using the ecosystem shows undetermined, never not_imported)"
             )
         gaps = [s for s in counted if s not in _JUDGED]
+        gap_counts: defaultdict[ImpactGap, int] = defaultdict(int)
+        for answer in answers:
+            if (gap := answer.gap) is not None:
+                gap_counts[gap] += 1
+        analyzers = self._analyzer_statuses(ecosystems)
+        if not any(a.ready for a in analyzers):
+            named_ecosystems = ", ".join(sorted(str(e) for e in ecosystems))
+            caveats.append(
+                f"no analysis tool is ready for {named_ecosystems}: rows rest on SBOM evidence "
+                "alone (a held version in range reads likely_affected, never affected)"
+            )
         tracked_by_id = {r.id: r for r in tracked if r.id is not None}
-        groups = self._fold_repositories(answers, tracked_by_id, membership, urls)
+        groups = self._fold_repositories(answers, tracked_by_id, membership, urls, upstream_of)
         products, unassigned = self._fold_products(answers, tracked_by_id, membership, urls)
+        unassigned = self._split_upstreams(unassigned)
         return ImpactAnswer(
             advisory_id=record.advisory_id,
             identifier=record.identifier,
@@ -1980,9 +2025,12 @@ class ExposureService:
             unmodeled_ecosystems=record.unmodeled_ecosystems,
             branches=tuple(rows),
             counts=dict(counted),
+            gaps=dict(gap_counts),
+            verdict=_verdict(answers),
             caveats=tuple(caveats),
+            analyzers=analyzers,
             complete=not gaps,
-            fixable=sum(ref.manifest_sbom_id is None for ref in tracked),
+            fixable=len(self.manifest_scan_due(tracked)),
             as_of=min(
                 (r.default_named_at or r.created_at for r in tracked),
                 default=None,
@@ -1999,6 +2047,7 @@ class ExposureService:
         tracked: Mapping[UUID, RepositoryRef],
         membership: Mapping[UUID, tuple[ProductMembership, ...]],
         urls: Mapping[UUID, str],
+        upstream_of: Mapping[UUID, UUID] | None = None,
     ) -> tuple[RepositoryImpactGroup, ...]:
         """The engineer's rollup: one group per repository, every tracked line of it — gaps
         included, a branch with no detail row yet carrying its state alone (the answer's rows
@@ -2021,6 +2070,8 @@ class ExposureService:
             ):
                 if answer.row is not None:
                     update: dict[str, object] = {}
+                    if (gap := _gap(answer.row.state, answer.row.reason)) != answer.row.gap:
+                        update["gap"] = gap
                     if answer.row.repository_url is None and repository_id in urls:
                         update["repository_url"] = urls[repository_id]
                     if not answer.row.product_slugs:
@@ -2036,6 +2087,8 @@ class ExposureService:
                             branch=tracked[answer.ref_id].name,
                             sha=tracked[answer.ref_id].sha,
                             state=answer.state,
+                            reason=answer.reason,
+                            gap=_gap(answer.state, answer.reason),
                             repository_url=urls.get(repository_id),
                             product_slugs=tuple(
                                 sorted({m.slug for m in membership.get(answer.ref_id, ())})
@@ -2047,6 +2100,7 @@ class ExposureService:
                 RepositoryImpactGroup(
                     repository_id=repository_id,
                     url=url,
+                    upstream_id=(upstream_of or {}).get(repository_id),
                     status=max((b.state for b in branches), key=lambda s: _STATE_RANK[s]),
                     branch_count=len(branches),
                     affected_count=sum(
@@ -2140,7 +2194,40 @@ class ExposureService:
                 a.state in (ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED) for a in answers
             ),
             repository_ids=tuple(ids),
+            pins_default_branch=any(tracked[a.ref_id].is_default for a in answers),
         )
+
+    def _split_upstreams(self, unassigned: UnassignedImpact) -> UnassignedImpact:
+        """An unassigned repository some inventory repository forks is an upstream: it needs
+        no product (its fork ships), so it leaves the assignment gap for the upstream lane."""
+        with self._uow as uow:
+            upstreams = {
+                rid for rid in unassigned.repository_ids if uow.repositories.list_by_upstream(rid)
+            }
+        return UnassignedImpact(
+            repository_ids=tuple(r for r in unassigned.repository_ids if r not in upstreams),
+            upstream_ids=tuple(r for r in unassigned.repository_ids if r in upstreams),
+        )
+
+    def _analyzer_statuses(self, ecosystems: Sequence[Ecosystem]) -> tuple[AnalyzerStatus, ...]:
+        """The analysis tools claiming any of the advisory's ecosystems, each with whether it
+        can run now: an answer says which deepening was possible, never only what it found."""
+        wanted = set(ecosystems)
+        statuses = []
+        for analyzer in self._analyzers:
+            claimed = sorted(set(analyzer.ecosystems) & wanted, key=str)
+            if not claimed:
+                continue
+            readiness = analyzer.check()
+            statuses.append(
+                AnalyzerStatus(
+                    name=analyzer.name,
+                    ecosystems=tuple(claimed),
+                    ready=readiness.ready,
+                    detail=readiness.detail,
+                )
+            )
+        return tuple(statuses)
 
     @staticmethod
     def _merge_membership(
@@ -2639,7 +2726,7 @@ class ExposureService:
                 stale = line in scanned and ref.id in heads
                 answers.append(_Answer(ref.id, ImpactState.STALE if stale else ImpactState.NO_SBOM))
             elif ref.manifest_sbom_assessment_id is None:
-                answers.append(_Answer(ref.id, ImpactState.COVERAGE_UNKNOWN))
+                answers.append(_Answer(ref.id, ImpactState.COVERAGE_UNKNOWN, reason=_DOCUMENT))
             elif ref.manifest_sbom_id in eco_sboms or ref.id in carried:
                 row = self._classified_row(
                     ref,
@@ -2665,7 +2752,7 @@ class ExposureService:
                 # the rest of a safe answer) proves nothing until a current probe rescans it
                 base = unproven.get(ref_id)
                 if base is None:
-                    answers.append(_Answer(ref_id, ImpactState.COVERAGE_UNKNOWN))
+                    answers.append(_Answer(ref_id, ImpactState.COVERAGE_UNKNOWN, reason=_UNCHECKED))
                 else:
                     answers.append(
                         _Answer.of(
@@ -2701,7 +2788,10 @@ class ExposureService:
                 answers.append(_Answer.of(unproven[ref_id]))
             elif unprotected:
                 # syft's silence proves nothing where no coverage rule protects the ecosystem.
-                answers.append(_Answer(ref_id, ImpactState.UNDETERMINED))
+                named = ", ".join(sorted(str(e) for e in unprotected))
+                answers.append(
+                    _Answer(ref_id, ImpactState.UNDETERMINED, reason=_ABSENCE_UNPROVEN + named)
+                )
             else:
                 answers.append(_Answer(ref_id, ImpactState.NOT_IN_ECOSYSTEM))
 
@@ -2733,37 +2823,108 @@ class ExposureService:
         if not record.affected:  # nothing modelled: no answer to complete
             return None
         ops = self._require_ops()
+        tracked = self._require_portfolio().tracked_refs()
+        due = self.manifest_scan_due(tracked)
+        gap_repos = {r.repository_id for r in tracked if r.id in due}
+        if repository_id is not None:
+            gap_repos = gap_repos & {repository_id}
+        return self._queue(IMPACT_FILL, FILL_ASSETS, record, gap_repos, principal, ops)
+
+    def analyze(
+        self,
+        advisory: AdvisoryIdentifier | UUID,
+        principal: Principal,
+        repository_id: UUID | None = None,
+    ) -> RunBatch | None:
+        """Queue the analysis that can close this advisory's analysis gaps: one
+        `impact_evidence` order per repository holding a branch whose gap is an analysis (a
+        recorded verdict the read can't use), in one batch a poll can watch. Same shape as the
+        fill: `repository_id` keeps a per-repo request per-repo, a running batch is returned,
+        and nothing to analyze — or nothing this caller may analyze — returns None."""
+        record = self._impact_record(advisory)
+        assert record.advisory_id is not None
+        if not record.affected:
+            return None
+        ops = self._require_ops()
+        answer = self.impact(record.advisory_id)
         gap_repos = {
-            r.repository_id
-            for r in self._require_portfolio().tracked_refs()
-            if r.manifest_sbom_id is None
+            branch.repository_id
+            for group in answer.repositories
+            for branch in group.branches
+            if branch.gap is ImpactGap.ANALYSIS
         }
         if repository_id is not None:
             gap_repos = gap_repos & {repository_id}
-        if not gap_repos:
+        return self._queue(IMPACT_ANALYZE, ANALYZE_ASSETS, record, gap_repos, principal, ops)
+
+    def evidence_due(self, repository_ref_id: UUID) -> tuple[AdvisoryIdentifier, ...]:
+        """The advisories this commit still needs an analysis verdict for — what the
+        `impact_evidence` asset deepens at the head: its manifest SBOM holds one of their
+        packages and the read rests on the manifest alone (`likely_affected`, no verdict
+        recorded at this commit) or on a recorded verdict it can't use (an analysis gap). A
+        commit with no SBOM has nothing due (a scan comes first)."""
+        ref = self._inventory.get_ref(repository_ref_id)
+        if ref.manifest_sbom_id is None:
+            return ()
+        with self._uow as uow:
+            held = {d.package_id for d in uow.dependencies.list_for_sbom(ref.manifest_sbom_id)}
+            linked = {
+                link.advisory_id
+                for package_id in held
+                for link in uow.advisory_packages.list_for_package(package_id)
+            }
+            advisories = uow.advisories.list_by_ids(linked) if linked else []
+        due = []
+        for advisory in sorted(advisories, key=lambda a: a.identifier):
+            if advisory.alias_of_id is not None or advisory.id is None:
+                continue
+            record = self._impact_record(advisory.id)
+            ecosystems = tuple(dict.fromkeys(p.ecosystem for p in record.affected))
+            if not ecosystems:
+                continue
+            answers, _ = self._answers(record, ecosystems, [ref])
+            if any(
+                (a.state is ImpactState.LIKELY_AFFECTED and a.row is not None
+                 and a.row.evidence in (None, DependencyEvidenceLevel.MANIFEST))
+                or a.gap is ImpactGap.ANALYSIS
+                for a in answers
+            ):  # fmt: skip
+                due.append(record.identifier)
+        return tuple(due)
+
+    def _queue(
+        self,
+        kind: str,
+        assets: Sequence[tuple[AssetName, int]],
+        record: AdvisoryRecord,
+        repositories: Collection[UUID],
+        principal: Principal,
+        ops: OpsService,
+    ) -> RunBatch | None:
+        if not repositories:
             return None
         # Who may ask, per repository, before anything is written: a repository this caller
         # may not take is dropped (a machine's grant is repository-scoped), and a caller
         # denied everywhere learns no batch and leaves none behind.
         allowed = {
             repository_id
-            for repository_id in gap_repos
+            for repository_id in repositories
             if all(
                 ops.preflight(
                     PreflightRequest(asset=asset, repository_id=repository_id), principal
                 ).allowed
-                for asset, _ in FILL_ASSETS
+                for asset, _ in assets
             )
         }
         if not allowed:
             return None
-        batch = ops.find_batch(IMPACT_FILL, str(record.advisory_id)) or ops.add_batch(
-            IMPACT_FILL, str(record.advisory_id)
+        batch = ops.find_batch(kind, str(record.advisory_id)) or ops.add_batch(
+            kind, str(record.advisory_id)
         )
         assert batch.id is not None
         open_pairs = {(o.asset, o.repository_id) for o in ops.open_orders(batch.id)}
         for repository_id in sorted(allowed, key=str):
-            for asset, priority in FILL_ASSETS:
+            for asset, priority in assets:
                 if (asset, repository_id) in open_pairs:
                     continue
                 try:
@@ -2780,7 +2941,8 @@ class ExposureService:
                     # A repository the policy won't take (never onboarded, outside a machine's
                     # grant) is skipped: its gap stays in the answer, never blocking the rest.
                     log.warning(
-                        "fill of %s skips repository %s: %s",
+                        "%s of %s skips repository %s: %s",
+                        kind,
                         record.identifier,
                         repository_id,
                         e,
@@ -2818,8 +2980,7 @@ class ExposureService:
             if unprotected:
                 state, reason = (
                     ImpactState.UNDETERMINED,
-                    "absence unproven: no manifest coverage rule for "
-                    + ", ".join(sorted(str(e) for e in unprotected)),
+                    _ABSENCE_UNPROVEN + ", ".join(sorted(str(e) for e in unprotected)),
                 )
             else:
                 state, reason = ImpactState.NOT_IMPORTED, None
@@ -2845,7 +3006,7 @@ class ExposureService:
                 # coverage rule: its absence is unproven, so the answer isn't safe either
                 state, reason, evidence = (
                     ImpactState.UNDETERMINED,
-                    "absence unproven: no manifest coverage rule for " + ", ".join(unheld),
+                    _ABSENCE_UNPROVEN + ", ".join(unheld),
                     None,
                 )
         return RefImpact(
@@ -2878,8 +3039,16 @@ class ExposureService:
     ) -> tuple[ImpactState, str | None, DependencyEvidenceLevel | None]:
         """One held pin's answer: an in-range pin takes the verdict recorded for exactly this
         package and version at this ref (else the manifest's likely_affected ceiling); an
-        unorderable version is undetermined; an out-of-range one rests on the manifest."""
+        unorderable version takes only a reachability verdict recorded for it (the tool read
+        the code, not the version), else it is undetermined; an out-of-range one rests on the
+        manifest."""
         if in_range is None:
+            found = _pin_record(ecosystem, name, version, recorded)
+            state = _RECORDED_STATE.get(found.analysis.classification) if found else None
+            if found is not None and state is not None:
+                level = _recorded_evidence(found, state)
+                if level is DependencyEvidenceLevel.SYMBOL:
+                    return state, None, level
             return ImpactState.UNDETERMINED, _UNORDERABLE, None
         if in_range is False:
             return ImpactState.VERSION_NOT_IN_RANGE, None, DependencyEvidenceLevel.MANIFEST
@@ -2890,7 +3059,7 @@ class ExposureService:
         if state is None:
             return (
                 ImpactState.UNDETERMINED,
-                f"recorded {found.analysis.classification.value}",
+                f"{_RECORDED}{found.analysis.classification.value}",
                 None,
             )
         return state, None, _recorded_evidence(found, state)
@@ -3559,10 +3728,49 @@ class _Answer:
     ref_id: UUID
     state: ImpactState
     row: RefImpact | None = None
+    reason: str | None = None  # why a gap with no detail row can't be judged
 
     @classmethod
     def of(cls, row: RefImpact) -> _Answer:
-        return cls(row.repository_ref_id, row.state, row)
+        return cls(row.repository_ref_id, row.state, row, row.reason)
+
+    @property
+    def gap(self) -> ImpactGap | None:
+        """What closes this answer's gap, from its row's reason when it has a row."""
+        return _gap(self.state, self.row.reason if self.row is not None else self.reason)
+
+
+def _gap(state: ImpactState, reason: str | None) -> ImpactGap | None:
+    """What closes a branch's gap, read off its state and the reason the read gave: a scan
+    for a missing, moved or older-probe SBOM; the repository for a manifest it must resolve;
+    an analysis for a recorded verdict the read can't use or a version it can't order; else
+    the tooling (no coverage rule, a document SBOM), which no order closes. A judged state
+    has no gap."""
+    if state in (ImpactState.STALE, ImpactState.NO_SBOM):
+        return ImpactGap.SCAN
+    if state is ImpactState.COVERAGE_UNKNOWN:
+        # an older probe's scan is refreshed by the next one; an SBOM given as a document is
+        # never replaced by a scan, so no order closes it
+        return ImpactGap.SCAN if reason == _UNCHECKED else ImpactGap.TOOL
+    if state is ImpactState.UNRESOLVED_MANIFEST:
+        return ImpactGap.REPOSITORY
+    if state is ImpactState.UNDETERMINED:
+        # a recorded verdict the read can't use, or a version it can't order, is decided by
+        # reading the code (a reachability verdict); a missing coverage rule is the tooling's
+        analysis = (reason or "").startswith(_RECORDED) or reason == _UNORDERABLE
+        return ImpactGap.ANALYSIS if analysis else ImpactGap.TOOL
+    return None
+
+
+def _verdict(answers: Sequence[_Answer]) -> ImpactVerdict:
+    """The headline: affected outranks every gap (a shipped vulnerable version is actionable
+    now); not affected needs every branch judged; nothing tracked is under investigation."""
+    if any(a.state in (ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED) for a in answers):
+        return ImpactVerdict.AFFECTED
+    gaps = {a.gap for a in answers} - {None}
+    if not answers or gaps & {ImpactGap.SCAN, ImpactGap.ANALYSIS}:
+        return ImpactVerdict.UNDER_INVESTIGATION
+    return ImpactVerdict.PARTIAL if gaps else ImpactVerdict.NOT_AFFECTED
 
 
 @dataclass(frozen=True)

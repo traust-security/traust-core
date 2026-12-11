@@ -933,9 +933,34 @@ class AdvisoryDependency(Model):
     via: DependencyVia = DependencyVia.DIRECT
 
 
+class ImpactGap(StrEnum):
+    """Why a branch can't be judged yet, named by what closes it: a scan (`repo_state` +
+    `manifest_sbom`), an analysis (`impact_evidence` at the head), the analysis tooling
+    itself (no coverage rule, an unorderable version), or the repository (a manifest it
+    must resolve, e.g. a missing lockfile)."""
+
+    SCAN = "scan"
+    ANALYSIS = "analysis"
+    TOOL = "tool"
+    REPOSITORY = "repository"
+
+
+class ImpactVerdict(StrEnum):
+    """The answer's headline, VEX-aligned: affected when any branch holds the advisory's
+    package in range; not affected only when every tracked branch is judged safe; partial
+    when every remaining gap is one a scan or an analysis can't close (tool, repository);
+    under investigation otherwise — never "not affected" while a gap stands."""
+
+    AFFECTED = "affected"
+    NOT_AFFECTED = "not_affected"
+    PARTIAL = "partial"
+    UNDER_INVESTIGATION = "under_investigation"
+
+
 class RefImpact(Model):
-    """One tracked ref's answer for one advisory: its state, why if it can't be judged, what
-    it depends on of the advisory's packages, and the products shipping the commit."""
+    """One tracked ref's answer for one advisory: its state, why if it can't be judged (and
+    what closes that gap), what it depends on of the advisory's packages, and the products
+    shipping the commit."""
 
     repository_ref_id: UUID
     repository_id: UUID
@@ -943,6 +968,7 @@ class RefImpact(Model):
     sha: str
     state: ImpactState
     reason: str | None = None
+    gap: ImpactGap | None = None  # set exactly when the state can't be judged yet
     evidence: DependencyEvidenceLevel | None = None  # the grade the state rests on
     dependencies: tuple[AdvisoryDependency, ...] = ()
     repository_url: str | None = None  # the repository's URL, its display identity
@@ -963,6 +989,7 @@ class RepositoryImpactGroup(Model):
 
     repository_id: UUID
     url: str | None = None
+    upstream_id: UUID | None = None  # the repository this one forks, when the forge says so
     status: ImpactState
     branch_count: int
     affected_count: int  # affected or likely_affected branches
@@ -978,6 +1005,9 @@ class ReleaseImpactGroup(Model):
     branch_count: int
     affected_count: int  # affected or likely_affected branches
     repository_ids: tuple[UUID, ...] = ()
+    # a shipped commit recorded on a repository's default line: the release may pin what the
+    # default branch held at import rather than its release branch — an assignment to check
+    pins_default_branch: bool = False
 
 
 class ProductImpactGroup(Model):
@@ -992,10 +1022,22 @@ class ProductImpactGroup(Model):
 
 
 class UnassignedImpact(Model):
-    """Repositories no product release ships: an integrity signal (the assignment may be
-    stale), by id reference — never silently dropped from the product view."""
+    """Repositories no product release ships, by id reference — never silently dropped from
+    the product view. `upstream_ids` are those a tracked repository forks: an upstream needs
+    no product (its fork is what ships), so it is a link to show, not an assignment gap;
+    `repository_ids` are the rest, an integrity signal (the assignment may be missing)."""
 
     repository_ids: tuple[UUID, ...] = ()
+    upstream_ids: tuple[UUID, ...] = ()
+
+
+class AnalyzerStatus(Model):
+    """One analysis tool the answer could deepen rows with, and whether it can run now."""
+
+    name: str
+    ecosystems: tuple[Ecosystem, ...]
+    ready: bool
+    detail: str = ""
 
 
 class ImpactAnswer(Model):
@@ -1010,7 +1052,10 @@ class ImpactAnswer(Model):
     unmodeled_ecosystems: tuple[str, ...] = ()
     branches: tuple[RefImpact, ...] = ()
     counts: dict[ImpactState, int] = Field(default_factory=dict)
+    gaps: dict[ImpactGap, int] = Field(default_factory=dict)  # gap branches by what closes them
+    verdict: ImpactVerdict = ImpactVerdict.UNDER_INVESTIGATION
     caveats: tuple[str, ...] = ()
+    analyzers: tuple[AnalyzerStatus, ...] = ()  # the advisory's ecosystems' tools, and readiness
     complete: bool = True
     fixable: int = 0
     # the oldest time a tracked line's head was last confirmed (named at import or observation)

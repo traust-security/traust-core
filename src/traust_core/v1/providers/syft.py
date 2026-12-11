@@ -202,6 +202,21 @@ def _pyproject_deps(text: str) -> bool:
 _CARGO_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
+_GO_DIRECTIVE = re.compile(r"(?m)^go\s+1\.(\d+)")
+_GO_REQUIRE = re.compile(r"(?m)^require\b")
+
+
+def _go_graph_incomplete(text: str) -> bool:
+    """A go.mod that requires modules but predates go 1.17 (or names no go version, which go
+    reads as 1.16): before 1.17 go.mod lists only direct requirements, so syft, reading it
+    directly, misses the indirect graph. From 1.17 go.mod lists every module the build
+    needs, so its silence proves absence."""
+    if not _GO_REQUIRE.search(text):
+        return False
+    minor = _GO_DIRECTIVE.search(text)
+    return minor is None or int(minor[1]) < 17
+
+
 def _cargo_deps(text: str) -> bool:
     doc = tomllib.loads(text)
     targets = [_table(t) for t in _table(doc.get("target")).values()]
@@ -532,6 +547,8 @@ _RULES = (
           lambda text: "<PackageReference" in text, frozenset({"packages.lock.json"}),
           above=False),
     _Rule(Ecosystem.DOCKER, _containerfile, _external_base, reason="unsupported-manifest"),
+    _Rule(Ecosystem.GO, lambda n: n == "go.mod", _go_graph_incomplete, above=False,
+          reason=ManifestCoverageReason.UNPINNED),
 )  # fmt: skip
 
 # Ecosystems whose absence a manifest scan can prove: a rule knows the manifests that declare

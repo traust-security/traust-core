@@ -165,7 +165,8 @@ def test_a_v2_probe_scan_keeps_its_docker_gaps_and_reads_pypi_unknown(engine: En
     assert sidecar.model_dump(mode="json") == {
         "coverage_unknown": 0,
         "unresolved_manifest": {"docker": 1},
-        "ecosystem_coverage_unknown": {"pypi": 1},
+        # a v2 probe predates the go.mod rule too
+        "ecosystem_coverage_unknown": {"go": 1, "pypi": 1},
     }
 
 
@@ -820,7 +821,8 @@ def test_reach_report_distinguishes_legacy_unrecognized_and_missing_scans(
     assert sidecar.model_dump(mode="json") == {
         "coverage_unknown": 2,
         "unresolved_manifest": {"npm": 2},
-        "ecosystem_coverage_unknown": {"docker": 1, "pypi": 1},
+        # a legacy scan predates the go.mod rule too
+        "ecosystem_coverage_unknown": {"docker": 1, "go": 1, "pypi": 1},
     }
     # a report built from the sidecar keeps the legacy scan's unknown Docker coverage
     from_sidecar = reader.report(model, T0, sidecar)

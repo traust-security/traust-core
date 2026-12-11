@@ -25,7 +25,10 @@ from traust_core.v1.models.dependencies import (
     AffectedSpan,
     DependencyEvidenceLevel,
     DependencyVia,
+    ImpactAnswer,
+    ImpactGap,
     ImpactState,
+    ImpactVerdict,
     Version,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
@@ -660,13 +663,14 @@ def test_a_carrier_through_a_base_image_is_held_never_not_imported(
 
 def test_an_unprotected_ecosystem_never_asserts_absence(engine: Engine, tmp_path: Path) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
-    go_advisory = AdvisoryRecord(
+    # maven: still without a coverage rule (go was this example until go.mod gained one)
+    maven_advisory = AdvisoryRecord(
         identifier=CVE,
         source="osv",
         affected=(
             AffectedPackage(
-                ecosystem=Ecosystem.GO,
-                name="example.com/vulnerable",
+                ecosystem=Ecosystem.MAVEN,
+                name="com.example:vulnerable",
                 spans=(AffectedSpan(introduced=Version("0"), fixed=Version("2.0")),),
             ),
         ),
@@ -676,13 +680,13 @@ def test_an_unprotected_ecosystem_never_asserts_absence(engine: Engine, tmp_path
         head = default_ref(uow, seed)
         uow.commit()
     raw = json.dumps(
-        {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:golang/example.com/other@1.0"}]}
+        {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:maven/com.example/other@1.0"}]}
     ).encode()
     ingest(engine, tool, objects, head, raw, tmp_path / "a", locked=True)
 
-    answer = exposure(engine, tool, objects, go_advisory).impact(CVE)
+    answer = exposure(engine, tool, objects, maven_advisory).impact(CVE)
     [row] = answer.branches
-    assert row.state is ImpactState.UNDETERMINED  # syft's silence proves nothing for go
+    assert row.state is ImpactState.UNDETERMINED  # syft's silence proves nothing for maven
     assert "no manifest coverage rule" in row.reason
     assert any("absence is unproven" in c for c in answer.caveats)
 
@@ -756,16 +760,17 @@ def test_a_rescan_holding_another_in_range_version_drops_the_old_verdict(
 def test_a_fixed_pin_in_one_ecosystem_never_proves_an_uncovered_other_absent(
     engine: Engine, tmp_path: Path
 ) -> None:
-    # npm-and-Go advisory: the fixed npm pin is safe, but Go has no manifest coverage rule, so
-    # the ref's missing Go package proves nothing and the answer is incomplete
+    # npm-and-Maven advisory: the fixed npm pin is safe, but Maven has no manifest coverage
+    # rule, so the ref's missing Maven package proves nothing and the answer is incomplete
+    # (go was this example until go.mod gained a coverage rule)
     mixed = AdvisoryRecord(
         identifier=CVE,
         source="osv",
         affected=(
             LODASH.affected[0],
             AffectedPackage(
-                ecosystem=Ecosystem.GO,
-                name="google.golang.org/grpc",
+                ecosystem=Ecosystem.MAVEN,
+                name="org.example:lib",
                 spans=(AffectedSpan(introduced=Version("0"), fixed=Version("1.58.3")),),
             ),
         ),
@@ -776,7 +781,7 @@ def test_a_fixed_pin_in_one_ecosystem_never_proves_an_uncovered_other_absent(
     ingest(engine, tool, objects, head, FIXED, tmp_path / "a", locked=True)
     answer = exposure(engine, tool, objects, mixed).impact(CVE)
     [row] = answer.branches
-    assert row.state is ImpactState.UNDETERMINED and "go" in (row.reason or "")
+    assert row.state is ImpactState.UNDETERMINED and "maven" in (row.reason or "")
     assert [d.version for d in row.dependencies] == [Version("4.17.21")]
     assert answer.complete is False
 
@@ -961,3 +966,397 @@ def test_releases_order_newest_first_and_the_answer_carries_aliases(
     [group] = answer.products
     # 4.10.0 after 4.9.0: numeric order, not lexicographic
     assert [r.version for r in group.releases] == ["4.16.0", "4.10.0", "4.9.0"]
+
+
+GRPC = AdvisoryRecord(
+    identifier=AdvisoryIdentifier("CVE-2026-0003"),
+    source="osv",
+    affected=(
+        AffectedPackage(
+            ecosystem=Ecosystem.GO,
+            name="google.golang.org/grpc",
+            spans=(AffectedSpan(introduced=Version("0"), fixed=Version("1.58.3")),),
+        ),
+    ),
+)
+
+
+LIB = AdvisoryRecord(
+    identifier=AdvisoryIdentifier("CVE-2026-0004"),
+    source="osv",
+    affected=(
+        AffectedPackage(
+            ecosystem=Ecosystem.MAVEN,
+            name="org.example:lib",
+            spans=(AffectedSpan(introduced=Version("0"), fixed=Version("2.0")),),
+        ),
+    ),
+)
+
+
+class Analyzer:
+    """An analysis tool claiming Go, ready or not as the test says."""
+
+    name = "govulncheck"
+    ecosystems = frozenset({Ecosystem.GO})
+    level = DependencyEvidenceLevel.SYMBOL
+
+    def __init__(self, *, ready: bool) -> None:
+        self.ready = ready
+
+    def check(self) -> Readiness:
+        return Readiness(ready=self.ready, detail="" if self.ready else "not on PATH")
+
+
+def test_a_gap_names_what_closes_it_and_keeps_its_reason(engine: Engine, tmp_path: Path) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        scanned = default_ref(uow, seed)
+        unscanned = default_ref(uow, seed)
+    ingest(engine, tool, objects, scanned, OTHER_NPM, tmp_path / "a", locked=True)
+
+    answer = exposure(engine, tool, objects, LIB).impact(LIB.identifier)
+    rows = {b.repository_ref_id: b for g in answer.repositories for b in g.branches}
+    # Maven has no manifest coverage rule: the scanned ref's silence is the tooling's gap, and
+    # the gap-only row still says why (the reason used to be dropped)
+    assert rows[scanned].state is ImpactState.UNDETERMINED
+    assert rows[scanned].gap is ImpactGap.TOOL
+    assert (rows[scanned].reason or "").startswith("absence unproven") and "maven" in (
+        rows[scanned].reason or ""
+    )
+    assert rows[unscanned].state is ImpactState.NO_SBOM
+    assert rows[unscanned].gap is ImpactGap.SCAN
+    assert answer.gaps == {ImpactGap.TOOL: 1, ImpactGap.SCAN: 1}
+    assert answer.verdict is ImpactVerdict.UNDER_INVESTIGATION  # a scan can still close one
+
+
+def test_the_verdict_never_reads_not_affected_while_a_gap_stands(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        fixed = default_ref(uow, seed)
+        uncovered = default_ref(uow, seed)
+    ingest(engine, tool, objects, fixed, FIXED, tmp_path / "a", locked=True)
+    assert exposure(engine, tool, objects).impact(CVE).verdict is ImpactVerdict.UNDER_INVESTIGATION
+
+    ingest(engine, tool, objects, uncovered, OTHER_NPM, tmp_path / "b", locked=True)
+    assert exposure(engine, tool, objects).impact(CVE).verdict is ImpactVerdict.NOT_AFFECTED
+    # only gaps no order closes left (Maven has no coverage rule): partial, never not affected
+    assert exposure(engine, tool, objects, LIB).impact(LIB.identifier).verdict is (
+        ImpactVerdict.PARTIAL
+    )
+
+
+def test_a_vulnerable_pin_makes_the_verdict_affected_whatever_gaps_remain(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        affected = default_ref(uow, seed)
+        default_ref(uow, seed)  # never scanned
+    ingest(engine, tool, objects, affected, AFFECTED, tmp_path / "a", locked=True)
+    answer = exposure(engine, tool, objects).impact(CVE)
+    assert answer.verdict is ImpactVerdict.AFFECTED
+    assert answer.gaps == {ImpactGap.SCAN: 1}
+
+
+def test_nothing_tracked_is_under_investigation(engine: Engine) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    assert exposure(engine, tool, objects).impact(CVE).verdict is (
+        ImpactVerdict.UNDER_INVESTIGATION
+    )
+
+
+def test_an_unassigned_upstream_rides_its_own_lane_and_the_fork_names_it(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        upstream = seed.repository()
+        fork = seed.repository(upstream_id=upstream.id)
+        loose = seed.repository()
+        for repo in (upstream, fork, loose):
+            seed.repository_ref(repo, is_default=True)
+        uow.commit()
+        seed.component(
+            seed.release(seed.product(slug="ocp")), seed.repository_ref(fork, name="release-4.16")
+        )
+        uow.commit()
+    answer = exposure(engine, tool, objects).impact(CVE)
+    assert answer.unassigned is not None
+    assert answer.unassigned.upstream_ids == (upstream.id,)
+    assert answer.unassigned.repository_ids == (loose.id,)
+    by_repo = {g.repository_id: g for g in answer.repositories}
+    assert by_repo[fork.id].upstream_id == upstream.id  # type: ignore[index]
+    assert by_repo[upstream.id].upstream_id is None  # type: ignore[index]
+
+
+def test_a_release_pinned_to_a_default_line_says_so(engine: Engine) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        head = seed.repository_ref(is_default=True)
+        branch = seed.repository_ref(name="release-4.16")
+        uow.commit()
+        product = seed.product(slug="ocp")
+        seed.component(seed.release(product, version="4.15.0"), head)
+        seed.component(seed.release(product, version="4.16.0"), branch)
+        uow.commit()
+    [product_group] = exposure(engine, tool, objects).impact(CVE).products
+    pins = {r.version: r.pins_default_branch for r in product_group.releases}
+    assert pins == {"4.16.0": False, "4.15.0": True}
+
+
+def test_the_answer_names_its_analysis_tools_and_says_when_none_can_run(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        default_ref(uow, Seed(uow))
+
+    def read(ready: bool) -> ImpactAnswer:
+        uow = SqlTraustUnitOfWork(engine)
+        service = ExposureService(
+            uow,
+            FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),
+            feeds=ProviderRegistry[FeedProvider]("feed"),
+            objects=objects,
+            advisories=Lookup(GRPC),  # type: ignore[arg-type]
+            portfolio=PortfolioService(uow, PortfolioPolicy()),
+            sbom_tool=tool,  # type: ignore[arg-type]
+            clock=None,
+            analyzers=(Analyzer(ready=ready),),  # type: ignore[arg-type]
+        )
+        return service.impact(GRPC.identifier)
+
+    ready = read(True)
+    [status] = ready.analyzers
+    assert (status.name, status.ecosystems, status.ready) == ("govulncheck", (Ecosystem.GO,), True)
+    assert not any("no analysis tool" in c for c in ready.caveats)
+    unready = read(False)
+    assert unready.analyzers[0].detail == "not on PATH"
+    assert any("no analysis tool is ready for go" in c for c in unready.caveats)
+
+
+def go_checkout(root: Path, go_mod: str | None) -> Path:
+    root.mkdir(parents=True)
+    (root / "package.json").write_text("{}")
+    if go_mod is not None:
+        (root / "go.mod").write_text(go_mod)
+    return root
+
+
+def test_go_absence_is_proven_by_a_complete_go_mod_or_none_at_all(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        no_go, modern, old = default_ref(uow, seed), default_ref(uow, seed), default_ref(uow, seed)
+    service = exposure(engine, tool, objects, GRPC)
+    tool.raw = OTHER_NPM
+    service.ingest_dependencies(no_go, go_checkout(tmp_path / "a", None))
+    tool.raw = json.dumps(
+        {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:golang/example.com/y@v1.0.0"}]}
+    ).encode()
+    service.ingest_dependencies(
+        modern, go_checkout(tmp_path / "b", "module x\n\ngo 1.21\n\nrequire example.com/y v1.0.0\n")
+    )
+    service.ingest_dependencies(
+        old, go_checkout(tmp_path / "c", "module x\n\ngo 1.16\n\nrequire example.com/y v1.0.0\n")
+    )
+    answer = exposure(engine, tool, objects, GRPC).impact(GRPC.identifier)
+    rows = {b.repository_ref_id: b for g in answer.repositories for b in g.branches}
+    assert rows[no_go].state is ImpactState.NOT_IN_ECOSYSTEM  # no go.mod: go isn't used
+    assert rows[modern].state is ImpactState.NOT_IMPORTED  # go 1.17+: the graph is all listed
+    # before go 1.17 go.mod lists direct requirements only: the repository's gap, not ours
+    assert (rows[old].state, rows[old].gap) == (
+        ImpactState.UNRESOLVED_MANIFEST,
+        ImpactGap.REPOSITORY,
+    )
+    assert not any("absence is unproven" in c for c in answer.caveats)
+
+
+def test_a_scan_from_before_the_go_rule_is_due_and_its_gap_is_a_scan(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    service = exposure(engine, tool, objects, GRPC)
+    sbom = service.ingest_sbom(OTHER_NPM, head)
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = uow.repository_refs.get(head)
+        old = Seed(uow).assessment(
+            ref,
+            kind=AssessmentKind.MANIFEST_SBOM,
+            assessor="traust-manifest-coverage",
+            assessor_version="3",
+        )
+        document = ManifestCoverageArtifact.from_document(
+            {
+                "artifact": "manifest-coverage",
+                "tool": {"name": "syft", "version": "1.51.1"},
+                "assessment_id": str(old.id),
+                "sbom_id": str(sbom.id),
+                "unresolved": {},
+            }
+        )
+        service._attach_document(uow, old, document)
+        uow.repository_refs.update(ref.model_copy(update={"manifest_sbom_assessment_id": old.id}))
+        uow.commit()
+        ref = uow.repository_refs.get(head)
+    answer = service.impact(GRPC.identifier)
+    [group] = answer.repositories
+    [row] = group.branches
+    assert (row.state, row.gap) == (ImpactState.COVERAGE_UNKNOWN, ImpactGap.SCAN)
+    assert service.manifest_scan_due([ref]) == {head}
+    assert answer.fixable == 1
+
+
+def test_an_sbom_given_as_a_document_is_never_due_and_no_order_closes_it(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    service = exposure(engine, tool, objects)
+    service.ingest_sbom(OTHER_NPM, head)
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = uow.repository_refs.get(head)
+    answer = service.impact(CVE)
+    [group] = answer.repositories
+    [row] = group.branches
+    assert (row.state, row.gap) == (ImpactState.COVERAGE_UNKNOWN, ImpactGap.TOOL)
+    assert service.manifest_scan_due([ref]) == set()
+    assert answer.fixable == 0
+
+
+def recorded_inconclusive(service: ExposureService, head: UUID) -> None:
+    """Record a verdict at the head that judges nothing (no tier spoke): the read can't use
+    it, so the branch's gap is an analysis."""
+    answer = service.impact(CVE)
+    [prepared] = service.prepare(answer.advisory_id, head)  # type: ignore[arg-type]
+    doc = prepared.model_copy(
+        update={"evidence": prepared.evidence.model_copy(update={"manifest_scan": None})}
+    ).document("4.17.20")
+    service.record(head, doc, provenance())
+
+
+def test_analyze_queues_impact_evidence_for_the_analysis_gaps_only(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        analysis_repo, scan_repo = seed.repository(), seed.repository()
+        uow.commit()
+        head = default_ref(uow, seed, repository=analysis_repo)
+        default_ref(uow, seed, repository=scan_repo)  # never scanned: a scan's gap, not ours
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+    recorded_inconclusive(exposure(engine, tool, objects, findings=True), head)
+
+    service = filled(engine, tool, objects)
+    rows = {b.repository_ref_id: b for g in service.impact(CVE).repositories for b in g.branches}
+    assert (rows[head].state, rows[head].gap) == (ImpactState.UNDETERMINED, ImpactGap.ANALYSIS)
+    batch = service.analyze(CVE, OPERATOR)
+    assert batch is not None and batch.id is not None
+    assert batch_orders(engine, batch.id) == [("impact_evidence", analysis_repo.id, "planned")]
+    # a second request while it runs returns the same batch and queues nothing more
+    again = service.analyze(CVE, OPERATOR)
+    assert again is not None and again.id == batch.id
+    assert len(batch_orders(engine, batch.id)) == 1
+    # scoped to a repository with no analysis gap: nothing to analyze, no batch learned
+    assert service.analyze(CVE, OPERATOR, repository_id=scan_repo.id) is None
+
+
+def test_evidence_due_names_the_advisories_a_head_still_needs_a_verdict_for(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        held, fixed, unscanned = (
+            default_ref(uow, seed),
+            default_ref(uow, seed),
+            default_ref(uow, seed),
+        )
+    ingest(engine, tool, objects, held, AFFECTED, tmp_path / "a", locked=True)
+    ingest(engine, tool, objects, fixed, FIXED, tmp_path / "b", locked=True)
+
+    service = exposure(engine, tool, objects, findings=True)
+    service.impact(CVE)  # the advisory is kept once read
+    assert service.evidence_due(held) == (CVE,)  # in range on the manifest alone
+    assert service.evidence_due(fixed) == ()  # out of range: nothing to deepen
+    assert service.evidence_due(unscanned) == ()  # no SBOM: a scan comes first
+
+    recorded_inconclusive(service, held)
+    assert service.evidence_due(held) == (CVE,)  # a verdict the read can't use stays due
+
+    [prepared] = service.prepare(service.impact(CVE).advisory_id, held)  # type: ignore[arg-type]
+    doc = prepared.model_copy(
+        update={
+            "evidence": prepared.evidence.model_copy(
+                update={"govulncheck": ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED}
+            )
+        }
+    ).document("4.17.20")
+    service.record(held, doc, provenance())
+    assert service.evidence_due(held) == ()  # a reachability verdict at the head: done
+
+
+def test_an_unorderable_pin_is_decided_only_by_a_reachability_verdict(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # a replaced local module reads UNKNOWN: no range can order it, but govulncheck reads the
+    # code, so its verdict at this head decides the pin (seen live: openshift/etcd)
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"purl": "pkg:golang/google.golang.org/grpc@UNKNOWN"}],
+        }
+    ).encode()
+    service = exposure(engine, tool, objects, GRPC, findings=True)
+    service.ingest_dependencies(head, go_checkout(tmp_path / "a", "module x\n\ngo 1.21\n"))
+
+    [group] = service.impact(GRPC.identifier).repositories
+    [row] = group.branches
+    assert (row.state, row.gap) == (ImpactState.UNDETERMINED, ImpactGap.ANALYSIS)
+    assert service.evidence_due(head) == (GRPC.identifier,)
+
+    answer = service.impact(GRPC.identifier)
+    [prepared] = service.prepare(answer.advisory_id, head)  # type: ignore[arg-type]
+
+    def verdict(level: DependencyEvidenceLevel) -> None:
+        doc = prepared.model_copy(
+            update={
+                "evidence": prepared.evidence.model_copy(
+                    update={
+                        "govulncheck": ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED,
+                        "evidence_level": level,
+                    }
+                )
+            }
+        ).document("UNKNOWN")
+        service.record(head, doc, provenance())
+
+    verdict(DependencyEvidenceLevel.MANIFEST)  # a verdict below reachability decides nothing
+    [group] = service.impact(GRPC.identifier).repositories
+    assert group.branches[0].state is ImpactState.UNDETERMINED
+    verdict(DependencyEvidenceLevel.SYMBOL)
+    [group] = service.impact(GRPC.identifier).repositories
+    [row] = group.branches
+    assert (row.state, row.evidence, row.gap) == (
+        ImpactState.NOT_OBSERVED,
+        DependencyEvidenceLevel.SYMBOL,
+        None,
+    )
+    assert service.evidence_due(head) == ()

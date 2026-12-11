@@ -88,6 +88,20 @@ def fill_advisory_impact(
     return exposure.fill(_advisory(identifier), caller, repository_id=repository_id)
 
 
+@router.post("/v1/advisories/{identifier}/impact/analyze", responses=PROBLEMS(401, 403, 404, 422))
+def analyze_advisory_impact(
+    identifier: str,
+    exposure: Exposure,
+    caller: Caller,
+    repository_id: UUID | None = None,
+) -> RunBatch | None:
+    """Queue the analysis that can close the advisory's analysis gaps (`impact_evidence`, one
+    order per repository, no advisory on the order), in one batch; the running batch when one
+    is already going; null when there is nothing to analyze. `repository_id` limits the
+    orders to one repository. Progress is the batch's orders (`ListOrders(run_batch_id)`)."""
+    return exposure.analyze(_advisory(identifier), caller, repository_id=repository_id)
+
+
 def _advisory(identifier: str) -> AdvisoryIdentifier | UUID:
     try:
         return UUID(identifier)
