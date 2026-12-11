@@ -1096,6 +1096,17 @@ class FindingIntake:
                 why=f"rebaseline accepted by decision {answer.id}",
                 audit=assessment_id,
             )
+            # every report that admitted it before is dated before the move, so it reads the
+            # move's `from`: a clock set back since one was admitted is refused, to retry
+            assert recorded.created_at is not None
+            for occurrence in uow.occurrences.list_for_finding(finding.id):
+                if occurrence.assessment_id == assessment_id or occurrence.created_at is None:
+                    continue
+                if occurrence.created_at >= recorded.created_at:
+                    raise ConflictError(
+                        f"finding {finding.id}: the database clock is behind a report that "
+                        "admitted it; retry once it has passed it"
+                    )
             self._prove(uow, [(recorded, finding.repository_id)])
             uow.commit()
         self._uow.after_commit(lambda: log.info("finding %s moved", finding.id))

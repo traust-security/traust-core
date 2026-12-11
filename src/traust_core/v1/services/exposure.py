@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from pathlib import Path
+from time import monotonic, sleep
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -1624,6 +1625,29 @@ class ExposureService:
     def _keep_advisory(self, uow: TraustUnitOfWork, record: AdvisoryRecord) -> Advisory:
         # one writer of links with any recording, so a recording reads links as of its audit
         uow.advisories.lock_links()
+        self._links_after_recordings()
+        kept = self._keep_advisory_links(uow, record)
+        # the clock set back while this wrote: a link could be dated before a recorded audit
+        if not self._log.clock_past_recordings():
+            raise ConflictError(
+                "the database clock is behind a recorded assessment; retry once it has passed it"
+            )
+        return kept
+
+    def _links_after_recordings(self) -> None:
+        """Wait (a bounded time, else refuse to retry) for the database clock to pass the
+        newest recorded assessment: a link this writes is dated after every audit recorded
+        before it, so none of those audits reads it as already kept."""
+        deadline = monotonic() + 0.25
+        while not self._log.clock_past_recordings():
+            if monotonic() > deadline:
+                raise ConflictError(
+                    "the database clock is behind a recorded assessment; retry once it has "
+                    "passed it"
+                )
+            sleep(0.001)
+
+    def _keep_advisory_links(self, uow: TraustUnitOfWork, record: AdvisoryRecord) -> Advisory:
         # Aliases join the first one already known, so one vulnerability keeps one canonical row.
         names = [record.identifier, *record.aliases]
         known = [a for a in map(uow.advisories.find_by_identifier, names) if a is not None]

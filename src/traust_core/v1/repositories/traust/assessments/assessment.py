@@ -107,6 +107,11 @@ class AssessmentRepository(RecordRepository[Assessment], Protocol):
         read_budget: RecordBudget | None = None,
     ) -> list[Assessment]: ...
     def list_for_run_order(self, run_order_id: UUID) -> list[Assessment]: ...
+    def clock_past_recordings(self) -> bool:
+        """Whether the database clock has passed the newest recorded assessment: SQLite's is
+        millisecond-grained, and either may be set back."""
+        ...
+
     def list_by_ids(
         self, assessment_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
     ) -> list[Assessment]: ...
@@ -341,6 +346,17 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         return self._many(
             f"list for order {run_order_id}", self.table.c.run_order_id == run_order_id
         )
+
+    def clock_past_recordings(self) -> bool:
+        if self._connection.dialect.name == "postgresql":
+            past = (
+                "SELECT coalesce(max(created_at) < clock_timestamp(), true) FROM traust.assessment"
+            )
+            return bool(self._execute("clock past recordings", past).scalar())
+        newest = "SELECT max(created_at) FROM assessment"
+        latest = self._execute("newest recording", newest).scalar()
+        now = self._execute("now", "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").scalar()
+        return latest is None or str(latest) < str(now)
 
     def list_by_ids(
         self, assessment_ids: Collection[UUID], *, read_budget: RecordBudget | None = None

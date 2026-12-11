@@ -541,7 +541,11 @@ class FindingService:
         finding, settlement's lock (`hold_links`), as recordings take it before theirs; any
         other review takes none."""
         with self._uow.write() as uow:
-            if uow.review_items.get(review_item_id).reason == REBASELINE_MAPPING:
+            try:
+                reason = uow.review_items.get(review_item_id).reason
+            except NotFoundError:
+                return  # the answer refuses an unknown review itself, as it always has
+            if reason == REBASELINE_MAPPING:
                 hold_links(uow, self._advisories)
 
     def settle_move(self, review_item_id: UUID) -> IntakeResult:

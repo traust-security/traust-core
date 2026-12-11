@@ -1381,3 +1381,91 @@ def test_a_clock_set_back_past_a_link_after_the_check_refuses_the_recording(
     )
     with pytest.raises(ConflictError, match="behind an advisory link"):
         record(context, report(_widget("A-1", "package.json", advisory=ALIAS)), ref, CODE)
+
+
+def test_a_move_dated_before_a_report_that_admitted_its_finding_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """Settling a confirmed move while the clock is behind a report that already admitted the
+    finding (the clock set back since): the move would be dated before that report, which
+    would then read the move's destination, so the settlement is refused, to retry."""
+    from datetime import UTC, datetime, timedelta
+
+    from tests.v1.conftest import lift_append_only_guards
+    from traust_core.v1.errors import ConflictError
+
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:  # the report, ahead of the clock now
+        lift_append_only_guards(uow.connection, "occurrence")
+        table = uow.occurrences.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.assessment_id == first.id).values(created_at=later)
+        )
+        uow.commit()
+    with pytest.raises(ConflictError, match="behind a report that admitted it"):
+        _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.decisions.list_moves([old]) == []
+
+
+def test_a_feed_write_dated_before_a_recorded_audit_is_refused(context: Context, ref: UUID) -> None:
+    """A feed keeping an advisory while the clock is behind a recorded audit (the clock set
+    back since): a link it wrote would be dated before that audit, which would read it as
+    already kept, so the feed's write is refused, to retry."""
+    from datetime import UTC, datetime, timedelta
+
+    from tests.v1.conftest import lift_append_only_guards
+    from traust_core.v1.errors import ConflictError
+    from traust_core.v1.models.dependencies import AdvisoryRecord
+
+    audit = record(context, report(_widget("A-1", "package.json")), ref, CODE)
+    with SqlTraustUnitOfWork(context.database) as uow:  # the audit, ahead of the clock now
+        lift_append_only_guards(uow.connection, "assessment")
+        table = uow.assessments.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.id == audit.id).values(created_at=later)
+        )
+        uow.commit()
+    exposure = context.services().exposure
+    with (
+        SqlTraustUnitOfWork(context.database) as uow,
+        pytest.raises(ConflictError, match="behind a recorded assessment"),
+    ):
+        exposure._keep_advisory(uow, AdvisoryRecord(identifier=ADVISORY, source="osv"))
+
+
+def test_an_unverified_caller_answering_an_unknown_review_is_refused_as_unverified(
+    context: Context, ref: UUID
+) -> None:
+    """An answer from a caller that isn't a verified human is refused before anything reads
+    the review it names, so it can't tell a known review from an unknown one."""
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from traust_core.v1.errors import ForbiddenError
+    from traust_core.v1.models.findings import RecordDecision
+    from traust_core.v1.models.identity import Principal
+    from traust_core.v1.models.vocabulary import ActorKind
+
+    stranger = Principal(identity="someone@example.com", kind=ActorKind.HUMAN, display="someone")
+    with pytest.raises(ForbiddenError):
+        context.services().attestation.attest(
+            uuid4(),
+            stranger,
+            AttestationDecision.CONFIRM,
+            RecordDecision(
+                finding_id=uuid4(),
+                rationale="probing",
+                severity=Severity.HIGH,
+                reason="baseline_rewrite",
+                occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
+            ),
+        )

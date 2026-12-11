@@ -298,9 +298,11 @@ class AttestationService:
         # A rebaseline answer and its settlement commit together: a failed settle leaves the
         # review pending, so answering again retries it.
         with self._uow.write() as uow:
-            if self._hold_settlement is not None:
+            verified = Principal.model_validate(dict(principal)).is_verified_human()
+            if verified and self._hold_settlement is not None:
                 # recordings take the link lock before they lock a finding (a held move's
-                # review): so does settling, before the answer locks it
+                # review): so does settling, before the answer locks it; an unverified caller
+                # reaches nothing before the answer refuses it
                 self._hold_settlement(review_item_id)
             item = self._review.resolve(review_item_id, statement, principal, status=status)
             if item.reason == REBASELINE_MAPPING and self._settle_move is not None:
