@@ -1286,3 +1286,46 @@ def test_an_old_audit_never_binds_a_row_to_an_exposure_only_its_purl_settles(
         }
     assert set(by_algo) == {"exposure-v1", "v3"}
     assert _rows(context, first) == [by_algo["v3"], by_algo["exposure-v1"]]
+
+
+def test_an_old_audit_binds_a_row_its_writer_resolved_through_a_tied_link(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Core before resolved a distro row stating no ecosystem through its advisory's one
+    link, stored in the audit's own instant, and filed it as that advisory's bare exposure with
+    an explicit-rpm sibling; an unrelated distro row at the first row's path went by its bare
+    path. Read back, the first row keeps the exposure its writer resolved, never the path
+    finding."""
+    from tests.v1.conftest import lift_append_only_guards
+    from tests.v1.services.test_report_row_bindings import _rows
+    from traust_core.v1.services.findings import exposures, intake
+
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("rpm", "example-lib"))
+    path = "usr/lib/libexample.so"
+    stated = _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib@1.0-1")
+    stated["dependency"].pop("ecosystem")
+    sibling = _distro("R-B", "usr/lib64/libexample.so") | {"title": "rpm stated"}
+    unrelated = _distro(
+        "R-C", path, advisory="GHSA-2099-wdgt-0101", purl="pkg:rpm/vendor-a/example-lib@1.0-1"
+    ) | {"title": "another advisory"}
+    with monkeypatch.context() as before:  # the Core before: no distribution, no purl ecosystem
+        before.setattr(intake, "_path_distribution", lambda candidate: None)
+        before.setattr(exposures, "stated_distribution", lambda candidate, ecosystem: None)
+        before.setattr(exposures, "purl_ecosystem", lambda candidate: None)
+        first = record(context, report(stated, sibling, unrelated), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        by_algo = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(first.id)
+        }
+        audit_at = uow.assessments.get(first.id).created_at
+        lift_append_only_guards(uow.connection, "advisory_package")  # the link, its instant
+        table = uow.advisory_packages.table
+        uow.connection.execute(
+            table.update().where(table.c.advisory_id == advisory_id).values(created_at=audit_at)
+        )
+        uow.commit()
+    assert set(by_algo) == {"exposure-v1", "v3"}
+    exposure, path_finding = by_algo["exposure-v1"], by_algo["v3"]
+    assert _rows(context, first) == [exposure, exposure, path_finding]

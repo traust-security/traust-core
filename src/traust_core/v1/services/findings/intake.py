@@ -450,7 +450,8 @@ class FindingIntake:
                 return tied[n]
 
             # the rows as a Core settling no ecosystem from a purl filed them (its ecosystem stated,
-            # or its advisory's one link), read only for a row that falls back
+            # or its advisory's one link, one stored in the audit's own instant included), read
+            # only for a row that falls back
             unpurled: list[FindingCandidate] = []
 
             def without_purl(n: int) -> FindingCandidate:
@@ -463,9 +464,10 @@ class FindingIntake:
                         else c
                         for c in reported
                     ]
-                    unpurled.extend(
-                        exposures.with_exposures(doc, bare, advisories, as_of=assessment.created_at)
-                    )
+                    # a link stored in the audit's own instant counts: a writer before the
+                    # clock barrier could resolve through it
+                    after = assessment.created_at + timedelta(microseconds=1)
+                    unpurled.extend(exposures.with_exposures(doc, bare, advisories, as_of=after))
                 return unpurled[n]
 
             named: list[
