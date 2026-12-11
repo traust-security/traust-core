@@ -4,28 +4,13 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 
+from tests.v1.conftest import drop_since_artifact_role, drop_since_finding_package
 from tests.v1.example.repository import SqlTaskUnitOfWork, metadata
 from traust_core.v1 import contracts
 from traust_core.v1.context import Config, Context, StoreState
 from traust_core.v1.context.config import DatabaseConfig
 from traust_core.v1.errors import ConfigError
 from traust_core.v1.repositories import ObjectKey
-
-# A store from before 0011 carries no finding package: its columns and index.
-_BEFORE_FINDING_PACKAGE = (
-    "DROP INDEX idx_finding_package",
-    "ALTER TABLE finding DROP COLUMN fork",
-    "ALTER TABLE finding DROP COLUMN distribution",
-    "ALTER TABLE finding DROP COLUMN package_id",
-)
-# A store from before 0009 carries neither the role column nor 0010's triggers on it.
-_BEFORE_ROLE = (
-    *_BEFORE_FINDING_PACKAGE,  # 0011's shape goes first: a store before 0009 predates it too
-    "DROP TRIGGER artifact_role_report_insert",
-    "DROP TRIGGER artifact_role_report_update",
-    "DROP TRIGGER artifact_reject_rowid_update",
-    "ALTER TABLE artifact DROP COLUMN role",
-)
 
 
 def _write(tmp_path: Path, text: str) -> Path:
@@ -266,8 +251,7 @@ def test_a_populated_pre_role_store_is_brought_on_by_a_local_open(tmp_path: Path
         late = seed.artifact(audit, kind="report", digest="sha256:pre-b", uri="file:///pre-b")
         uow.commit()
     with engine.begin() as connection:  # the shape before 0009: no role, no channel stamps
-        for statement in _BEFORE_ROLE:
-            connection.exec_driver_sql(statement)
+        drop_since_artifact_role(connection)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
         connection.exec_driver_sql("DELETE FROM core_upgrade")
     engine.dispose()
@@ -526,8 +510,7 @@ def test_an_interrupted_enrollment_leaves_no_stamp_table(tmp_path: Path) -> None
         seed.artifact(audit, kind="report", digest="sha256:int-b", uri="file:///int-b")
         uow.commit()
     with engine.begin() as connection:  # the shape before 0009
-        for statement in _BEFORE_ROLE:
-            connection.exec_driver_sql(statement)
+        drop_since_artifact_role(connection)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
         connection.exec_driver_sql("DELETE FROM core_upgrade")
     engine.dispose()
@@ -578,8 +561,7 @@ def test_an_empty_stamp_table_left_by_a_crash_is_not_read_as_enrolled(
         seed.artifact(audit, kind="report", digest="sha256:crash-b", uri="file:///crash-b")
         uow.commit()
     with engine.begin() as connection:  # the wreck: no 0009, empty bookkeeping, nothing stamped
-        for statement in _BEFORE_ROLE:
-            connection.exec_driver_sql(statement)
+        drop_since_artifact_role(connection)
         connection.exec_driver_sql("DELETE FROM core_upgrade")
         connection.exec_driver_sql("DELETE FROM db_upgrade")
     engine.dispose()
@@ -610,8 +592,7 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
         seed.artifact(audit, kind="report", digest="sha256:des-b", uri="file:///des-b")
         uow.commit()
     with engine.begin() as connection:  # the store before 0009, not even the channel
-        for statement in _BEFORE_ROLE:
-            connection.exec_driver_sql(statement)
+        drop_since_artifact_role(connection)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
         connection.exec_driver_sql("DELETE FROM core_upgrade")
     engine.dispose()
@@ -623,7 +604,14 @@ def test_a_pre_channel_store_refuses_a_destructive_remainder_until_acknowledged(
     assert "role" not in {c["name"] for c in probe.get_columns("artifact")}
 
     applied = context.apply_db_upgrades(allow_destructive=True)
-    assert [upgrade.name for upgrade in applied][-1] == "0011_finding_package"
+    assert [upgrade.name for upgrade in applied][-6:] == [
+        "0009_artifact_role",
+        "0010_artifact_role_report",
+        "0011_finding_package",
+        "0012_advisory_append_only",
+        "0013_decision_rebaseline_move",
+        "0014_review_item_row",
+    ]
     status = Context(Config(home=tmp_path)).store_status()
     assert status.state is StoreState.CURRENT and status.pending == ()
 
@@ -633,8 +621,7 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
 ) -> None:
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:  # the store before 0009, not even the channel
-        for statement in _BEFORE_ROLE:
-            connection.exec_driver_sql(statement)
+        drop_since_artifact_role(connection)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
     engine.dispose()
     context = Context(Config(home=tmp_path))
@@ -645,6 +632,9 @@ def test_the_python_plan_of_a_pre_channel_store_names_what_its_first_apply_runs(
         "0009_artifact_role",
         "0010_artifact_role_report",
         "0011_finding_package",
+        "0012_advisory_append_only",
+        "0013_decision_rebaseline_move",
+        "0014_review_item_row",
     ]
     assert pending[0].destructive  # the reason is visible before the apply refuses
     assert context.channel_plan()[1] == pending  # the planner and the enrollment agree
@@ -680,7 +670,8 @@ def test_a_pre_channel_store_missing_0010s_guards_is_never_stamped_as_carrying_t
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:
         # a store missing 0010's guards predates 0011 too: its finding package goes first
-        for statement in (*_BEFORE_FINDING_PACKAGE, *statements):
+        drop_since_finding_package(connection)
+        for statement in statements:
             connection.exec_driver_sql(statement)
         connection.exec_driver_sql("DROP TABLE db_upgrade")  # the shape before the channel
     engine.dispose()
@@ -691,6 +682,9 @@ def test_a_pre_channel_store_missing_0010s_guards_is_never_stamped_as_carrying_t
     assert [upgrade.name for upgrade in remainder] == [
         "0010_artifact_role_report",
         "0011_finding_package",
+        "0012_advisory_append_only",
+        "0013_decision_rebaseline_move",
+        "0014_review_item_row",
     ]
 
 
@@ -776,3 +770,34 @@ def test_concurrent_first_opens_bootstrap_a_local_store_once(
     assert failures == []
     assert ran == ["ran"]
     assert context.pending_data_migrations() == []
+
+
+def test_a_pre_channel_store_missing_one_advisory_link_guard_is_never_stamped_0012(
+    tmp_path: Path,
+) -> None:
+    # 0012 is proved by every guard it installs, the package links' as well as the advisories';
+    # the store is from before 0013, so opening it applies both and restores the guard
+    from tests.v1.conftest import drop_since_rebaseline_move
+
+    engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
+    with engine.begin() as connection:
+        drop_since_rebaseline_move(connection)
+        connection.exec_driver_sql("DROP TRIGGER advisory_package_reject_delete")
+        connection.exec_driver_sql("DROP TABLE db_upgrade")  # the shape before the channel
+    engine.dispose()
+
+    verified, remainder = Context(Config(home=tmp_path)).channel_plan()
+
+    assert [u.name for u in verified][-1] == "0011_finding_package"
+    assert [u.name for u in remainder] == [
+        "0012_advisory_append_only",
+        "0013_decision_rebaseline_move",
+        "0014_review_item_row",
+    ]
+    reopened = Context(Config(home=tmp_path)).database  # opening is the consent
+    with reopened.connect() as connection:
+        guards = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE name = 'advisory_package_reject_delete'"
+        ).scalars()
+        assert list(guards) == ["advisory_package_reject_delete"]
+    reopened.dispose()

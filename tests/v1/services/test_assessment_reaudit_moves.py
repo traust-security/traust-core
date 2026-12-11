@@ -75,11 +75,17 @@ def report(day: int, *extra_paths: str, title: str | None = None) -> SecurityAud
     return SecurityAuditArtifact.from_document(body)
 
 
-def record(services: Any, ref: UUID, doc: SecurityAuditArtifact, day: int) -> UUID:
+def record(
+    services: Any,
+    ref: UUID,
+    doc: SecurityAuditArtifact,
+    day: int,
+    kind: AssessmentKind = AssessmentKind.SECURE_CODE_CANONICAL,
+) -> UUID:
     saved = services.assessment.record(
         doc,
         ref,
-        AssessmentKind.SECURE_CODE_CANONICAL,
+        kind,
         "skill:secure-code-audit",
         "0.1.0",
         Provenance(
@@ -266,7 +272,7 @@ def test_a_failed_settle_leaves_the_review_pending_for_a_retry(
     [item] = mapping_reviews(services, old.id)
     intake = services.findings.intake
 
-    def fail(*_: Any) -> Any:
+    def fail(*_: Any, **__: Any) -> Any:
         raise RuntimeError("intake down")
 
     with monkeypatch.context() as patched:
@@ -318,3 +324,53 @@ def test_an_accepted_move_onto_an_exposure_identity_settles_the_held_audit(
     assert (moved.advisory_id, moved.advisory_match) == (stored.id, "confirmed")
     assert old.id in reported_by(engine, again)
     assert len(findings(engine, ref)) == len(BODY["findings"])
+
+
+def _known_dependency(label: str) -> dict[str, Any]:
+    from tests.v1.services.test_assessment_record_findings import finding
+
+    stated = {"advisory": "CVE-2099-0101", "module": "example-widget", "ecosystem": "npm"}
+    return finding(
+        label,
+        "package.json",
+        title="CVE-2099-0101 in example-widget",
+        category="supply-chain",
+        cwes=["CWE-1395"],
+        dependency=stated | {"installed_version": "1.0.0"},
+    )
+
+
+@pytest.mark.parametrize("held_first", [True, False])
+def test_a_held_row_and_a_known_row_sharing_its_label_are_each_their_own(
+    services: Any, engine: Engine, ref: UUID, held_first: bool
+) -> None:
+    """A re-audit holds one row for its move review while another row with the same label
+    reports a known dependency finding: that one is still admitted, and accepting the move
+    gives the reviewed finding the held row's own occurrence."""
+    from tests.v1.services.test_assessment_record_findings import finding
+    from tests.v1.services.test_assessment_record_findings import report as unstamped
+    from traust_core.v1.models.dependencies import Advisory
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        uow.advisories.get_or_add(Advisory(identifier="CVE-2099-0101"))
+        uow.commit()
+    container = AssessmentKind.CONTAINER  # its rows need no stamps
+    root = finding("W-1", "Dockerfile", "12-14")
+    record(services, ref, unstamped(root, _known_dependency("D-1")), 20, container)
+    [old] = [f for f in findings(engine, ref) if f.fingerprint_algo != "exposure-v1"]
+    [known] = [f for f in findings(engine, ref) if f.fingerprint_algo == "exposure-v1"]
+    moved = root | {"locations": [*root["locations"], {"path": "pkg/db/third.go"}]}
+    rows = [moved, _known_dependency("W-1")]
+    again = record(services, ref, unstamped(*(rows if held_first else rows[::-1])), 21, container)
+    with SqlTraustUnitOfWork(engine) as uow:
+        reported = {o.finding_id for o in uow.occurrences.list_for_assessment(again)}
+    assert known.id in reported and old.id not in reported
+    [item] = mapping_reviews(services, old.id)
+    answer(services, item.id, old.id, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(engine) as uow:
+        [occurrence] = [
+            o for o in uow.occurrences.list_for_assessment(again) if o.finding_id == old.id
+        ]
+        paths = {loc.path for loc in uow.locations.list_for_occurrences([occurrence.id])}
+    assert "pkg/db/third.go" in paths and "package.json" not in paths
+    assert len(findings(engine, ref)) == 2

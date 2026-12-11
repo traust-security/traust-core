@@ -13,6 +13,7 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import SecretStr
 
+from tests.v1.conftest import drop_since_artifact_role
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.identity import Credential
@@ -21,20 +22,6 @@ from traust_core.v1.rest import server
 from traust_core.v1.services.retention import ArtifactRetention, Pruned, Sweep
 
 REGISTRY = Path(__file__).parents[2] / "fixtures" / "operations" / "model-registry.yaml"
-
-
-# A store from before 0009 carries neither the role column nor 0010's triggers on it.
-_BEFORE_ROLE = (
-    # 0011's finding package goes first: a store before 0009 predates it too
-    "DROP INDEX idx_finding_package",
-    "ALTER TABLE finding DROP COLUMN fork",
-    "ALTER TABLE finding DROP COLUMN distribution",
-    "ALTER TABLE finding DROP COLUMN package_id",
-    "DROP TRIGGER artifact_role_report_insert",
-    "DROP TRIGGER artifact_role_report_update",
-    "DROP TRIGGER artifact_reject_rowid_update",
-    "ALTER TABLE artifact DROP COLUMN role",
-)
 
 
 def test_traust_server_serves_the_configured_context(
@@ -344,8 +331,7 @@ def test_db_upgrade_pre_channel_destructive_remainder_needs_acknowledgement(
     config = local(tmp_path)
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:  # the store before 0009, not even the channel
-        for statement in _BEFORE_ROLE:
-            connection.exec_driver_sql(statement)
+        drop_since_artifact_role(connection)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
         connection.exec_driver_sql("DELETE FROM core_upgrade")
     engine.dispose()
@@ -376,7 +362,7 @@ def test_db_upgrade_pre_channel_destructive_remainder_needs_acknowledgement(
 
     code, out = run(["--config", str(config), "db", "upgrade", "--apply", "--allow-destructive"])
     assert code == 0
-    assert "applied 3 upgrade(s)" in out
+    assert "applied 6 upgrade(s)" in out  # 0009 and the five scripts after it
     assert "0009_artifact_role" in out
     probe = sa.inspect(sa.create_engine(f"sqlite:///{tmp_path / 'traust.db'}"))
     assert "role" in {c["name"] for c in probe.get_columns("artifact")}
@@ -421,8 +407,7 @@ def test_db_upgrade_names_what_it_ran_when_another_open_stamped_first(
     config = local(tmp_path)
     engine = Context(Config(home=tmp_path)).database  # a store the current channel stamped
     with engine.begin() as connection:  # the store before 0009, not even the channel
-        for statement in _BEFORE_ROLE:
-            connection.exec_driver_sql(statement)
+        drop_since_artifact_role(connection)
         connection.exec_driver_sql("DROP TABLE db_upgrade")
     engine.dispose()
     enroll = data_migrations.bring_store_on_channel
@@ -439,6 +424,7 @@ def test_db_upgrade_names_what_it_ran_when_another_open_stamped_first(
     out = capsys.readouterr().out
     assert "on the channel: 0 script(s) stamped as applied (verified): nothing" in out
     assert (
-        "applied 3 upgrade(s): 0009_artifact_role, 0010_artifact_role_report, 0011_finding_package"
-        in out
-    )
+        "applied 6 upgrade(s): 0009_artifact_role, 0010_artifact_role_report, "
+        "0011_finding_package, 0012_advisory_append_only, 0013_decision_rebaseline_move, "
+        "0014_review_item_row"
+    ) in out

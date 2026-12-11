@@ -21,9 +21,10 @@ from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 from traust_core.v1.models.assessment import CensusAssessment
-from traust_core.v1.models.cvss import CvssScore, CvssSource
+from traust_core.v1.models.cvss import CvssPublisher, CvssScore, CvssSource, FindingPackage
 from traust_core.v1.models.findings import (
     CensusDecision,
+    CensusFinding,
     Disposition,
     Finding,
     FindingState,
@@ -73,6 +74,7 @@ class FindingCensusRow:
     cvss_score: Decimal | None
     sla_due: datetime | None
     cvss_source: CvssSource | None = None
+    cvss_publisher: CvssPublisher | None = None
     # closed as false_positive state, judged not_affected: the rollup counts it apart
     not_affected: bool = False
 
@@ -199,12 +201,21 @@ class FindingCensus:
         lines = self._lines_of(uow, decisions, batch)
         named = {row[5] for row in findings if row[5] is not None}
         authority = self._cvss.read(uow, named).scores if self._cvss is not None else {}
+        packages = _packages_of(uow, self._cvss, findings)
         return [
             row
             for finding in findings
             if (
                 row := self._row(
-                    finding, as_of, latest, decisions, categories, claims, lines, authority
+                    finding,
+                    as_of,
+                    latest,
+                    decisions,
+                    categories,
+                    claims,
+                    lines,
+                    authority,
+                    packages,
                 )
             )
             is not None
@@ -213,7 +224,7 @@ class FindingCensus:
     def _claims_of(
         self,
         uow: TraustUnitOfWork,
-        findings: Sequence[tuple[UUID, UUID, str | None, str, datetime, UUID | None]],
+        findings: Sequence[CensusFinding],
         with_claims: set[UUID],
     ) -> Mapping[UUID, Sequence[ApprovedClaim]]:
         if self._objects is None:
@@ -226,7 +237,7 @@ class FindingCensus:
                 fingerprint="",
                 title=title,
             )
-            for finding_id, repository_id, _, title, _, _ in findings
+            for finding_id, repository_id, _, title, *_ in findings
             if finding_id in with_claims
         ]
         if not corrected:
@@ -265,7 +276,7 @@ class FindingCensus:
 
     def _row(
         self,
-        finding: tuple[UUID, UUID, str | None, str, datetime, UUID | None],
+        finding: CensusFinding,
         as_of: datetime | None,
         latest: Mapping[UUID, CensusOccurrence],
         decisions: Mapping[UUID, Sequence[CensusDecision]],
@@ -273,8 +284,9 @@ class FindingCensus:
         claims: Mapping[UUID, Sequence[ApprovedClaim]],
         lines: Mapping[UUID | None, bool],
         authority: Mapping[UUID, Sequence[CvssScore]],
+        packages: Mapping[UUID, FindingPackage],
     ) -> FindingCensusRow | None:
-        finding_id, repository_id, kind, title, _, advisory_id = finding
+        finding_id, repository_id, kind, title, _, advisory_id, *_ = finding
         occurrence = latest.get(finding_id)
         if as_of is not None and occurrence is None:
             return None  # never reported by then: the view a tally would count is absent
@@ -300,6 +312,7 @@ class FindingCensus:
             occurrence.cvss_score if occurrence is not None else None,
             reported=occurrence is not None,
             document="occurrence",
+            package=packages.get(finding_id),
         ).chosen
         advisory = advisory_id is not None
         severity = self._rating.effective_severity(
@@ -336,4 +349,16 @@ class FindingCensus:
                 if chosen is not None
                 else CvssSource.SCANNER
             ),
+            cvss_publisher=None if published is None or chosen is None else chosen.publisher,
         )
+
+
+def _packages_of(
+    uow: TraustUnitOfWork, cvss: AdvisoryCvssReader | None, findings: Sequence[CensusFinding]
+) -> dict[UUID, FindingPackage]:
+    """Each advisory finding's package, as the views' facts read it (`finding_packages`)."""
+    if cvss is None:
+        return {}
+    return cvss.packages.filed(
+        uow, {row[0]: (row[6], row[7]) for row in findings if row[5] is not None and row[6]}
+    )

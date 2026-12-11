@@ -1,4 +1,5 @@
-"""Which advisory source's CVSS a finding shows: independent sources first, 3.x before 4.0."""
+"""Which advisory source's CVSS a finding shows: a vendor's own score for the finding's own
+package first (D2), then independent sources first, 3.x before 4.0."""
 
 from __future__ import annotations
 
@@ -6,15 +7,19 @@ from collections.abc import Sequence
 from decimal import Decimal
 
 from traust_core.v1.models.cvss import (
+    CvssProductScope,
     CvssScore,
     CvssSource,
     CvssVersion,
     EffectiveCvss,
+    FindingPackage,
     distinct,
     score_of,
     severity_of,
 )
+from traust_core.v1.models.purl import PURL_ECOSYSTEMS, package_key
 from traust_core.v1.models.values import canonical_decimal
+from traust_core.v1.models.vocabulary import Ecosystem
 
 PRECEDENCE: tuple[CvssSource, ...] = (
     CvssSource.NIST,
@@ -27,14 +32,30 @@ PRECEDENCE: tuple[CvssSource, ...] = (
 RANKED_VERSIONS: tuple[CvssVersion, ...] = ("3.1", "3.0")
 # used only when no source has a 3.x score (owner, 2026-11-19, revising D2)
 FALLBACK_VERSION: CvssVersion = "4.0"
+# Distro packages carry the distribution as their purl namespace: their name alone can't tell
+# one distribution's package from another's (D33).
+_NAMESPACED = frozenset({Ecosystem.RPM, Ecosystem.DEB, Ecosystem.APK})
 
 
-def effective(scores: Sequence[CvssScore]) -> EffectiveCvss:
-    """The first source in PRECEDENCE with a 3.x score wins, its 3.1 before its 3.0, the
-    highest on a tie; with no 3.x score anywhere, its 4.0 score does. The highest-ranked 4.0
-    rides alongside either way."""
+def effective(scores: Sequence[CvssScore], package: FindingPackage | None = None) -> EffectiveCvss:
+    """A vendor's score scoped to a product that is the finding's `package` wins, the highest
+    when several match (3.x before 4.0). Otherwise, among the statements scoped to no product,
+    the first source in PRECEDENCE with a 3.x score wins, its 3.1 before its 3.0, the highest on
+    a tie; with no 3.x score anywhere, its 4.0 score does. A score scoped only to other products
+    is kept, never selected. The highest-ranked eligible 4.0 rides alongside either way."""
     kept = distinct(scores)
-    return EffectiveCvss(chosen=_chosen(kept), v4=_v4(kept), scores=tuple(sorted(kept, key=_rank)))
+    matching = [s for s in kept if s.product_scope is not None and covers(s.product_scope, package)]
+    eligible = [s for s in kept if s.product_scope is None] + matching
+    # NEED(cvss-platform): several matching products are told apart by the finding's platform
+    # (its image or product CPE) once Core records one; until then the highest matching score.
+    chosen = _highest(matching) or _chosen([s for s in kept if s.product_scope is None])
+    return EffectiveCvss(
+        chosen=chosen,
+        v4=_v4(eligible),
+        scores=tuple(sorted(kept, key=_rank)),
+        eligible=tuple(sorted(eligible, key=_rank)),
+        package=package,
+    )
 
 
 def selection(
@@ -44,6 +65,7 @@ def selection(
     *,
     reported: bool,
     document: str,
+    package: FindingPackage | None = None,
 ) -> EffectiveCvss:
     """`effective` over every authority's statement and the latest report's own: the scanner's
     only when it reported a score its vector computes. An unreported finding selects nothing."""
@@ -54,14 +76,50 @@ def selection(
         # the canonical form: SQLite reads 5.3 back as 5.3000000000
         stated = canonical_decimal(score)
         scanner = score_of(CvssSource.SCANNER, vector, document=document, stated=stated)
-    return effective([*authority, *([scanner] if scanner is not None else [])])
+    return effective([*authority, *([scanner] if scanner is not None else [])], package)
+
+
+def covers(scope: CvssProductScope, package: FindingPackage | None) -> bool:
+    """Whether a scored product is the finding's package (`matched`)."""
+    return bool(matched(scope, package))
+
+
+def matched(scope: CvssProductScope, package: FindingPackage | None) -> frozenset[str]:
+    """The scored products that are the finding's package: their own package URL, or one they
+    are a component of through their relationships, names it (`matched_purls`)."""
+    stating = matched_purls(scope, package)
+    return scope.scored_of(stating) if stating else frozenset()
+
+
+def matched_purls(scope: CvssProductScope, package: FindingPackage | None) -> dict[str, str]:
+    """Each product one of whose own package URLs is the finding's package URL identity (D33),
+    with the first of them that is: a purl type of the finding's ecosystem, its name (any
+    namespace that is part of it included) and, for a distro package, its distribution as the
+    namespace. Qualifiers are never matched. A CPE names a platform, so it never matches."""
+    if package is None:
+        return {}
+    distro = package.ecosystem in _NAMESPACED
+    if distro and package.distribution is None:
+        return {}
+    first: dict[str, str] = {}
+    for kind, ecosystem in PURL_ECOSYSTEMS.items():
+        if ecosystem is not package.ecosystem:
+            continue
+        for purl, product_id, text in scope.packages.get(
+            (kind, package_key(kind, package.name)), ()
+        ):
+            if not distro or purl.distribution == package.distribution:
+                first.setdefault(product_id, text)
+    return first
 
 
 def conflicting(scores: Sequence[CvssScore]) -> bool:
     """Whether two different authorities' scored statements of one 3.x version fall in
-    different bands; one source's differing statements (two CVEs) are no conflict."""
+    different bands; one source's differing statements (two CVEs, or one vendor's two
+    products) are no conflict, and two vendors are two authorities. `scores`: the statements
+    eligible for the finding (`EffectiveCvss.eligible`)."""
     said = {
-        (s.version, s.source, severity_of(s.vector))
+        (s.version, _authority(s), severity_of(s.vector))
         for s in scores
         if s.source is not CvssSource.SCANNER
         and s.version in RANKED_VERSIONS
@@ -72,6 +130,17 @@ def conflicting(scores: Sequence[CvssScore]) -> bool:
         for v, source, band in said
         for w, other, theirs in said
     )
+
+
+def _authority(score: CvssScore) -> tuple[CvssSource, str | None]:
+    return score.source, score.publisher.namespace if score.publisher is not None else None
+
+
+def _highest(scores: Sequence[CvssScore]) -> CvssScore | None:
+    for versions in (RANKED_VERSIONS, (FALLBACK_VERSION,)):
+        if tier := [s for s in scores if s.version in versions and s.score is not None]:
+            return max(tier, key=lambda s: (s.score, s.vector))
+    return None
 
 
 def _chosen(scores: Sequence[CvssScore]) -> CvssScore | None:

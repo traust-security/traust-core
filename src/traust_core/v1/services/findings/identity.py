@@ -18,6 +18,7 @@ from traust_core.v1.models.findings import (
     Label,
 )
 from traust_core.v1.models.integrity import Fingerprint, FingerprintInput, FingerprintLocation
+from traust_core.v1.models.purl import Purl
 from traust_core.v1.models.vocabulary import AliasMatchedBy
 
 ALGO_VERSION = "v3"
@@ -119,14 +120,34 @@ ALGO_LADDER: tuple[Rung, ...] = (
 )
 
 
-def _digest(repo: str | None, paths: list[str], cwe: str) -> str:
-    payload = "|".join([canon_repo(repo), ";".join(paths), cwe])
+def _digest(
+    repo: str | None,
+    paths: list[str],
+    cwe: str,
+    *,
+    fork: bool = False,
+    distribution: str | None = None,
+) -> str:
+    parts = [canon_repo(repo), ";".join(paths), cwe]
+    if distribution is not None:
+        # one distribution's package at a path is never another's; a finding naming no
+        # distribution keeps the identity it always had
+        parts.append(_distribution_part(distribution))
+    # a fork is never the import at its path; an import keeps the identity it always had
+    payload = "|".join([*parts, "fork"] if fork else parts)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _distribution_part(distribution: str) -> str:
+    """The distribution as one recipe part: a `|` in it (a decoded purl namespace may hold one)
+    is escaped, so it never reads as the next part, such as a fork's marker."""
+    return "distribution:" + distribution.replace("%", "%25").replace("|", "%7C")
 
 
 class IdentityPolicy:
     def match_key(self, finding: FingerprintInput, *, strict: bool = False) -> Fingerprint:
-        """The current recipe. strict refuses a finding with no usable location."""
+        """The current recipe; a distro package's adds its distribution and a fork's its
+        marker, each only when set. strict refuses a finding with no usable location."""
         paths = _paths_v3(finding)
         if strict and not paths:
             raise ValidationError(
@@ -135,12 +156,25 @@ class IdentityPolicy:
                 "artifact the finding concerns, or use a controlled pseudo-path from "
                 "traust-contracts enums/v1/repo-scope-path.json"
             )
-        return Fingerprint(ALGO_VERSION, _digest(finding.repo, paths, _cwe_v3(finding)))
+        digest = _digest(
+            finding.repo,
+            paths,
+            _cwe_v3(finding),
+            fork=finding.fork,
+            distribution=finding.distribution,
+        )
+        return Fingerprint(ALGO_VERSION, digest)
 
     def exposure_key(self, repo: str, key: ExposureKey) -> Fingerprint:
         """A dependency finding: the same advisory reaching the same package is one finding,
-        whatever the manifest or line it was seen at."""
-        payload = "|".join([canon_repo(repo), key.advisory, key.ecosystem, key.package])
+        whatever the manifest or line it was seen at; a fork of the package is another one, and
+        so is another distribution's package of the same name."""
+        parts = [canon_repo(repo), key.advisory, key.ecosystem, key.package]
+        if key.distribution is not None:
+            # a key naming no distribution keeps the identity it had before they were told apart
+            parts.append(_distribution_part(key.distribution))
+        # an import keeps the identity it had before forks were told apart
+        payload = "|".join([*parts, "fork"] if key.fork else parts)
         return Fingerprint(EXPOSURE_ALGO, hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
     def attribute(
@@ -161,11 +195,13 @@ class IdentityPolicy:
     ) -> list[IdentityMove]:
         """The rebaseline ladder: candidates whose fingerprint (`keys`) is a recorded finding's
         need no move; the rest are proposed by equal path set and primary CWE, then overlapping
-        paths (Jaccard >= 0.5), then title similarity (>= 0.6). Every proposal needs a person."""
+        paths (Jaccard >= 0.5), then title similarity (>= 0.6), a fork only ever as a fork.
+        Every proposal needs a person. A candidate is its label and identity (`move_key`):
+        rows sharing a label are each their own."""
         known = {(v.finding.fingerprint_algo, v.finding.fingerprint) for v in previous}
         reported = {(k.algo, k.value) for k in keys}
         open_ = {
-            c.label: (c, k)
+            move_key(c.label, k): (c, k)
             for c, k in zip(candidates, keys, strict=True)
             if (k.algo, k.value) not in known
         }
@@ -177,12 +213,12 @@ class IdentityPolicy:
         ]
         moves: list[IdentityMove] = []
 
-        def claim(view: FindingView, label: Label, tier: str, **scores: float) -> None:
-            candidate, key = open_.pop(label)
+        def claim(view: FindingView, which: MoveKey, tier: str, **scores: float) -> None:
+            candidate, key = open_.pop(which)
             moves.append(
                 IdentityMove(
                     finding_id=view.finding.id,  # type: ignore[arg-type]
-                    label=label,
+                    label=candidate.label,
                     fingerprint_algo=key.algo,
                     fingerprint=key.value,
                     matched_by=AliasMatchedBy(tier),
@@ -197,6 +233,7 @@ class IdentityPolicy:
                 for lb, (c, _) in open_.items()
                 if _candidate_paths(c) == _view_paths(view)
                 and _primary(c.cwes) == _primary(view.cwes)
+                and _kin(view, c)
             ]
             if len(same) == 1:
                 claim(view, same[0], "path_cwe")
@@ -204,18 +241,50 @@ class IdentityPolicy:
             scored = [
                 (lb, overlap, title_similarity(view.finding.title, c.title))
                 for lb, (c, _) in open_.items()
-                if (overlap := _jaccard(_view_paths(view), _candidate_paths(c))) >= 0.5
+                if _kin(view, c)
+                and (overlap := _jaccard(_view_paths(view), _candidate_paths(c))) >= 0.5
             ]
             if scored:
                 lb, overlap, sim = max(scored, key=lambda t: (t[1], t[2]))
                 claim(view, lb, "path_set", similarity=sim, path_overlap=overlap)
         for view in [v for v in olds if v.finding.id not in _moved(moves)]:
             scored = [
-                (lb, title_similarity(view.finding.title, c.title)) for lb, (c, _) in open_.items()
+                (lb, title_similarity(view.finding.title, c.title))
+                for lb, (c, _) in open_.items()
+                if _kin(view, c)
             ]
             if scored and (best := max(scored, key=lambda t: t[1]))[1] >= 0.6:
                 claim(view, best[0], "title", similarity=best[1])
         return moves
+
+
+MoveKey = tuple[Label, str, str]
+
+
+def move_key(label: Label, key: Fingerprint) -> MoveKey:
+    """Which candidate a move is for: its label and identity, since rows may share a label."""
+    return label, key.algo, key.value
+
+
+def moved(move: IdentityMove) -> MoveKey:
+    return move.label, move.fingerprint_algo, move.fingerprint
+
+
+def _kin(view: FindingView, candidate: FindingCandidate) -> bool:
+    """A fork's finding and an import's are never one moved identity, nor one distribution's
+    package and another's (D33): a move keeps the distribution its finding is scored by."""
+    if view.finding.fork != candidate.fork:
+        return False
+    theirs, ours = view.finding.distribution, _distribution(candidate)
+    return theirs is None or ours is None or theirs == ours
+
+
+def _distribution(candidate: FindingCandidate) -> str | None:
+    if candidate.exposure is not None:
+        return candidate.exposure.distribution
+    stated = candidate.package
+    purl = Purl.try_parse(stated.purl) if stated is not None and stated.purl else None
+    return purl.distribution if purl is not None else None
 
 
 def _view_paths(view: FindingView) -> frozenset[str]:

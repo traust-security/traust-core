@@ -50,20 +50,43 @@ class FingerprintInput(Model):
     cwe: str | None = None
     check_id: str | None = None
     locations: tuple[FingerprintLocation, ...] = ()
+    # the finding's dependency is a fork (`dependency.fork`), never an import of the package
+    fork: bool = False
+    # the distro package's distribution (`pkg:rpm/vendor-a/x`: `vendor-a`), only when one is set
+    distribution: str | None = None
 
     @classmethod
     def from_report(cls, finding: Mapping[str, Any], repo: str | None) -> FingerprintInput:
         def text(value: object) -> str | None:
             return value if isinstance(value, str) else None
 
+        dependency = finding.get("dependency")
         return cls(
+            distribution=_stated_distribution(dependency),
             repo=repo or "",
             cwes=tuple(c for c in finding.get("cwes") or () if isinstance(c, str)),
             cwe=text(finding.get("cwe")),
             check_id=text(finding.get("check_id")),
+            fork=isinstance(dependency, Mapping) and dependency.get("fork") is True,
             locations=tuple(
                 FingerprintLocation(path=text(loc.get("path")), resource=text(loc.get("resource")))
                 for loc in finding.get("locations") or ()
                 if isinstance(loc, Mapping)
             ),
         )
+
+
+def _stated_distribution(dependency: object) -> str | None:
+    """The distribution a dependency block's purl names for its module (`pkg:rpm/vendor-a/x`:
+    `vendor-a`), as intake keys a distro package's path finding; None for any other."""
+    from traust_core.v1.models.purl import Purl
+
+    if not isinstance(dependency, Mapping):
+        return None
+    stated, module, ecosystem = (dependency.get(k) for k in ("purl", "module", "ecosystem"))
+    purl = Purl.try_parse(stated) if isinstance(stated, str) else None
+    if purl is None or purl.ecosystem is None or not isinstance(module, str):
+        return None
+    if ecosystem not in (None, purl.ecosystem.value) or not purl.names(module):
+        return None
+    return purl.distribution

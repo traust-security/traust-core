@@ -108,6 +108,7 @@ class SqlTraustUnitOfWork(SqlTablesUnitOfWork):
         self.decision_approvers = findings.SqlDecisionApproverRepository(conn, tables)
         self.decision_divergences = findings.SqlDecisionDivergenceRepository(conn, tables)
         self.review_items = findings.SqlReviewItemRepository(conn, tables)
+        self.review_item_rows = findings.SqlReviewItemRowRepository(conn, tables)
         self.run_batches = traust_ops.SqlRunBatchRepository(conn, tables)
         self.run_orders = traust_ops.SqlRunOrderRepository(conn, tables)
         self.order_reads = OrderReads(conn, tables)

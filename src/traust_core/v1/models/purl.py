@@ -6,7 +6,7 @@ validate extra constraints (such as mandatory `@version` on component audit targ
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from packageurl import PackageURL
 
@@ -38,6 +38,16 @@ _INFORMATIONAL_QUALIFIERS = frozenset(
 )
 # Distro PURLs carry the vendor as namespace (`pkg:deb/debian/openssl`); the package is `name`.
 _VENDOR_NAMESPACE = frozenset({Ecosystem.RPM, Ecosystem.DEB, Ecosystem.APK})
+# The types whose names compare case-insensitively: packageurl spells these in lower case,
+# GitHub's owner and repository names ignore case, and NuGet resolves ids without regard to
+# case. Every other type (maven) keeps its case.
+_CASE_INSENSITIVE = frozenset({"github", "githubactions", "npm", "pypi", "oci", "apk", "nuget"})
+
+
+def package_key(purl_type: str, name: str) -> str:
+    """A package name as names of its purl type compare: casefolded only for a type that is
+    case-insensitive."""
+    return name.casefold() if purl_type.lower() in _CASE_INSENSITIVE else name
 
 
 def canonical_package_id(purl_type: str, namespace: str | None, name: str) -> str:
@@ -73,6 +83,37 @@ class Purl:
     @property
     def package_id(self) -> str:
         return canonical_package_id(self.type, self.namespace, self.name)
+
+    def names(self, name: str) -> bool:
+        """Whether `name`, a package's canonical name, is this purl's package."""
+        return package_key(self.type, self.package_id) == package_key(self.type, name)
+
+    @property
+    def distribution(self) -> str | None:
+        """The distribution a distro package URL names, its namespace (`pkg:rpm/vendor-a/x`),
+        which the package's name leaves out; None for every other type, whose namespace is part
+        of the name (a Maven group, an npm scope). Lower case: the PURL spec makes the rpm, deb
+        and apk vendor namespace case-insensitive."""
+        if self.ecosystem not in _VENDOR_NAMESPACE or self.namespace is None:
+            return None
+        return self.namespace.lower()
+
+    @property
+    def versionless(self) -> str:
+        """`canonical` without the version: the package across every version of it."""
+        return replace(self, version=None).spelled
+
+    @property
+    def spelled(self) -> str:
+        """The package URL these parts spell, identity qualifiers included."""
+        return PackageURL(
+            type=self.type,
+            namespace=self.namespace,
+            name=self.name,
+            version=self.version,
+            qualifiers=dict(self.qualifiers) or None,
+            subpath=self.subpath,
+        ).to_string()
 
     @classmethod
     def parse(cls, raw: str) -> Purl:

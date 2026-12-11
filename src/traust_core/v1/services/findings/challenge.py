@@ -26,7 +26,13 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from traust_core.v1.errors import IntegrityError, ValidationError
-from traust_core.v1.models.cvss import challenge_severity_of, cvss_challenge_score
+from traust_core.v1.models.cvss import (
+    CvssScore,
+    CvssSource,
+    challenge_severity_of,
+    cvss_challenge_score,
+    severity_of,
+)
 from traust_core.v1.models.findings import (
     REAPPLIER,
     Decision,
@@ -65,6 +71,7 @@ ENVIRONMENTAL: Basis = "environmental"
 CORRECTED_BASE: Basis = "corrected_base"
 APPLIED: Status = "applied"
 AWAITING_SIGNOFF: Status = "awaiting_signoff"
+AWAITING_BASE: Status = "awaiting_base"
 
 
 class Evidence(Protocol):
@@ -94,7 +101,7 @@ class ChallengedVector(Protocol):
 
 
 Basis = Literal["environmental", "corrected_base"]
-Status = Literal["applied", "awaiting_signoff"]
+Status = Literal["applied", "awaiting_signoff", "awaiting_base"]
 
 
 class ChallengeRefused(ValidationError):
@@ -335,6 +342,16 @@ def diverged(
     return tuple(found)
 
 
+def published_base(chosen: CvssScore | None, reported: str | None) -> str | None:
+    """The published Base vector a challenge is over: the selected authority's, else the
+    report's own copy when the calculator reads it; None when no eligible Base remains."""
+    if chosen is not None and chosen.source is not CvssSource.SCANNER:
+        return chosen.vector
+    if reported is None or severity_of(reported) is None or Vector.parse(reported) is None:
+        return None
+    return reported
+
+
 def same_base(vector: str, base: str) -> bool:
     old, new = Vector.parse(vector), Vector.parse(base)
     if old is None or new is None or old.prefix != new.prefix:
@@ -373,7 +390,9 @@ def resolve(
     scored by the calculator (D9); applied when it doesn't lower the published band or a
     person countersigned this vector (D17). It stays in force on another commit (owner,
     2026-12-03, option A): commit binding is checked only when a re-application is recorded
-    (`state_history.reapply`), so every read of the same records rates the same way."""
+    (`state_history.reapply`), so every read of the same records rates the same way. With no
+    published Base at all, an Environmental challenge stays recorded but waits for one
+    (`awaiting_base`); when one returns it is re-applied and its direction checked again."""
     vector, lost = challenge.vector, list(dropped)
     if advisory and base_vector is not None and not same_base(vector, base_vector):
         vector, structural = reapply(vector, base_vector)
@@ -382,12 +401,13 @@ def resolve(
     if rated is None:
         return None
     lowers = published is not None and _RANK[rated] < _RANK[published]
+    status = AWAITING_SIGNOFF if lowers and vector not in challenge.countersigned else APPLIED
     return ChallengeState(
         vector=vector,
         score=score(vector),
         severity=rated,
         basis=ENVIRONMENTAL if advisory else CORRECTED_BASE,
-        status=AWAITING_SIGNOFF if lowers and vector not in challenge.countersigned else APPLIED,
+        status=AWAITING_BASE if advisory and base_vector is None else status,
         decision_id=challenge.decision_id,
         dropped=tuple(lost),
     )

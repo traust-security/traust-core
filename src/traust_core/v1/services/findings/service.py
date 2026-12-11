@@ -31,9 +31,8 @@ from traust_core.v1.models.artifacts import (
     VulnFindingsArtifact,
 )
 from traust_core.v1.models.assessment import (
-    REBASELINED_KINDS,
-    RECORDED_SCHEMAS,
     REPORTED_FINDINGS,
+    Assessment,
     AssessmentKind,
 )
 from traust_core.v1.models.common import (
@@ -43,6 +42,7 @@ from traust_core.v1.models.common import (
     TimeBucket,
     TimeWindow,
 )
+from traust_core.v1.models.cvss import CvssScore, FindingPackage
 from traust_core.v1.models.finding_claims import FindingClaim
 from traust_core.v1.models.findings import (
     Decision,
@@ -68,6 +68,7 @@ from traust_core.v1.models.findings import (
     OccurrenceClaim,
     OccurrenceClaimReport,
     ReviewItem,
+    ReviewItemRow,
     SortDirection,
     SurfaceCoverage,
     VerifiedFixMtta,
@@ -79,6 +80,7 @@ from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import FingerprintInput
 from traust_core.v1.models.inventory import default_line, ref_line
 from traust_core.v1.models.vocabulary import (
+    AliasMatchedBy,
     DecisionReason,
     DispositionResolution,
     ReviewItemStatus,
@@ -103,8 +105,8 @@ from traust_core.v1.services.findings.census import (
 )
 from traust_core.v1.services.findings.claims import FindingClaims, retained_claim_artifact
 from traust_core.v1.services.findings.decisions import FindingDecisions
-from traust_core.v1.services.findings.exposures import with_exposures
-from traust_core.v1.services.findings.facts import FindingFacts
+from traust_core.v1.services.findings.exposures import hold_links, with_exposures
+from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
 from traust_core.v1.services.findings.identity import primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
@@ -306,6 +308,8 @@ class FindingService:
             PublishSpecs(*(PublishSpec(artifact) for artifact in types)), objects, uow
         )
         self.intake = intake
+        # a report's rows a pending rebaseline review holds bind no finding by a fallback
+        intake.held_rows = self._held_rows
         self.decisions = decisions
         self.review = review
         self.precedents = precedents
@@ -414,7 +418,7 @@ class FindingService:
         for assessment, artifact in self._reports.held(assessments):
             try:
                 report = self._reports.read(artifact)
-                rows = self.intake.row_findings(assessment, report)
+                rows = self.intake.row_findings(assessment, report, advisories=self._advisories)
             except (ConflictError, IntegrityError):
                 # the stored report contradicts what intake admitted: someone must act
                 log.error(
@@ -515,11 +519,12 @@ class FindingService:
 
     def hold_moves(
         self, repository_id: UUID, candidates: Sequence[FindingCandidate]
-    ) -> list[IdentityMove]:
+    ) -> list[tuple[IdentityMove, UUID]]:
         """A re-audit's candidates that report a recorded finding under another identity by
-        location (a title alone is too loose to hold one back), each with a pending
-        `rebaseline_mapping` review on that finding; the recorder admits only the others, so
-        a re-audit never opens a duplicate. Inside the caller's transaction."""
+        location (a title alone is too loose to hold one back), each with the pending
+        `rebaseline_mapping` review on that finding that holds it; the recorder admits only
+        the others, so a re-audit never opens a duplicate, and records each held row with its
+        review. Inside the caller's transaction."""
         held = [
             m
             for m in self.intake.moves(
@@ -528,9 +533,20 @@ class FindingService:
             if m.matched_by in _HELD_TIERS
         ]
         with self._uow as uow:
-            for move in held:
-                request(uow, move.finding_id, REBASELINE_MAPPING)
-        return held
+            reviews = [request(uow, move.finding_id, REBASELINE_MAPPING) for move in held]
+        return [(move, item.id) for move, item in zip(held, reviews, strict=True) if item.id]
+
+    def hold_settlement(self, review_item_id: UUID) -> None:
+        """In the caller's transaction, before an answer to a held move's review locks its
+        finding, settlement's lock (`hold_links`), as recordings take it before theirs; any
+        other review takes none."""
+        with self._uow.write() as uow:
+            try:
+                reason = uow.review_items.get(review_item_id).reason
+            except NotFoundError:
+                return  # the answer refuses an unknown review itself, as it always has
+            if reason == REBASELINE_MAPPING:
+                hold_links(uow, self._advisories)
 
     def settle_move(self, review_item_id: UUID) -> IntakeResult:
         """After a person answers a held move's `rebaseline_mapping` review, in one transaction
@@ -539,6 +555,9 @@ class FindingService:
         follow); rejected, each held candidate is admitted as the finding it is. Settling again
         admits nothing more."""
         with self._uow.write() as uow:
+            # no recording admits the finding at its old identity between what this reads of
+            # the audits and its moves (recordings take the same lock; SQLite has one writer)
+            hold_links(uow, self._advisories)
             item = uow.review_items.get(review_item_id)
             if item.reason != REBASELINE_MAPPING:
                 raise ValidationError(f"review item {review_item_id} is not a rebaseline review")
@@ -551,58 +570,114 @@ class FindingService:
                 raise ConflictError(f"review item {review_item_id} is still pending")
             held = self._held(item)
             accepted = item.status == ReviewItemStatus.ACCEPTED
-            if held and accepted:
-                self.intake.rebaseline([held[-1][2]], review_item_id)
-            findings: dict[Label, UUID] = {}
-            created: list[UUID] = []
-            for assessment_id, candidate, _ in held:
+            # each audit's held rows settle in one intake, in row order, as recording admits
+            # rows: candidates of one finding share what each row states (its score)
+            by_audit: dict[UUID, list[tuple[FindingCandidate, IdentityMove]]] = {}
+            for assessment_id, candidate, move in held:
                 if accepted:
                     candidate = candidate.model_copy(update={"finding_id": item.finding_id})
-                taken = self.intake.accept(assessment_id, [candidate])
+                by_audit.setdefault(assessment_id, []).append((candidate, move))
+            findings: dict[Label, UUID] = {}
+            created: list[UUID] = []
+            # audit by audit in assessment order (`_held`): accepted, the finding takes each
+            # audit's identity (back onto one it left too; a step onto the one it holds moves
+            # none), then that audit's rows are admitted, after its move and before the next
+            # (on SQLite, past the move's millisecond): a move applies to a report that admitted
+            # the finding after it, so each audit reads its own step and the finding ends on
+            # the newest
+            # the link the finding had on its path before any step (a provenance match, say): a
+            # step leaving an exposure for a path identity takes it back
+            before = self.intake.get(item.finding_id)
+            path_link = (before.advisory_id, before.advisory_match)
+            for assessment_id, rows in by_audit.items():
+                if accepted:
+                    for move in dict.fromkeys(m for _, m in rows):
+                        self.intake.rebaseline(
+                            [move], review_item_id, assessment_id=assessment_id, path_link=path_link
+                        )
+                    hold_links(uow, self._advisories)
+                taken = self.intake.accept(assessment_id, [c for c, _ in rows])
                 findings |= taken.findings
                 created += taken.created
             uow.commit()
         return IntakeResult(findings=findings, created=tuple(dict.fromkeys(created)))
 
-    def _held(self, item: ReviewItem) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
-        """Every candidate still held under this review, oldest audit first. Holding opens the
-        review before it records its audit, so only audits recorded since the review opened
-        can hold under it; an audit that already reports the finding holds nothing."""
-        repository_id = self.intake.get(item.finding_id).repository_id
-        assert item.created_at is not None
+    def hold_rows(self, artifact_id: UUID, held: Sequence[tuple[UUID, int]]) -> None:
+        """In the caller's transaction, record each report row a re-audit holds (its review,
+        its position in the report artifact's `findings`; contracts `review_item_row`): a row
+        is held exactly when one is recorded."""
         with self._uow as uow:
+            for review_item_id, ordinal in held:
+                uow.review_item_rows.hold(
+                    ReviewItemRow(
+                        review_item_id=review_item_id, artifact_id=artifact_id, ordinal=ordinal
+                    )
+                )
+
+    def _held_rows(self, assessment: Assessment) -> set[int]:
+        """The rows of an assessment held for a rebaseline review still pending (their positions
+        in its report's `findings`): a row is held exactly when its hold is recorded, never one
+        an older Core admitted while a review was open."""
+        assert assessment.id is not None
+        artifacts = [a.id for a in self._log.list_artifacts(assessment.id) if a.id]
+        with self._uow as uow:
+            holds = uow.review_item_rows.list_for_artifacts(artifacts) if artifacts else []
+            pending = {
+                r
+                for r in {h.review_item_id for h in holds}
+                if uow.review_items.get(r).status == ReviewItemStatus.PENDING
+            }
+        return {h.ordinal for h in holds if h.review_item_id in pending}
+
+    def _held(self, item: ReviewItem) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
+        """Every row held under this review (its recorded holds), oldest audit first, in row
+        order, with the move it proposes: the row's own identity, read by the store as of its
+        audit (`with_exposures(as_of=...)`), never by links a feed added since. An audit that
+        already reports the finding holds nothing, and a row its audit admitted since (settled:
+        its identity names a finding there) is held no more."""
+        repository_id = self.intake.get(item.finding_id).repository_id
+        assert item.id is not None
+        with self._uow as uow:
+            holds = uow.review_item_rows.list_for_review(item.id)
             reported = {o.assessment_id for o in uow.occurrences.list_for_finding(item.finding_id)}
-        refs = [r.id for r in self._inventory.list_refs(repository_id) if r.id]
-        audits = [
-            a
-            for a in self._log.list_of(None, refs)
-            if a.kind in REBASELINED_KINDS
-            and a.created_at is not None
-            and a.created_at >= item.created_at
-            and a.id not in reported
-        ]
-        if not audits:
-            return []
-        schemas = {RECORDED_SCHEMAS[AssessmentKind(a.kind)] for a in audits}
-        previous = self.all(FindingFilter(repository_id=repository_id))
-        held = []
-        for assessment, artifact in sorted(
-            self._log.documents(audits, schemas),
-            key=lambda pair: (pair[0].created_at, pair[0].occurred_at),
-        ):
+        ordinals: dict[UUID, set[int]] = {}
+        for hold in holds:
+            ordinals.setdefault(hold.artifact_id, set()).add(hold.ordinal)
+        documents = []
+        for artifact in self._log.list_artifacts_by_ids(list(ordinals)):
+            assert artifact.id is not None
+            assessment = self._log.get(artifact.assessment_id)
+            if assessment.id not in reported:
+                documents.append((assessment, artifact))
+        held: list[tuple[UUID, FindingCandidate, IdentityMove]] = []
+        # assessment order, as the moves are read back (contracts 0013: created_at, id)
+        for assessment, artifact in sorted(documents, key=lambda d: (d[0].created_at, d[0].id)):
+            assert assessment.id is not None and artifact.id is not None
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
-            candidates = with_exposures(
-                doc,
-                REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id),
-                self._advisories,
-            )
-            by_label = {c.label: c for c in candidates}
-            assert assessment.id is not None
-            held += [
-                (assessment.id, by_label[m.label], m)
-                for m in self.intake.moves(previous, candidates)
-                if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
-            ]
+            stated = REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id)
+            candidates = with_exposures(doc, stated, self._advisories, as_of=assessment.created_at)
+            keys = self.intake.identities(candidates)
+            with self._uow as uow:  # what its audit already admitted (a settled row)
+                admitted = {
+                    (f.fingerprint_algo, f.fingerprint)
+                    for f in uow.findings.list_by_ids(
+                        [o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)]
+                    )
+                }
+            for n in sorted(ordinals[artifact.id]):
+                candidate, (_, algo, fingerprint) = candidates[n], keys[n]
+                if (algo, fingerprint) in admitted:
+                    continue  # settled already: its identity names a finding its audit admitted
+                exposure = candidate.exposure
+                move = IdentityMove(
+                    finding_id=item.finding_id,
+                    label=candidate.label,
+                    fingerprint_algo=algo,
+                    fingerprint=fingerprint,
+                    matched_by=AliasMatchedBy("path_set"),
+                    advisory_id=exposure.advisory_id if exposure is not None else None,
+                )
+                held.append((assessment.id, candidate, move))
         return held
 
     def moves(
@@ -637,6 +712,19 @@ class FindingService:
         """Where these occurrences were reported, by occurrence, path and line."""
         with self._uow as uow:
             return uow.locations.list_for_occurrences(occurrence_ids, read_budget=read_budget)
+
+    def packages(self, findings: Sequence[Finding]) -> dict[UUID, FindingPackage]:
+        """The package each finding is filed against, which a vendor's CVSS scope matches."""
+        with self._uow as uow:
+            return finding_packages(uow, self._views.cvss, findings)
+
+    def authority(self, advisory_ids: Collection[UUID]) -> Mapping[UUID, Sequence[CvssScore]]:
+        """Every authority's statements for these advisories, as the views' stored build has
+        them: a vendor score's whole product scope, which a view shows only as matched."""
+        if self._views.cvss is None or not advisory_ids:
+            return {}
+        with self._uow as uow:
+            return self._views.cvss.read(uow, set(advisory_ids)).scores
 
     def rule_hits(self) -> list[Occurrence]:
         """Every occurrence a scanner rule reported."""

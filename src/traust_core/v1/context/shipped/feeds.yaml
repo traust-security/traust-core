@@ -167,6 +167,7 @@ sources:
       ident: CVE-2021-44228
     consumers:
       - traust impact document (traust-core ExposureService.source_document)
+      - traust-core ExposureService.refresh_documents (vendor CVSS per product, per CVE)
       - harnessing/4-triage/triage
     license:
       id: CC-BY-4.0

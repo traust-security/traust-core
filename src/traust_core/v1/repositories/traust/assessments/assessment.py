@@ -107,6 +107,15 @@ class AssessmentRepository(RecordRepository[Assessment], Protocol):
         read_budget: RecordBudget | None = None,
     ) -> list[Assessment]: ...
     def list_for_run_order(self, run_order_id: UUID) -> list[Assessment]: ...
+    def clock_past_recordings(self) -> bool:
+        """Whether the database clock has passed the newest recorded assessment: SQLite's is
+        millisecond-grained, and either may be set back."""
+        ...
+
+    def any_since(self, at: datetime) -> bool:
+        """Whether any assessment is dated at or after `at`."""
+        ...
+
     def list_by_ids(
         self, assessment_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
     ) -> list[Assessment]: ...
@@ -341,6 +350,21 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         return self._many(
             f"list for order {run_order_id}", self.table.c.run_order_id == run_order_id
         )
+
+    def any_since(self, at: datetime) -> bool:
+        stmt = sa.select(sa.literal(1)).where(self.table.c.created_at >= at).limit(1)
+        return self._execute("assessment since", stmt).first() is not None
+
+    def clock_past_recordings(self) -> bool:
+        if self._connection.dialect.name == "postgresql":
+            past = (
+                "SELECT coalesce(max(created_at) < clock_timestamp(), true) FROM traust.assessment"
+            )
+            return bool(self._execute("clock past recordings", past).scalar())
+        newest = "SELECT max(created_at) FROM assessment"
+        latest = self._execute("newest recording", newest).scalar()
+        now = self._execute("now", "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").scalar()
+        return latest is None or str(latest) < str(now)
 
     def list_by_ids(
         self, assessment_ids: Collection[UUID], *, read_budget: RecordBudget | None = None

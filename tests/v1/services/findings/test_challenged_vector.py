@@ -53,6 +53,7 @@ from traust_core.v1.models.vocabulary import (
 )
 from traust_core.v1.repositories import InMemoryObjectStore, ObjectKey
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services.exposure import StoredPackages
 from traust_core.v1.services.findings import challenge as challenged
 from traust_core.v1.services.findings import state_history
 from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy, finding_cvss
@@ -239,7 +240,7 @@ def test_a_raise_applies_at_once() -> None:
 
 
 def test_the_authoritys_base_score_stays_visible_beside_an_applied_challenge() -> None:
-    picked = NS(scores=(authority(),), chosen=authority())
+    picked = NS(scores=(authority(),), chosen=authority(), eligible=(authority(),), package=None)
     label = RATING.severity_label(occurrence(), folded(LOCAL, LOCAL), authority())
     state = RATING.challenge_state(occurrence(), folded(LOCAL, LOCAL), authority())
     cvss = finding_cvss(occurrence(), label, picked, state)  # type: ignore[arg-type]
@@ -535,7 +536,10 @@ def test_restamp_records_a_reapplication_with_its_dropped_metrics(engine: Engine
         seed.occurrence(finding, later, cvss_vector=NVD)
         uow.commit()
 
-    reader = NS(read=lambda uow, ids: NS(scores={advisory.id: (authority(NEW_BASE),)}))
+    reader = NS(
+        packages=StoredPackages(),
+        read=lambda uow, ids: NS(scores={advisory.id: (authority(NEW_BASE),)}),
+    )
     with SqlTraustUnitOfWork(engine) as uow:
         state_history.restamp(uow, RATING, finding.id, reader)  # type: ignore[arg-type]
         uow.commit()
@@ -624,7 +628,7 @@ def test_the_counted_score_is_ratings_and_the_view_reads_it() -> None:
     assert RatingPolicy.counted_score(occurrence(), authority(), applied) == Decimal("8.4")
     assert RatingPolicy.counted_score(occurrence(), authority(), waiting) == Decimal("9.8")
     label = RATING.severity_label(occurrence(), folded(LOCAL, LOCAL), authority())
-    picked = NS(scores=(authority(),), chosen=authority())
+    picked = NS(scores=(authority(),), chosen=authority(), eligible=(authority(),), package=None)
     cvss = finding_cvss(occurrence(), label, picked, applied)  # type: ignore[arg-type]
     assert cvss is not None and cvss.effective_score == Decimal("8.4")
 
@@ -782,7 +786,10 @@ def test_a_reapplication_is_appended_to_the_ledger(engine: Engine) -> None:
         seed.occurrence(finding, first, cvss_vector=NVD)
         seed.decision(finding, assessment_id=first.id, challenged_cvss_vector=LOCAL, actor=None)
         uow.commit()
-    reader = NS(read=lambda uow, ids: NS(scores={advisory.id: (authority(NEW_BASE),)}))
+    reader = NS(
+        packages=StoredPackages(),
+        read=lambda uow, ids: NS(scores={advisory.id: (authority(NEW_BASE),)}),
+    )
     with SqlTraustUnitOfWork(engine) as uow:  # the restamp batches run once this commits
         intake = FindingIntake(
             uow,
@@ -791,6 +798,7 @@ def test_a_reapplication_is_appended_to_the_ledger(engine: Engine) -> None:
             rating=RATING,
             cvss=reader,  # type: ignore[arg-type]
             ledger=lambda batch: LedgerService(batch, LedgerConfig()),
+            packages=StoredPackages(),
         )
         intake.restamp_advisories({advisory.id})
         uow.commit()
@@ -861,7 +869,10 @@ def _moved(
 
 
 def reader_of(advisory: Any, vector: str) -> Any:
-    return NS(read=lambda uow, ids: NS(scores={advisory.id: (authority(vector),)}))
+    return NS(
+        packages=StoredPackages(),
+        read=lambda uow, ids: NS(scores={advisory.id: (authority(vector),)}),
+    )
 
 
 def test_a_commit_move_with_the_base_unchanged_keeps_the_challenge_in_force(
@@ -945,6 +956,7 @@ def test_a_reapplication_whose_proof_fails_is_never_committed(engine: Engine) ->
             rating=RATING,
             cvss=reader_of(advisory, NEW_BASE),
             ledger=Refusing,  # type: ignore[arg-type]
+            packages=StoredPackages(),
         )
         intake.restamp_advisories({advisory.id})
         with pytest.raises(IntegrityError):

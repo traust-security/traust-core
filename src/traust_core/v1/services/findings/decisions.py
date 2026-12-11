@@ -567,6 +567,7 @@ class FindingDecisions:
             items=tuple(
                 TriageItem(
                     finding=findings[o.finding_id],
+                    fork=findings[o.finding_id].fork,
                     occurrence=o,
                     locations=tuple(where[o.id]),
                     precedents=tuple(precedents.get(o.finding_id, ())),
@@ -603,9 +604,7 @@ class FindingDecisions:
                 anyones = True
                 continue
             try:
-                rows = self._intake.row_candidates(
-                    assessment, doc, artifact_id=artifact.id, advisories=self._advisories
-                )
+                rows = self._intake.row_candidates(assessment, doc, advisories=self._advisories)
             except UnboundRowError as error:
                 self._degraded(assessment, artifact, error, "can't be bound to its findings")
                 anyones = True

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
+from pydantic import JsonValue
 from pydantic import ValidationError as PydanticValidationError
 from referencing import Registry, Resource
 
@@ -17,10 +19,14 @@ from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.cvss import (
     AdvisoryCvss,
+    CvssMatchedScope,
+    CvssProduct,
+    CvssProductScope,
     CvssPublisher,
     CvssScore,
     CvssSource,
     CvssStatement,
+    FindingPackage,
     SelectedCvss,
     csaf_scores,
     cve_list_scores,
@@ -28,11 +34,12 @@ from traust_core.v1.models.cvss import (
     distinct,
     nvd_scores,
     osv_scores,
+    record_ids,
     rh_cve_scores,
     score_of,
 )
 from traust_core.v1.services.exposure import stored_build
-from traust_core.v1.services.findings.cvss import effective
+from traust_core.v1.services.findings.cvss import covers, effective
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "dependencies" / "cvss"
 V31 = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"  # 8.1
@@ -59,6 +66,11 @@ def parse_osv(doc: Any) -> tuple[CvssScore, ...]:
     return osv_scores(json.dumps(doc).encode())
 
 
+# a fictional vendor, as its feed declares it (`feeds.yaml` `publisher`)
+VENDOR = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
+EXAMPLE_VEX = "csaf-example-vendor-CVE-2099-0101.json"
+
+
 def parse_rh_cve(doc: Any) -> tuple[CvssScore, ...]:
     return rh_cve_scores(json.dumps(doc).encode(), publisher=VENDOR)
 
@@ -68,7 +80,7 @@ def parse_cve_list(doc: Any) -> tuple[CvssScore, ...]:
 
 
 def parse_csaf(doc: Any, cve_id: str) -> tuple[CvssScore, ...]:
-    return csaf_scores(json.dumps(doc).encode(), cve_id, publisher=VENDOR)
+    return csaf_scores(json.dumps(doc).encode(), cve_id)
 
 
 def _by(scores: tuple[CvssScore, ...]) -> set[tuple[str, str, Decimal | None]]:
@@ -168,19 +180,283 @@ def test_a_cve_list_block_and_its_version_must_agree() -> None:
     assert parse_cve_list(_cve_list(**stated_wrong)) == ()
 
 
-def test_a_vendors_two_documents_are_its_statements_named_by_its_declared_publisher() -> None:
-    cve_wide = parse_rh_cve(_doc("rhcve-CVE-2021-44228.json"))
-    vex = parse_csaf(_doc("csaf-cve-2021-44228.json"), "CVE-2021-44228")
-    assert _by(cve_wide) == _by(vex) == {("vendor", "3.1", Decimal("9.8"))}
-    assert {(s.publisher, s.scored_by) for s in (*cve_wide, *vex)} == {(VENDOR, VENDOR.name)}
-    assert parse_csaf(_doc("csaf-cve-2021-44228.json"), "CVE-2099-0001") == ()
+def test_a_vendor_cve_record_is_the_vendor_source_named_by_its_feeds_publisher() -> None:
+    (score,) = parse_rh_cve(_doc("rhcve-CVE-2021-44228.json"))
+    assert (score.source, score.version, score.score) == (CvssSource.VENDOR, "3.1", Decimal("9.8"))
+    assert (score.publisher, score.scored_by, score.product_scope) == (VENDOR, VENDOR.name, None)
+
+
+def test_a_vendor_cve_record_whose_feed_declares_no_publisher_is_refused() -> None:
+    raw = _raw("rhcve-CVE-2021-44228.json")
+    with pytest.raises(ValidationError, match="declares no publisher"):
+        rh_cve_scores(raw)
+    assert rh_cve_scores(json.dumps({"name": "CVE-2099-1"}).encode()) == ()  # nothing to name
+
+
+def test_a_vex_documents_scores_keep_their_publisher_and_products() -> None:
+    scores = csaf_scores(_raw(EXAMPLE_VEX), "CVE-2099-0101")
+    by_score = {s.score: s for s in scores}
+    assert set(by_score) == {Decimal("9.8"), Decimal("4.7"), Decimal("4.4")}
+    publisher = CvssPublisher(name="Example Vendor PSIRT", namespace="https://vendor.example")
+    assert {(s.source, s.publisher, s.document) for s in scores} == {
+        (CvssSource.VENDOR, publisher, "csaf:CVE-2099-0101")
+    }
+    scope = by_score[Decimal("9.8")].product_scope
+    assert scope is not None and scope.scored == ("EXP-1:example-widget",)
+    # the scored relationship, and both of its ends with their identifiers
+    assert scope.products["example-widget"].purl == "pkg:npm/example-widget"
+    assert scope.products["EXP-1"].cpe == "cpe:/o:example:platform:1"
+    link = scope.products["EXP-1:example-widget"].relationship
+    assert link is not None
+    assert (link.category, link.product_reference, link.relates_to_product_reference) == (
+        "default_component_of",
+        "example-widget",
+        "EXP-1",
+    )
+    assert set(scope.products) == {"EXP-1:example-widget", "example-widget", "EXP-1"}
+    assert csaf_scores(_raw(EXAMPLE_VEX), "CVE-2099-0001") == ()
+
+
+def test_a_vex_documents_two_scores_of_one_vector_for_two_products_are_both_kept() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    first, second = doc["vulnerabilities"][0]["scores"][:2]
+    second["cvss_v3"] = first["cvss_v3"]
+    scores = parse_csaf(doc, "CVE-2099-0101")
+    assert len([s for s in scores if s.score == Decimal("9.8")]) == 2  # one per product scope
+
+
+@pytest.mark.parametrize(
+    ("edit", "match"),
+    [
+        (lambda d: d["document"].pop("publisher"), "names no publisher"),
+        (lambda d: d["document"]["publisher"].update(namespace="vendor"), "publisher is malformed"),
+        (
+            lambda d: d["vulnerabilities"][0]["scores"][0].update(products=["EXP-9:missing"]),
+            "isn't in its product tree",
+        ),
+        (
+            lambda d: d["product_tree"]["relationships"][0].update(
+                product_reference="EXP-1:example-widget"
+            ),
+            "reaches itself",
+        ),
+        (
+            lambda d: d["product_tree"]["branches"][0]["branches"][1]["product"][
+                "product_identification_helper"
+            ].update(purl="pkg:npm/example widget"),
+            "cvss_purl is malformed",
+        ),
+        (
+            lambda d: d["product_tree"]["branches"][0]["branches"][0]["branches"][0]["product"][
+                "product_identification_helper"
+            ].update(cpe="cpe:not a cpe"),
+            "cvss_cpe is malformed",
+        ),
+    ],
+)
+def test_a_vex_document_csaf_would_refuse_scores_nothing(edit: Any, match: str) -> None:
+    doc = _doc(EXAMPLE_VEX)
+    edit(doc)
+    with pytest.raises(ValidationError, match=match):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_product_defined_twice_keeps_what_its_definitions_agree_on(reverse: bool) -> None:
+    """CSAF forbids it, but vendor documents define one id twice (a module build per stream):
+    the common identity stands, whatever the definitions' order."""
+    doc = _doc(EXAMPLE_VEX)
+    twins = [
+        {
+            "product_id": "example-widget",
+            "name": "example-widget, one stream",
+            "product_identification_helper": {
+                "purl": f"pkg:npm/example-widget@1.0.0?arch=src&stream={stream}"
+            },
+        }
+        for stream in ("1", "2")
+    ]
+    doc["product_tree"]["full_product_names"] = list(reversed(twins)) if reverse else twins
+    widget = doc["product_tree"]["branches"][0]["branches"][1]["product"]
+    widget["product_identification_helper"]["purl"] = "pkg:npm/example-widget@1.0.0?arch=src"
+    scope = next(
+        s.product_scope for s in parse_csaf(doc, "CVE-2099-0101") if s.score == Decimal("9.8")
+    )
+    assert scope is not None
+    assert scope.products["example-widget"].purl == "pkg:npm/example-widget@1.0.0?arch=src"
+
+
+def test_definitions_naming_two_packages_under_one_id_name_neither() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"]["full_product_names"] = [
+        {"product_id": "example-widget", "product_identification_helper": {"purl": "pkg:npm/x"}}
+    ]
+    scope = next(
+        s.product_scope for s in parse_csaf(doc, "CVE-2099-0101") if s.score == Decimal("9.8")
+    )
+    assert scope is not None and scope.products["example-widget"].purl is None
+
+
+def test_a_publisher_namespace_is_an_absolute_uri_as_the_contract_has_it() -> None:
+    assert CvssPublisher(name="x", namespace="urn:example:vendor").namespace
+    for bad in ("https://vendor.example/%zz", "vendor.example", "https://bad host"):
+        with pytest.raises(ValueError, match="absolute URI"):
+            CvssPublisher(name="x", namespace=bad)
+    doc = _doc(EXAMPLE_VEX)
+    doc["document"]["publisher"]["namespace"] = "https://vendor.example/%zz"
+    with pytest.raises(ValidationError, match="publisher is malformed"):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+def test_two_vendors_or_two_product_sets_are_two_statements() -> None:
+    (vex,) = [
+        s for s in csaf_scores(_raw(EXAMPLE_VEX), "CVE-2099-0101") if s.score == Decimal("4.4")
+    ]
+    other = CvssPublisher(name=vex.publisher.name, namespace="urn:example:another")  # type: ignore[union-attr]
+    assert len(distinct([vex, vex.model_copy(update={"publisher": other})])) == 2
+    scope = vex.product_scope
+    assert scope is not None
+    moved = {
+        k: v.model_copy(update={"purl": "pkg:npm/elsewhere"}) for k, v in scope.products.items()
+    }
+    elsewhere = scope.model_copy(update={"products": moved})
+    assert len(distinct([vex, vex.model_copy(update={"product_scope": elsewhere})])) == 2
+    assert len(distinct([vex, vex])) == 1
+
+
+def test_naming_a_csaf_documents_cves_never_reads_its_product_tree() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"] = {"relationships": [{"category": "not-a-category"}]}
+    assert record_ids("csaf", json.dumps(doc).encode()) == ("CVE-2099-0101",)
+    with pytest.raises(ValidationError):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+def test_an_identifier_outside_the_scored_products_is_never_checked() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"]["full_product_names"] = [
+        {"product_id": "EXP-9", "product_identification_helper": {"cpe": "cpe:not a cpe"}}
+    ]
+    assert len(parse_csaf(doc, "CVE-2099-0101")) == 3
+
+
+@pytest.mark.parametrize("products", [None, []])
+def test_a_vex_score_listing_no_products_is_refused_never_cve_wide(products: Any) -> None:
+    """CSAF requires a score's products: one without them would reach every package."""
+    doc = _doc(EXAMPLE_VEX)
+    score = doc["vulnerabilities"][0]["scores"][0]
+    if products is None:
+        score.pop("products")
+    else:
+        score["products"] = products
+    with pytest.raises(ValidationError, match="lists no product"):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+@pytest.mark.parametrize("end", ["product_reference", "relates_to_product_reference"])
+def test_an_empty_relationship_end_is_a_malformed_document(end: str) -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"]["relationships"][0][end] = ""
+    with pytest.raises(ValidationError, match=r"^not a CSAF VEX document"):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+def test_a_shared_product_is_resolved_and_checked_once() -> None:
+    """A converging tree (each layer's two products both made of the next) has 2^depth paths
+    but depth*2 products: the walk is linear in the products."""
+    depth = 24
+    tree: dict[str, Any] = {"relationships": []}
+    leaves = [{"product_id": "leaf", "product_identification_helper": {"purl": "pkg:npm/x"}}]
+    tree["full_product_names"] = leaves
+    below = "leaf"
+    for level in range(depth):
+        for side in ("a", "b"):
+            tree["relationships"].append(
+                {
+                    "category": "default_component_of",
+                    "product_reference": below,
+                    "relates_to_product_reference": below,
+                    "full_product_name": {"product_id": f"{side}{level}", "name": "layer"},
+                }
+            )
+        below = f"a{level}"
+    tree["relationships"] += [
+        {
+            "category": "default_component_of",
+            "product_reference": f"a{level}",
+            "relates_to_product_reference": f"b{level}",
+            "full_product_name": {"product_id": f"top{level}", "name": "top"},
+        }
+        for level in range(depth)
+    ]
+    doc = _doc(EXAMPLE_VEX)
+    doc["product_tree"] = tree
+    doc["vulnerabilities"][0]["scores"] = [
+        {**doc["vulnerabilities"][0]["scores"][0], "products": [f"top{depth - 1}"]}
+    ]
+    from unittest import mock
+
+    from traust_core.v1 import contracts
+
+    with mock.patch.object(contracts, "is_view_value", wraps=contracts.is_view_value) as checked:
+        (score,) = parse_csaf(doc, "CVE-2099-0101")
+    assert score.product_scope is not None
+    assert "leaf" in score.product_scope.products
+    identifiers = [c for c in checked.call_args_list if c.args[1] in ("cvss_purl", "cvss_cpe")]
+    assert len(identifiers) == 1  # the one purl, once, however many paths reach it
+
+
+def test_a_csaf_21_documents_metrics_are_read_3x_and_40() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    vulnerability = doc["vulnerabilities"][0]
+    v31, products = vulnerability["scores"][0]["cvss_v3"], vulnerability["scores"][0]["products"]
+    v40 = {"version": "4.0", "vectorString": V40}
+    vulnerability.pop("scores")
+    vulnerability["metrics"] = [{"content": {"cvss_v3": v31, "cvss_v4": v40}, "products": products}]
+    scores = parse_csaf(doc, "CVE-2099-0101")
+    assert {(s.version, s.score) for s in scores} == {
+        ("3.1", Decimal("9.8")),
+        ("4.0", score_of(CvssSource.CNA, V40, document="x").score),  # type: ignore[union-attr]
+    }
+    assert {s.product_scope.scored for s in scores if s.product_scope} == {tuple(products)}
+
+
+def test_a_refusal_names_the_cve_asked_never_the_documents_own_strings() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["document"]["tracking"]["id"] = "TRACKING-" + "x" * 500
+    doc["vulnerabilities"][0]["scores"][0]["products"] = ["UNDEFINED-" + "y" * 500]
+    with pytest.raises(ValidationError) as refused:
+        parse_csaf(doc, "CVE-2099-0101")
+    assert str(refused.value) == "csaf:CVE-2099-0101: a scored product isn't in its product tree"
+
+
+def test_a_csaf_document_names_every_cve_it_states() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["vulnerabilities"].append({"cve": "CVE-2099-0102"})
+    assert record_ids("csaf", json.dumps(doc).encode()) == ("CVE-2099-0101", "CVE-2099-0102")
+
+
+def test_only_a_vendor_names_a_publisher_and_only_a_vendor_is_scoped() -> None:
+    with pytest.raises(ValueError, match="names its publisher"):
+        score_of(CvssSource.VENDOR, V31, document="test")
+    with pytest.raises(ValueError, match="names its publisher"):
+        score_of(CvssSource.NIST, V31, document="test", publisher=VENDOR)
+    vex = csaf_scores(_raw(EXAMPLE_VEX), "CVE-2099-0101")[0]
+    with pytest.raises(ValueError, match="scoped to products"):
+        CvssScore.model_validate({**vex.model_dump(), "source": "adp", "publisher": None})
+
+
+def test_a_product_scope_names_every_product_it_references() -> None:
+    with pytest.raises(ValueError, match="doesn't define"):
+        CvssProductScope.model_validate({"scored": ["EXP-1:example-widget"], "products": {}})
+    with pytest.raises(ValueError, match="each scored product once"):
+        CvssProductScope.model_validate({"scored": ["a", "a"], "products": {"a": {}}})
 
 
 def test_a_vendor_document_whose_feed_declares_no_publisher_is_refused() -> None:
+    # a CVE-wide record needs its feed's publisher; a CSAF document names its own
     with pytest.raises(ValidationError, match="declares no publisher"):
         rh_cve_scores(_raw("rhcve-CVE-2021-44228.json"))
-    with pytest.raises(ValidationError, match="declares no publisher"):
-        csaf_scores(_raw("csaf-cve-2021-44228.json"), "CVE-2021-44228")
 
 
 def test_only_a_vendors_statement_names_a_publisher() -> None:
@@ -241,18 +517,27 @@ def test_every_document_together_ranks_nist_first_and_keeps_every_source() -> No
         *parse_nvd(_doc("nvd-CVE-2021-44228.json")),
         *parse_osv(_doc("osv-GHSA-jfh8-c2jp-5v3q.json")),
         *parse_rh_cve(_doc("rhcve-CVE-2021-44228.json")),
-        *parse_csaf(_doc("csaf-cve-2021-44228.json"), "CVE-2021-44228"),
     ]
     result = effective(every)
     assert result.source is CvssSource.NIST
-    # every document's statement kept, in ranking order: the vendor's two documents both survive
+    # every document's statement kept, in ranking order
     assert [(s.source, s.document) for s in result.scores] == [
         (CvssSource.NIST, "nvd:CVE-2021-44228"),
         (CvssSource.GHSA, "osv:GHSA-jfh8-c2jp-5v3q"),
         (CvssSource.ADP, "nvd:CVE-2021-44228"),
         (CvssSource.VENDOR, "rh-cve:CVE-2021-44228"),
-        (CvssSource.VENDOR, "csaf:CVE-2021-44228"),
     ]
+
+
+@pytest.mark.parametrize("unreadable", [1, "rh-cve-documents", [1], {"a": 1}])
+def test_a_malformed_stored_build_is_refused_never_a_crash(unreadable: object) -> None:
+    advisory = "00000000-0000-4000-8000-000000000001"
+    body = json.loads(_legacy_build(advisory))
+    body["unreadable"] = unreadable
+    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+        stored_build(json.dumps(body).encode(), {"rh-cve": VENDOR})
+    with pytest.raises(ValidationError, match="not an advisory CVSS build"):
+        stored_build(b"not json", {"rh-cve": VENDOR})
 
 
 # ---- precedence and ties --------------------------------------------------------------------
@@ -515,6 +800,390 @@ def test_a_secondary_metric_from_nist_is_neither_nists_nor_an_adps() -> None:
 def test_a_30_vector_rounds_as_30_does() -> None:
     assert cvss_base_score(V30) == 9.1
     assert cvss_base_score("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:Q/C:H/I:H/A:H") is None
+
+
+# ---- CSAF 2.1 ----------------------------------------------------------------------------
+
+V21_VEX = "csaf-2.1-example-vendor-CVE-2099-0101.json"
+
+
+Edit = Callable[[dict[str, JsonValue]], None]
+
+
+def _v21(edit: Edit | None = None) -> tuple[CvssScore, ...]:
+    doc = _doc(V21_VEX)
+    if edit is not None:
+        edit(doc)
+    return parse_csaf(doc, "CVE-2099-0101")
+
+
+def _scoped(scores: tuple[CvssScore, ...], score: str) -> CvssProductScope:
+    (scope,) = [s.product_scope for s in scores if s.score == Decimal(score) and s.version != "4.0"]
+    assert scope is not None
+    return scope
+
+
+def test_a_csaf_21_documents_products_are_its_paths_and_purls() -> None:
+    """A schema-valid 2.1 document: products named by `purls` (one package's spellings) and
+    defined by `product_paths`."""
+    scores = _v21()
+    assert {(s.version, s.score) for s in scores} == {
+        ("3.1", Decimal("9.8")),
+        ("3.1", Decimal("7.5")),
+        ("4.0", Decimal("9.2")),
+        ("3.1", Decimal("6.1")),
+    }
+    widget = _scoped(scores, "9.8")
+    assert widget.products["example-widget"].purl == "pkg:npm/example-widget"
+    link = widget.products["EXP-1:example-widget"].relationship
+    assert link is not None
+    assert (link.category, link.product_reference, link.relates_to_product_reference) == (
+        "default_component_of",
+        "example-widget",
+        "EXP-1",
+    )
+    lib = _scoped(scores, "7.5")
+    assert lib.products["example-lib"].purl == "pkg:rpm/example/example-lib?arch=x86_64"
+    image = _scoped(scores, "6.1")
+    assert set(image.products) == {
+        "EXP-2:example-image:example-widget",
+        "example-widget",
+        "example-image",
+        "EXP-2",
+    }
+    first = image.products["EXP-2:example-image:example-widget"].relationship
+    assert first is not None
+    assert (first.product_reference, first.relates_to_product_reference) == (
+        "example-widget",
+        "example-image",
+    )
+
+
+def test_a_metric_another_party_determined_is_never_the_vendors() -> None:
+    """A 2.1 metric's `source` names who determined it: the gadget's is a CNA's, quoted."""
+    assert Decimal("4.4") not in {s.score for s in _v21()}
+    own = "https://vendor.example/csaf/2099/cve-2099-0101.json"
+
+    def sourced(value: str | None) -> Edit:
+        def edit(doc: dict[str, Any]) -> None:
+            metric = doc["vulnerabilities"][0]["metrics"][2]
+            metric.pop("source")
+            if value is not None:
+                metric["source"] = value
+
+        return edit
+
+    assert Decimal("4.4") in {s.score for s in _v21(sourced(None))}  # the author's own
+    assert Decimal("4.4") in {s.score for s in _v21(sourced(own))}  # its own document
+
+
+@pytest.mark.parametrize(
+    ("edit", "match"),
+    [
+        (
+            lambda d: d["product_tree"]["product_paths"][0]["subpaths"][0].update(
+                next_product_reference="EXP-9"
+            ),
+            "isn't in its product tree",
+        ),
+        (
+            lambda d: d["product_tree"]["product_paths"][3]["subpaths"][1].update(
+                next_product_reference="EXP-2:example-image:example-widget"
+            ),
+            "reaches itself",
+        ),
+        (
+            lambda d: d["product_tree"]["branches"][0]["branches"][1]["product"][
+                "product_identification_helper"
+            ]["purls"].append("pkg:npm/example widget"),
+            "cvss_purl is malformed",
+        ),
+    ],
+)
+def test_a_csaf_21_document_csaf_would_refuse_scores_nothing(edit: Any, match: str) -> None:
+    with pytest.raises(ValidationError, match=match):
+        _v21(edit)
+
+
+def _defined_twice(*purls: str, reverse: bool) -> CvssProduct:
+    doc = _doc(EXAMPLE_VEX)
+    twins = [
+        {"product_id": "example-widget", "name": "a", "product_identification_helper": {"purl": p}}
+        for p in purls
+    ]
+    doc["product_tree"]["full_product_names"] = list(reversed(twins)) if reverse else twins
+    doc["product_tree"]["branches"][0]["branches"].pop(1)  # the widget's own branch leaf
+    return _scoped(parse_csaf(doc, "CVE-2099-0101"), "9.8").products["example-widget"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "purls",
+    [
+        (
+            "pkg:rpm/example/example-widget?arch=x86_64",
+            "pkg:rpm/example/example-widget?arch=aarch64",
+        ),
+        ("pkg:maven/org.example/widget?classifier=a", "pkg:maven/org.example/widget?classifier=b"),
+        ("pkg:rpm/example/example-widget?arch=x86_64", "pkg:rpm/example/example-widget?distro=el9"),
+    ],
+)
+def test_definitions_no_one_purl_covers_name_no_package(
+    purls: tuple[str, str], reverse: bool
+) -> None:
+    """Two architectures (or classifiers) under one id: no single purl matches exactly what
+    either does, so the product names none rather than a wider one."""
+    assert _defined_twice(*purls, reverse=reverse).purl is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_definition_every_other_refines_is_the_package(reverse: bool) -> None:
+    product = _defined_twice(
+        "pkg:rpm/example/example-widget@1.0?arch=x86_64",
+        "pkg:rpm/example/example-widget@2.0?arch=x86_64&rpmmod=stream:2",
+        reverse=reverse,
+    )
+    assert product.purl == "pkg:rpm/example/example-widget?arch=x86_64"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_malformed_definition_is_refused_whatever_its_twin_states(reverse: bool) -> None:
+    doc = _doc(EXAMPLE_VEX)
+    twins = [
+        {"product_id": "EXP-1", "name": "a", "product_identification_helper": {"cpe": cpe}}
+        for cpe in ("cpe:not a cpe", "cpe:/o:example:platform:9")
+    ]
+    doc["product_tree"]["full_product_names"] = list(reversed(twins)) if reverse else twins
+    with pytest.raises(ValidationError, match="cvss_cpe is malformed"):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_twins_undefined_relationship_end_is_refused(reverse: bool) -> None:
+    doc = _doc(EXAMPLE_VEX)
+    relationships = doc["product_tree"]["relationships"]
+    twin = {**relationships[0], "relates_to_product_reference": "EXP-9"}
+    doc["product_tree"]["relationships"] = (
+        [twin, *relationships] if reverse else [*relationships, twin]
+    )
+    with pytest.raises(ValidationError, match="isn't in its product tree"):
+        parse_csaf(doc, "CVE-2099-0101")
+
+
+def test_the_same_scope_in_another_order_is_one_statement() -> None:
+    (vex,) = [s for s in _v21() if s.score == Decimal("6.1")]
+    scope = vex.product_scope
+    assert scope is not None
+    reordered = CvssProductScope(
+        scored=tuple(reversed(scope.scored)), products=dict(reversed(scope.products.items()))
+    )
+    assert list(reordered.products) != list(scope.products)
+    assert len(distinct([vex, vex.model_copy(update={"product_scope": reordered})])) == 1
+
+
+def _sourced_metric(source: str | None, *, namespace: str | None = None) -> Edit:
+    def edit(doc: dict[str, Any]) -> None:
+        doc["document"]["references"] = []  # no `self` reference: the namespace alone attributes
+        if namespace is not None:
+            doc["document"]["publisher"]["namespace"] = namespace
+        metric = doc["vulnerabilities"][0]["metrics"][2]
+        metric.pop("source")
+        if source is not None:
+            metric["source"] = source
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("source", "namespace", "kept"),
+    [
+        ("https://vendor.example", None, True),  # the namespace itself
+        ("https://vendor.example/advisories/CVE-2099-0101.html", None, True),
+        ("HTTPS://Vendor.Example/cve/CVE-2099-0101", None, True),
+        ("https://vendor.example.attacker.test/CVE-2099-0101", None, False),
+        ("http://vendor.example/CVE-2099-0101", None, False),  # another scheme
+        ("https://cna.example/CVE-2099-0101", None, False),
+        ("https://vendor.example/psirt/CVE-2099-0101", "https://vendor.example/psirt", True),
+        ("https://vendor.example/psirtx/CVE-2099-0101", "https://vendor.example/psirt", False),
+        ("https://vendor.example/other/CVE-2099-0101", "https://vendor.example/psirt", False),
+        # under the namespace as written, outside it once its dot segments resolve
+        (
+            "https://vendor.example/psirt/../other/CVE-2099-0101",
+            "https://vendor.example/psirt",
+            False,
+        ),
+        ("https://vendor.example/psirt/%2e%2E/other/CVE", "https://vendor.example/psirt", False),
+        ("https://vendor.example/psirt/./CVE-2099-0101", "https://vendor.example/psirt", False),
+    ],
+)
+def test_a_metric_sourced_under_the_publishers_namespace_is_the_vendors(
+    source: str, namespace: str | None, kept: bool
+) -> None:
+    scores = _v21(_sourced_metric(source, namespace=namespace))
+    assert (Decimal("4.4") in {s.score for s in scores}) is kept
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "not a uri",
+        "/relative/CVE-2099-0101",
+        "https://[vendor.example/CVE-2099-0101",  # an authority urlsplit can't parse
+        "https://vendor.example:port/CVE-2099-0101",
+        "https://vendor.example/advisories/%zz",  # not a percent escape
+    ],
+)
+def test_a_malformed_metric_source_or_self_reference_is_refused(bad: str) -> None:
+    with pytest.raises(ValidationError, match="source or self reference is malformed"):
+        _v21(_sourced_metric(bad))
+
+    def bad_self(doc: dict[str, Any]) -> None:
+        doc["document"]["references"][0]["url"] = bad or " "
+
+    with pytest.raises(ValidationError, match="source or self reference is malformed"):
+        _v21(bad_self)
+
+
+@pytest.mark.parametrize(
+    "url", [None, "", "https://[vendor.example/self", "https://vendor.example/self/%zz"]
+)
+def test_a_bad_self_reference_refuses_the_document_whatever_its_metrics_name(
+    url: str | None,
+) -> None:
+    """Every `self` reference is checked before any metric is attributed, so a metric with no
+    `source` (or a 2.0 score) is never the vendor's from a document with a malformed one."""
+
+    def bad_self(doc: dict[str, Any]) -> None:
+        reference = {"category": "self", "summary": "this document"}
+        doc["document"]["references"] = [reference | ({} if url is None else {"url": url})]
+        for metric in doc["vulnerabilities"][0]["metrics"]:
+            metric.pop("source", None)
+
+    with pytest.raises(ValidationError, match="source or self reference is malformed"):
+        _v21(bad_self)
+
+
+def test_a_products_alternative_purls_are_each_its_own() -> None:
+    """One definition's `purls` (CSAF 2.1) are alternative spellings of its product: each is
+    matched, and the view shows the first."""
+
+    def streams(doc: dict[str, Any]) -> None:
+        lib = doc["product_tree"]["branches"][0]["branches"][3]["product"]
+        lib["product_identification_helper"]["purls"] = [
+            "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:1",
+            "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:2",
+        ]
+
+    lib = _scoped(_v21(streams), "7.5").products["example-lib"]
+    assert lib.purl == "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:1"
+    assert lib.alternatives == ("pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:2",)
+    assert lib.shown().model_dump() == {"purl": lib.purl, "cpe": None, "relationship": None}
+
+
+def _reachable(shown: CvssMatchedScope) -> set[str]:
+    """The product ids a consumer reaches from `matched` through the serialized relationships."""
+    seen: set[str] = set()
+    pending = list(shown.matched)
+    while pending:
+        if (product_id := pending.pop()) not in seen:
+            seen.add(product_id)
+            if (link := shown.products[product_id].relationship) is not None:
+                pending += [link.product_reference, link.relates_to_product_reference]
+    return seen
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_repeated_definitions_listing_the_same_purls_keep_each_one(reverse: bool) -> None:
+    """Two definitions of one product listing the same two streams, in either order, agree:
+    both are kept, and the product is its distribution's package (D33), never another's."""
+    stream = "pkg:rpm/example/example-lib?arch=x86_64&rpmmod=stream:{}"
+    listed = [stream.format(1), stream.format(2)]
+
+    def repeated(doc: dict[str, Any]) -> None:
+        lib = doc["product_tree"]["branches"][0]["branches"][3]["product"]
+        lib["product_identification_helper"]["purls"] = listed
+        twin = {
+            "product_id": lib["product_id"],
+            "name": lib["name"],
+            "product_identification_helper": {"purls": list(reversed(listed))},
+        }
+        names = doc["product_tree"].setdefault("full_product_names", [])
+        names[:0] = [twin] if reverse else []
+        names += [] if reverse else [twin]
+
+    scope = _scoped(_v21(repeated), "7.5")
+    assert {scope.products["example-lib"].purl, *scope.products["example-lib"].alternatives} == {
+        *listed
+    }
+
+    def finding(distribution: str) -> FindingPackage:
+        return FindingPackage(ecosystem="rpm", name="example-lib", distribution=distribution)
+
+    assert covers(scope, finding("example"))
+    assert not covers(scope, finding("example-b"))
+
+
+def test_a_paths_later_nodes_stay_in_the_build_and_out_of_the_view() -> None:
+    """A view's products are exactly what its serialized relationships reach from what
+    matched (traust-contracts' `cvss_product_scope`): a 2.1 path's later step can't be
+    serialized, so its node stays in the stored build only."""
+    image = _scoped(_v21(), "6.1")
+    path = image.products["EXP-2:example-image:example-widget"]
+    assert path.path == ("EXP-2",)
+    shown = image.narrowed({"EXP-2:example-image:example-widget"})
+    assert (
+        set(shown.products)
+        == _reachable(shown)
+        == {
+            "EXP-2:example-image:example-widget",
+            "example-widget",
+            "example-image",
+        }
+    )
+    assert contracts.is_view_value(
+        "finding-records", "cvss_product_scope", shown.model_dump(mode="json")
+    )
+    widget = _scoped(_v21(), "9.8").narrowed({"EXP-1:example-widget"})
+    assert set(widget.products) == _reachable(widget)
+
+
+def test_a_view_shows_the_package_url_a_finding_matched() -> None:
+    lib = "pkg:rpm/example/example-lib?arch=x86_64"
+    scope = CvssProductScope.model_validate(
+        {
+            "scored": ["lib"],
+            "products": {
+                "lib": {"purl": f"{lib}&rpmmod=s:1", "alternatives": [f"{lib}&rpmmod=s:2"]}
+            },
+        }
+    )
+    assert scope.narrowed({"lib"}, {"lib": f"{lib}&rpmmod=s:2"}).products["lib"].purl == (
+        f"{lib}&rpmmod=s:2"
+    )
+    assert scope.narrowed({"lib"}).products["lib"].purl == f"{lib}&rpmmod=s:1"
+
+
+class _Asked(frozenset[str]):
+    """A matched set that counts how often it is asked whether it holds a product."""
+
+    asked = 0
+
+    def __contains__(self, product_id: object) -> bool:
+        type(self).asked += 1
+        return super().__contains__(product_id)
+
+
+@pytest.mark.parametrize("matched", [(), ("p7",)])
+def test_narrowing_never_scans_the_scored_products(matched: tuple[str, ...]) -> None:
+    """A page of findings narrows each shared statement: the work is in what matched, never
+    in the thousands of products the score lists."""
+    products = {f"p{n}": {"purl": f"pkg:npm/example-part-{n}"} for n in range(500)}
+    scope = CvssProductScope.model_validate({"scored": list(products), "products": products})
+    _Asked.asked = 0
+    shown = scope.narrowed(_Asked(matched))
+    assert (shown.matched, shown.scored_count) == (matched, 500)
+    assert _Asked.asked <= len(matched)
 
 
 def _finding_records_def(name: str) -> Draft202012Validator:

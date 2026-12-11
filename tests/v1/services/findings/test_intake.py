@@ -16,7 +16,7 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
-from traust_core.v1.errors import NotFoundError, ValidationError
+from traust_core.v1.errors import ConfigError, NotFoundError, ValidationError
 from traust_core.v1.models.common import CodeSpan, RepoPath
 from traust_core.v1.models.findings import (
     CweId,
@@ -35,6 +35,7 @@ from traust_core.v1.models.inventory import (
 )
 from traust_core.v1.models.vocabulary import ReviewReason, Severity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services.exposure import StoredPackages
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 
 
@@ -63,7 +64,9 @@ def target(engine: Engine) -> Target:
 
 
 def intake(engine: Engine) -> FindingIntake:
-    return FindingIntake(SqlTraustUnitOfWork(engine), IdentityPolicy(), TaxonomyPolicy())
+    return FindingIntake(
+        SqlTraustUnitOfWork(engine), IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages()
+    )
 
 
 def audit(engine: Engine, target: Target) -> UUID:
@@ -528,6 +531,18 @@ def test_a_dependency_finding_is_known_by_advisory_and_package_without_a_locatio
     assert len(rows(engine, finding_id)["occurrences"]) == 2
 
 
+def test_an_intake_with_no_package_door_refuses_a_package_filing_and_writes_nothing(
+    engine: Engine, target: Target
+) -> None:
+    dependency = candidate(target, cwes=(), locations=(), category=None, exposure=exposure(engine))
+    bare = FindingIntake(SqlTraustUnitOfWork(engine), IdentityPolicy(), TaxonomyPolicy())
+    with pytest.raises(ConfigError, match="no package door"):
+        bare.accept(audit(engine, target), [dependency])
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert uow.packages.find("go", "google.golang.org/grpc") is None
+        assert uow.findings.list_for_repository(target.repository.id) == []
+
+
 def test_another_advisory_on_the_same_package_is_another_finding(
     engine: Engine, target: Target
 ) -> None:
@@ -747,3 +762,46 @@ def test_the_restamp_never_joins_the_callers_open_transaction(
         assert mid is None  # not joined: the restamp waits for the commit
         uow.commit()
     assert _stamp(engine, finding_id) == ("open", "high")
+
+
+def test_registering_a_known_fingerprint_with_other_package_facts_is_a_conflict(
+    engine: Engine, target: Target
+) -> None:
+    """`record` returns the finding a fingerprint already names only when every stored column
+    agrees, the package facts no view serializes included."""
+    from traust_core.v1.errors import ConflictError
+    from traust_core.v1.models.findings import Finding
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        package = Seed(uow).package(ecosystem="rpm", name="example-lib")
+        uow.commit()
+    finding = Finding(
+        repository_id=target.repository.id,
+        fingerprint_algo="v3",
+        fingerprint="fp-registered",
+        title="example-lib is vulnerable",
+        package_id=package.id,
+        distribution="vendor-a",
+    )
+    saved = intake(engine).record(finding)
+    assert intake(engine).record(finding).id == saved.id
+    for other in ({"distribution": "vendor-b"}, {"fork": True}, {"package_id": None}):
+        with pytest.raises(ConflictError, match="different record"):
+            intake(engine).record(finding.model_copy(update=other))
+
+
+def test_covering_a_long_chain_of_ambiguous_rows_never_exhausts_the_stack() -> None:
+    """A last row whose candidates every earlier row holds is covered through a chain of 5,000
+    rows each moving to its next candidate: searched without recursion, every finding is
+    covered."""
+    from uuid import uuid4
+
+    from traust_core.v1.services.findings.intake import _covering
+
+    size = 5000
+    findings = [uuid4() for _ in range(size + 1)]
+    rows: dict[int, list[set[UUID]]] = {n: [{findings[n]}, {findings[n + 1]}] for n in range(size)}
+    rows[size] = [{findings[0]}, {findings[1]}]  # last in order: both its candidates are held
+    matched = _covering(rows, set(findings))
+    assert len(matched) == size + 1
+    assert set(matched.values()) == set(findings)

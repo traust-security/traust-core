@@ -36,7 +36,7 @@ from traust_core.v1.models.vocabulary import (
     Severity,
 )
 from traust_core.v1.services.findings import challenge as challenged
-from traust_core.v1.services.findings.cvss import conflicting
+from traust_core.v1.services.findings.cvss import conflicting, matched, matched_purls
 
 _DEFAULT_RESOLVE_DAYS: Mapping[Severity, int | None] = {
     Severity.CRITICAL: 30,
@@ -167,15 +167,23 @@ def finding_cvss(
         return None
     authority = [s for s in picked.scores if s.source is not CvssSource.SCANNER] if picked else []
     chosen = picked.chosen if picked is not None else None
+    package = picked.package if picked is not None else None
+
+    def shown(stated: CvssScore) -> CvssStatement:
+        scope = stated.product_scope
+        if scope is None:
+            return CvssStatement.of(stated)
+        return CvssStatement.of(stated, matched(scope, package), matched_purls(scope, package))
+
     return FindingCvss(
         counted=RatingPolicy.counted_score(occurrence, chosen, challenge),
         score=occurrence.cvss_score,
         vector=occurrence.cvss_vector,
         severity=severity_of(occurrence.cvss_vector),
         basis=label.basis,
-        authority_scores=tuple(CvssStatement.of(s) for s in authority),
-        selected=None if chosen is None else SelectedCvss(**CvssStatement.of(chosen).model_dump()),
-        conflict=conflicting(authority),
+        authority_scores=tuple(shown(s) for s in authority),
+        selected=None if chosen is None else SelectedCvss(**dict(shown(chosen))),
+        conflict=conflicting(picked.eligible if picked is not None else ()),
         challenge=None
         if challenge is None
         else CvssChallenge(
@@ -285,9 +293,9 @@ class RatingPolicy:
         authority = (
             chosen if chosen is not None and chosen.source is not CvssSource.SCANNER else None
         )
-        base = authority.vector if authority is not None else None
-        if base is None and occurrence is not None:
-            base = occurrence.cvss_vector
+        base = challenged.published_base(
+            chosen, occurrence.cvss_vector if occurrence is not None else None
+        )
         # an Environmental challenge is over an advisory's published Base vector: the
         # authority's, else (no authority statement kept) the report's copy of it. `advisory`:
         # whether the finding names one; unknown to a caller, an authority statement says so

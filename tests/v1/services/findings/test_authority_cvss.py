@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
 
+import pydantic
 import pytest
 import yaml
 from sqlalchemy.engine import Engine
@@ -21,6 +22,7 @@ from traust_core.v1.context import Config, Context
 from traust_core.v1.context import context as context_module
 from traust_core.v1.context.config import SHIPPED_FEEDS
 from traust_core.v1.errors import ConfigError, RepositoryError
+from traust_core.v1.models.artifacts import InsightBuildsArtifact
 from traust_core.v1.models.assessment import Artifact
 from traust_core.v1.models.cvss import (
     AdvisoryCvss,
@@ -31,7 +33,14 @@ from traust_core.v1.models.cvss import (
 )
 from traust_core.v1.models.dependencies import AdvisoryMatch
 from traust_core.v1.models.findings import FindingView
-from traust_core.v1.models.insight import FindingsRollup, FindingsTrend, ViewFilter, ViewName
+from traust_core.v1.models.insight import (
+    AcceptedRisk,
+    FindingsRollup,
+    FindingsTrend,
+    TopFinding,
+    ViewFilter,
+    ViewName,
+)
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.operations import FeedSnapshot
 from traust_core.v1.models.vocabulary import Severity
@@ -43,7 +52,12 @@ from traust_core.v1.services import exposure as exposure_module
 from traust_core.v1.services.artifact_publishing import record_artifact
 from traust_core.v1.services.exposure import ADVISORY_CVSS_FEED, AdvisoryCvssReader
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
-from traust_core.v1.services.insight import _revalidate, _sarif_result
+from traust_core.v1.services.insight import (
+    CENSUS_VIEWS,
+    _census_row,
+    _revalidate,
+    _sarif_result,
+)
 
 HUMAN = "human:analyst@example.com"
 CVE = "CVE-2026-0101"
@@ -546,3 +560,130 @@ def test_the_declared_publishers_come_from_the_read_the_providers_came_from(
     monkeypatch.setattr(context_module, "load_package_sources", replaced_midway)
     context.register_feeds(registry)
     assert context._vendor_publishers()["rh-cve"] == CvssPublisher(**first)
+
+
+def _vendor_score() -> CvssScore:
+    vendor = score_of(
+        CvssSource.VENDOR,
+        CRITICAL,
+        document=f"csaf:{CVE}",
+        scored_by=EXAMPLE_VENDOR.name,
+        publisher=EXAMPLE_VENDOR,
+    )
+    assert vendor is not None
+    return vendor
+
+
+def _entries(model: object) -> list:
+    return list(model.top if isinstance(model, FindingsRollup) else model.accepted)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("name", [ViewName.FINDINGS_ROLLUP, ViewName.FINDINGS_TREND])
+def test_the_rollup_and_trend_name_a_vendor_scores_publisher(
+    context: Context, name: ViewName
+) -> None:
+    """Built (contract-checked) and served from the stored census, as the finding view does."""
+    advisory_id, finding_id = reported(context, accepted=name is ViewName.FINDINGS_TREND)
+    publish(context, {advisory_id: (_vendor_score(),)})
+    insight = context.services().insight
+    built = insight.build(name, ViewFilter())
+    insight.record_builds()
+    served = insight.serve(name, ViewFilter())
+    assert served.built_at is not None  # the stored census, not the fold
+    key = "top" if name is ViewName.FINDINGS_ROLLUP else "accepted"
+    for model in (built, served.model):
+        [entry] = _entries(model)
+        assert (entry.cvss_source, entry.cvss_publisher) == (CvssSource.VENDOR, EXAMPLE_VENDOR)
+        [row] = model.model_dump(mode="json")[key]
+        assert row["cvss_publisher"] == EXAMPLE_VENDOR.model_dump(mode="json")
+    shown = view(context, finding_id)
+    assert shown.cvss is not None and shown.cvss.selected is not None
+    assert shown.cvss_publisher == shown.cvss.selected.publisher == EXAMPLE_VENDOR
+    assert _census_row(shown).cvss_publisher == EXAMPLE_VENDOR  # the panels' census rows
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [
+        (ViewName.FINDINGS_ROLLUP, CvssSource.NIST),
+        (ViewName.FINDINGS_ROLLUP, CvssSource.CNA),
+        (ViewName.FINDINGS_TREND, CvssSource.NIST),
+        (ViewName.FINDINGS_TREND, CvssSource.CNA),
+        # the report's own medium score: only the accepted register lists a medium finding
+        (ViewName.FINDINGS_TREND, None),
+    ],
+)
+def test_an_authority_or_the_scanners_score_names_no_publisher(
+    context: Context, name: ViewName, source: CvssSource | None
+) -> None:
+    advisory_id, _ = reported(context, accepted=name is ViewName.FINDINGS_TREND)
+    if source is not None:
+        publish(context, {advisory_id: (stated(source, CRITICAL),)})
+    [entry] = _entries(context.services().insight.build(name, ViewFilter()))
+    assert entry.cvss_source is (source or CvssSource.SCANNER)
+    assert entry.cvss_publisher is None
+
+
+@pytest.mark.parametrize("name", [ViewName.FINDINGS_ROLLUP, ViewName.FINDINGS_TREND])
+def test_a_stored_view_from_before_the_publisher_names_its_vendor_or_is_not_served(
+    context: Context, name: ViewName
+) -> None:
+    """A build stored before the rows carried `cvss_publisher`: a vendor's row can't name its
+    vendor, so the view no longer validates and folds; another source's still reads."""
+    model = FindingsRollup if name is ViewName.FINDINGS_ROLLUP else FindingsTrend
+    key = "top" if name is ViewName.FINDINGS_ROLLUP else "accepted"
+    advisory_id, _ = reported(context, accepted=name is ViewName.FINDINGS_TREND)
+    publish(context, {advisory_id: (_vendor_score(),)})
+    vendor = context.services().insight.build(name, ViewFilter()).model_dump(mode="json")
+    del vendor[key][0]["cvss_publisher"]
+    with pytest.raises(ValueError, match="names its publisher"):
+        _revalidate(model, vendor)
+    nist = json.loads(json.dumps(vendor))
+    nist[key][0]["cvss_source"] = "nist"
+    [entry] = _entries(_revalidate(model, nist))
+    assert (entry.cvss_source, entry.cvss_publisher) == (CvssSource.NIST, None)
+
+
+@pytest.mark.parametrize("row", [TopFinding, AcceptedRisk])
+def test_a_rows_publisher_is_a_vendors_and_only_a_vendors(row: type) -> None:
+    base = {
+        "finding_id": UUID(int=1),
+        "repository_url": "https://github.com/example-org/svc",
+        "title": "t",
+        "severity": Severity.CRITICAL,
+        "cvss_score": Decimal("9.8"),
+    }
+    assert row(**base, cvss_source=CvssSource.VENDOR, cvss_publisher=EXAMPLE_VENDOR)
+    assert row(**base, cvss_source=CvssSource.NIST).cvss_publisher is None
+    with pytest.raises(pydantic.ValidationError, match="names its publisher"):
+        row(**base, cvss_source=CvssSource.VENDOR)
+    with pytest.raises(pydantic.ValidationError, match="names its publisher"):
+        row(**base, cvss_source=CvssSource.NIST, cvss_publisher=EXAMPLE_VENDOR)
+    with pytest.raises(pydantic.ValidationError, match="names its publisher"):
+        row(**{**base, "cvss_score": None}, cvss_publisher=EXAMPLE_VENDOR)
+
+
+@pytest.mark.parametrize("name", [ViewName.FINDINGS_ROLLUP, ViewName.FINDINGS_TREND])
+def test_a_stored_census_from_before_the_publisher_folds_only_that_view(
+    context: Context, name: ViewName
+) -> None:
+    """The stored census as a build before this change wrote it: the view whose vendor row
+    names no publisher is dropped and served by the fold, naming the vendor; its siblings
+    still serve from the census."""
+    advisory_id, _ = reported(context, accepted=name is ViewName.FINDINGS_TREND)
+    publish(context, {advisory_id: (_vendor_score(),)})
+    insight = context.services().insight
+    views = {n.value: insight.build(n, ViewFilter()).model_dump(mode="json") for n in CENSUS_VIEWS}
+    key = "top" if name is ViewName.FINDINGS_ROLLUP else "accepted"
+    del views[name.value][key][0]["cvss_publisher"]
+    # as record_builds stamps it: the newest person statement folded, so nothing supersedes it
+    newest = insight._decisions.newest_person_statement()  # type: ignore[union-attr]
+    folded_after = None if newest is None else newest.isoformat()
+    document = {"built_at": T0.isoformat(), "folded_after": folded_after, "views": views}
+    insight._builds.publish_artifact(InsightBuildsArtifact.from_document(document))  # type: ignore[union-attr]
+    folded = insight.serve(name, ViewFilter())
+    assert folded.built_at is None  # the fold, not the stored census
+    [entry] = _entries(folded.model)
+    assert (entry.cvss_source, entry.cvss_publisher) == (CvssSource.VENDOR, EXAMPLE_VENDOR)
+    for sibling in set(CENSUS_VIEWS) - {name}:
+        assert insight.serve(sibling, ViewFilter()).built_at is not None, sibling

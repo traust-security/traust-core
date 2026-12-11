@@ -72,6 +72,7 @@ from traust_core.v1.services.exposure import (
     SHARED_FIX,
     UNKNOWN_COVERAGE,
     ExposureService,
+    StoredPackages,
 )
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 from traust_core.v1.services.portfolio import PortfolioPolicy, PortfolioService
@@ -119,7 +120,7 @@ def service(
     uow = uow or SqlTraustUnitOfWork(engine)
     return ExposureService(
         uow,
-        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),
+        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages()),
         feeds=ProviderRegistry[FeedProvider]("feed"),
         objects=objects or InMemoryObjectStore(),
         advisories=Lookup(*(records or (GRPC,))),  # type: ignore[arg-type]
@@ -964,7 +965,7 @@ def mining(
     uow = SqlTraustUnitOfWork(engine)
     return ExposureService(
         uow,
-        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),
+        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages()),
         feeds=ProviderRegistry[FeedProvider]("feed"),
         objects=InMemoryObjectStore(),
         advisories=lookup or Lookup(*records),  # type: ignore[arg-type]

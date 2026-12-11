@@ -7,11 +7,13 @@ import logging
 import re
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
+from enum import StrEnum
 from pathlib import Path
+from time import monotonic, sleep
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -47,6 +49,8 @@ from traust_core.v1.models.cvss import (
     CvssPublisher,
     CvssScore,
     CvssSource,
+    FindingPackage,
+    csaf_scores,
     cve_list_scores,
     nvd_scores,
     osv_scores,
@@ -216,7 +220,13 @@ if TYPE_CHECKING:
 
 FEED_ARTIFACT_KIND = "feed"
 # the per-identifier sources an advisory's names are kept from, and which names each takes
-_ADVISORY_DOCUMENT_SOURCES = {"cve-list": "cve", "nvd": "cve", "rh-cve": "cve", "ghsa": "ghsa"}
+_ADVISORY_DOCUMENT_SOURCES = {
+    "cve-list": "cve",
+    "nvd": "cve",
+    "rh-cve": "cve",
+    "vex": "cve",
+    "ghsa": "ghsa",
+}
 _SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
     "cve-list": cve_list_scores,
     "nvd": nvd_scores,
@@ -227,8 +237,20 @@ _SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
 _VENDOR_SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
     "rh-cve": rh_cve_scores,
 }
+# a vendor's CSAF VEX: each document names its own publisher and scores per product (D2)
+_CSAF_SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {"vex": csaf_scores}
 # the record name each source's parser gives its scores' `document` (`osv:` for GHSA records)
-_DOCUMENT_PREFIX = {"cve-list": "cve-list", "nvd": "nvd", "rh-cve": "rh-cve", "ghsa": "osv"}
+_DOCUMENT_PREFIX = {
+    "cve-list": "cve-list",
+    "nvd": "nvd",
+    "rh-cve": "rh-cve",
+    "vex": "csaf",
+    "ghsa": "osv",
+}
+# a document that may state several records, read for the one asked for (a CSAF document)
+_MANY_RECORDS = frozenset({"csaf"})
+# a source whose 404 means the document was withdrawn, so the last one is never carried
+_WITHDRAWN_WHEN_GONE = frozenset({"vex"})
 _REFRESH_DOCUMENTS = "refresh the advisory documents (refresh_advisory_documents)"
 # the daily ranked build of every authority's scores the views read (`refresh_advisory_cvss`)
 ADVISORY_CVSS_FEED = "advisory-cvss"
@@ -362,6 +384,15 @@ _ITEM_LISTS = ("findings", "candidates")
 _ITEM_KEYS = ("id", "fingerprint", "osv_id")
 
 log = logging.getLogger(__name__)
+
+
+class SnapshotOutcome(StrEnum):
+    """What recording a feed snapshot did: recorded it, found a retry's already recorded, or
+    found the order superseded by a newer one."""
+
+    RECORDED = "recorded"
+    REPEATED = "repeated"
+    SUPERSEDED = "superseded"
 
 
 @dataclass(frozen=True)
@@ -1446,6 +1477,7 @@ class ExposureService:
             return check.model_copy(update={"conflict": conflict})
         best = matches[0]
         with self._uow as uow:
+            uow.advisories.lock_links()
             advisory = uow.advisories.find_by_identifier(best.identifier) or uow.advisories.add(
                 Advisory(
                     identifier=best.identifier,
@@ -1591,6 +1623,41 @@ class ExposureService:
         )
 
     def _keep_advisory(self, uow: TraustUnitOfWork, record: AdvisoryRecord) -> Advisory:
+        # one writer of links with any recording, so a recording reads links as of its audit
+        uow.advisories.lock_links()
+        self._links_after_recordings()
+        kept, written = self._keep_advisory_links(uow, record)
+        # every row this wrote is dated after every recorded audit, as stored: a clock set back
+        # while it wrote is refused, to retry, never an alias an older audit reads as kept
+        if written and self._log.any_recorded_since(min(written)):
+            raise ConflictError(
+                "the database clock is behind a recorded assessment; retry once it has passed it"
+            )
+        return kept
+
+    def _links_after_recordings(self) -> None:
+        """Wait (a bounded time, else refuse to retry) for the database clock to pass the
+        newest recorded assessment: a link this writes is dated after every audit recorded
+        before it, so none of those audits reads it as already kept."""
+        deadline = monotonic() + 0.25
+        while not self._log.clock_past_recordings():
+            if monotonic() > deadline:
+                raise ConflictError(
+                    "the database clock is behind a recorded assessment; retry once it has "
+                    "passed it"
+                )
+            sleep(0.001)
+
+    def _keep_advisory_links(
+        self, uow: TraustUnitOfWork, record: AdvisoryRecord
+    ) -> tuple[Advisory, list[datetime]]:
+        """The canonical advisory, and when each advisory and link this added was stored."""
+        written: list[datetime] = []
+
+        def added(row: Advisory | AdvisoryPackage) -> None:
+            assert row.created_at is not None
+            written.append(row.created_at)
+
         # Aliases join the first one already known, so one vulnerability keeps one canonical row.
         names = [record.identifier, *record.aliases]
         known = [a for a in map(uow.advisories.find_by_identifier, names) if a is not None]
@@ -1601,21 +1668,27 @@ class ExposureService:
             canonical = uow.advisories.get_or_add(
                 Advisory(identifier=record.identifier, published_at=record.published_at)
             )
+            added(canonical)
         assert canonical.id is not None
         for name in {n for n in names if n != canonical.identifier} - {a.identifier for a in known}:
             published = record.published_at if name == record.identifier else None
-            uow.advisories.get_or_add(
-                Advisory(alias_of_id=canonical.id, identifier=name, published_at=published)
+            added(
+                uow.advisories.get_or_add(
+                    Advisory(alias_of_id=canonical.id, identifier=name, published_at=published)
+                )
             )
         for affected in record.affected:
             package = uow.packages.get_or_add(
                 Package(ecosystem=affected.ecosystem, name=affected.name)
             )
             assert package.id is not None
-            uow.advisory_packages.get_or_add(
-                AdvisoryPackage(advisory_id=canonical.id, package_id=package.id)
-            )
-        return canonical
+            if uow.advisory_packages.find(canonical.id, package.id) is None:
+                added(
+                    uow.advisory_packages.get_or_add(
+                        AdvisoryPackage(advisory_id=canonical.id, package_id=package.id)
+                    )
+                )
+        return canonical, written
 
     def advisory_names(self, finding_ids: Collection[UUID]) -> dict[UUID, AdvisoryNames]:
         """Each finding's advisory names, canonical first, then every alias, in batched reads:
@@ -1652,8 +1725,9 @@ class ExposureService:
         self, run_order_id: UUID | None = None
     ) -> list[AdvisoryDocumentsRefresh]:
         """Keep the documents for every advisory a finding names, from each registered source:
-        CVE ids to the CVE List, NVD and Red Hat, GHSA ids to `ghsa`. A failed source keeps its
-        last manifest and says why (`ok` false); when every source asked fails, it raises."""
+        CVE ids to the CVE List, NVD and the vendor sources, GHSA ids to `ghsa`. A failed source
+        keeps its last manifest and says why (`ok` false); when every source asked fails, it
+        raises."""
         linked = self._names_of(self._findings.linked_advisory_ids())
         names = list(linked.values())
         cves = sorted({c for n in names for c in n.cves})
@@ -1811,11 +1885,9 @@ class ExposureService:
         """The scores a kept document states: its bytes checked against the manifest's digest,
         every score from the record asked for (a source can answer with another one)."""
         raw = self._objects.read(_document_object(source, entry.digest), entry.digest)
-        named = record_ids(_DOCUMENT_PREFIX[source], raw)
-        if not named:  # an NVD reply with no vulnerability: the record asked for isn't in it
-            raise ValidationError(f"{source}: {identifier}: the document names no record")
-        if any(i.casefold() != identifier.casefold() for i in named):
-            raise ValidationError(f"{source}: {identifier}: the document is {', '.join(named)}'s")
+        _checked_record(source, identifier, raw)
+        if source in _CSAF_SCORES_OF:  # each document names its own publisher and products (D2)
+            return _CSAF_SCORES_OF[source](raw, identifier, acquired_at=entry.acquired_at)
         if source not in _VENDOR_SCORES_OF:
             return _SCORES_OF[source](raw, acquired_at=entry.acquired_at)
         publisher = self._feed_sources.get(source).publisher
@@ -2018,8 +2090,9 @@ class ExposureService:
         ref = self._inventory.get_ref(repository_ref_id)
         records: dict[str, AdvisoryRecord | None] = {}
         groups: list[tuple[AdvisoryRecord | None, list[ScannerMatch]]] = []
-        # one bucket per package pin; within it, a match joins the group sharing an advisory name
-        buckets: dict[tuple[Ecosystem, str, str], list[tuple[set[str], int]]] = {}
+        # one bucket per package pin (ecosystem, name, distribution, fork, installed version: the
+        # plan's correlation key); within it, a match joins the group sharing an advisory name
+        buckets: dict[tuple[Ecosystem, str, str | None, bool, str], list[tuple[set[str], int]]] = {}
         # canonical order: the same matches give the same bytes whatever order the scanners
         # emitted them in (a re-recorded run must be byte-identical: `recorded_order`)
         for match in sorted(matches, key=_match_key):
@@ -2034,6 +2107,8 @@ class ExposureService:
             key = (
                 match.ecosystem,
                 package_name(match.ecosystem, match.module),
+                match.distribution,
+                match.fork is True,
                 _version_token(match.installed_version, match.ecosystem),
             )
             bucket = buckets.setdefault(key, [])
@@ -2052,6 +2127,9 @@ class ExposureService:
             failed |= _names(records.get(advisory), advisory)
         for record, members in groups:
             result = self._adjudicated(ref, record, members, answered)
+            # every contributing tool's location, cited
+            cited = tuple(sorted({where for m in members for where in m.locations}))
+            result = result.model_copy(update={"locations": cited})
             names = set().union(*(_names(record, m.advisory) for m in members))
             if result.outcome is MatchOutcome.NOT_AFFECTED and failed & names:
                 result = result.model_copy(
@@ -2095,6 +2173,12 @@ class ExposureService:
             module=first.module,
             ecosystem=eco,
             installed_version=version,
+            # what a tool stated, never made up: the report's identity of the package (D33)
+            purl=next((m.purl for m in members if m.purl), None),
+            # a fork's group is the fork; else an explicit "not a fork" any tool stated is kept
+            fork=True
+            if first.fork is True
+            else (False if any(m.fork is False for m in members) else None),
             vulnerable_range=(statement.vulnerable_range or None) if statement else None,
             fixed_version=statement.fixed_in(version) if statement else None,
         )
@@ -2140,6 +2224,25 @@ class ExposureService:
                 govulncheck_trace=tuple(observed.govulncheck_trace or ()) if observed else (),
                 finding_id=found.analysis.finding_id if found else None,
                 rationale=rationale,
+            )
+
+        def eliminated(
+            found: _Recorded, classification: ImpactClassification, rationale: str
+        ) -> MatchAdjudication:
+            # an impact analysis reads the imported package of no distribution: it never
+            # eliminates a fork's match or one distribution's build (D28, D33, D7)
+            if first.fork is True or first.distribution is not None:
+                whose = "fork" if first.fork is True else f"distribution {first.distribution}"
+                return finding(
+                    f"{rationale}; but that is the imported package's analysis, never this "
+                    f"{whose}'s: no elimination",
+                    gap=ImpactState.UNDETERMINED,
+                    found=found,
+                    classification=None if first.fork is True else classification,
+                    evidence=DependencyEvidenceLevel.MANIFEST,
+                )
+            return self._not_affected(
+                dependency, aliases, scanners, found, classification, rationale
             )
 
         if record is None:
@@ -2210,10 +2313,7 @@ class ExposureService:
                 None,
             )
             if absent is not None and answer.state == ImpactState.NOT_IMPORTED:
-                return self._not_affected(
-                    dependency,
-                    aliases,
-                    scanners,
+                return eliminated(
                     absent,
                     ImpactClassification.NOT_IMPORTED,
                     f"impact analysis {absent.analysis.artifact_id}: {first.module} is not in "
@@ -2268,10 +2368,7 @@ class ExposureService:
                     evidence=DependencyEvidenceLevel.MANIFEST,
                     conflict=conflict,
                 )
-            return self._not_affected(
-                dependency,
-                aliases,
-                scanners,
+            return eliminated(
                 found,
                 ImpactClassification.VERSION_NOT_IN_RANGE,
                 f"impact analysis {found.analysis.artifact_id}: {first.module} {version} is "
@@ -3178,7 +3275,10 @@ class ExposureService:
         self, source: str, identifiers: Sequence[str], run_order_id: UUID | None = None
     ) -> DocumentRefresh:
         """Snapshot a manifest of exactly these identifiers' documents, a failed fetch keeping the
-        last one; nothing fetched (or nothing asked) raises and writes nothing."""
+        last one, except a vendor's withdrawn one: a `vex` 404 for a document the last manifest
+        held, dropped only when the source serves another that states its own record in the
+        same refresh. Nothing fetched (or nothing asked) raises and writes nothing, so a source
+        answering 404 to every document withdraws none."""
         provider = self._feed_source(source)
         wanted = list(dict.fromkeys(map(_canonical, identifiers)))
         if not wanted:
@@ -3189,23 +3289,42 @@ class ExposureService:
         fetched: list[str] = []
         failed: list[DocumentFailure] = []
         carried: list[str] = []
+        gone: list[DocumentFailure] = []
+        served: list[tuple[str, FeedDocument]] = []  # what may corroborate a withdrawal
         for identifier in wanted:
             last = held.get(identifier)
             try:
                 entry = self._fetch_document(source, provider, identifier)
             except (ServiceError, ValidationError) as e:
                 error = _redacted(str(e))
+                withdrawable = source in _WITHDRAWN_WHEN_GONE and last is not None
+                if withdrawable and getattr(e, "status", None) == 404:
+                    gone.append(DocumentFailure(identifier=identifier, error=error))
+                    continue
                 log.warning("%s: %s not fetched: %s", source, identifier, error)
                 failed.append(DocumentFailure(identifier=identifier, error=error))
                 if last is not None and self._still_held(source, last):
                     documents[identifier] = last
                     carried.append(identifier)
                 continue
+            if source in _WITHDRAWN_WHEN_GONE:
+                served.append((identifier, entry))
             # unchanged content keeps its first fetch time, so an unchanged refresh is the same
             # manifest bytes (one artifact, and a retry the snapshot check recognizes)
             unchanged = last is not None and last.digest == entry.digest
             documents[identifier] = last if unchanged and last is not None else entry
             fetched.append(identifier)
+        # read only when a held document may be withdrawn, and only until one is readable
+        if gone and not any(self._states_record(source, *each) for each in served):
+            # nothing the source served corroborates its 404s: an outage keeps the last ones
+            for missing in gone:
+                log.warning("%s: %s not fetched: %s", source, missing.identifier, missing.error)
+                failed.append(missing)
+                last = held[missing.identifier]
+                if self._still_held(source, last):
+                    documents[missing.identifier] = last
+                    carried.append(missing.identifier)
+            gone = []
         if not fetched:
             raise ServiceError(
                 f"{source}: no document fetched ({len(failed)} failed, each logged; "
@@ -3213,10 +3332,27 @@ class ExposureService:
             )
         raw = FeedDocumentManifest(source=source, documents=documents).to_bytes()
         key = ObjectKey.parse(f"feeds/{source}/manifests/{sha256_hex(raw)}.json")
-        self._snapshot(_documents_feed(source), key, raw, run_order_id)
+        snapshot = self._snapshot(_documents_feed(source), key, raw, run_order_id)
+        superseded = snapshot is SnapshotOutcome.SUPERSEDED
+        withdrawn = [] if superseded else [missing.identifier for missing in gone]
+        if withdrawn and snapshot is SnapshotOutcome.RECORDED:
+            log.info("%s: %d document(s) withdrawn (404), dropped", source, len(withdrawn))
         return DocumentRefresh(
-            source=source, fetched=tuple(fetched), failed=tuple(failed), carried=tuple(carried)
+            source=source,
+            fetched=tuple(fetched),
+            failed=tuple(failed),
+            carried=tuple(carried),
+            withdrawn=tuple(withdrawn),
         )
+
+    def _states_record(self, source: str, identifier: str, entry: FeedDocument) -> bool:
+        """Whether a fetched document is one the build reads: it states the record it was asked
+        for and its scores parse (`_document_scores`, the builder's own read)."""
+        try:
+            self._document_scores(source, identifier, entry)
+        except (ValidationError, NotFoundError, IntegrityError):
+            return False
+        return True
 
     def document_manifest(self, source: str) -> FeedDocumentManifest | None:
         """The source's latest document manifest; None before its first refresh."""
@@ -3268,9 +3404,12 @@ class ExposureService:
         ref = self._objects.put(_document_object(source, sha256_hex(result.data)), result.data)
         return FeedDocument(digest=ref.sha256, acquired_at=result.acquisition.acquired_at)
 
-    def _snapshot(self, feed: str, key: ObjectKey, raw: bytes, run_order_id: UUID | None) -> None:
+    def _snapshot(
+        self, feed: str, key: ObjectKey, raw: bytes, run_order_id: UUID | None
+    ) -> SnapshotOutcome:
         """Record the bytes and the feed's snapshot; the retry checks run after the artifact
-        insert, which serializes writers of the kind, so concurrent refreshes see each other."""
+        insert, which serializes writers of the kind, so concurrent refreshes see each other.
+        Says whether it recorded them, a retry found them recorded, or a newer order holds."""
         ref = self._objects.put(key, raw)
         with self._uow as uow:
             artifact = record_artifact(
@@ -3280,11 +3419,12 @@ class ExposureService:
             latest = uow.feed_snapshots.latest(feed)
             if run_order_id is not None and latest is not None:
                 if latest.run_order_id == run_order_id and latest.artifact_id == artifact.id:
-                    return  # a retry that kept the same bytes
+                    return SnapshotOutcome.REPEATED  # a retry that kept the same bytes
                 if latest.run_order_id != run_order_id and uow.feed_snapshots.for_run_order(
                     feed, run_order_id
                 ):
-                    return  # a late retry of an order a newer one has superseded
+                    # a late retry of an order a newer one has superseded
+                    return SnapshotOutcome.SUPERSEDED
             now = self._clock.now()
             # strictly after the latest, so a clock that stepped back can't hide this manifest
             if latest is not None and now <= latest.retrieved_at:
@@ -3295,12 +3435,28 @@ class ExposureService:
                 )
             )
             uow.commit()
+        return SnapshotOutcome.RECORDED
 
     def _required_payload(self, feed: FeedName) -> bytes:
         payload = self.feed_payload(feed)
         if payload is None:
             raise NotFoundError(f"feed {feed}: never fetched; refresh it first")
         return payload
+
+
+def _checked_record(source: str, identifier: str, raw: bytes) -> None:
+    """Refuse a document that doesn't state the record asked for: a source can answer with
+    another one."""
+    kind = _DOCUMENT_PREFIX[source]
+    named = record_ids(kind, raw)
+    if not named:  # an NVD reply with no vulnerability: the record asked for isn't in it
+        raise ValidationError(f"{source}: {identifier}: the document names no record")
+    names = {i.casefold() for i in named}
+    if identifier.casefold() not in names or (kind not in _MANY_RECORDS and len(names) > 1):
+        # the count, never the document's own ids: the refusal is logged
+        raise ValidationError(
+            f"{source}: {identifier}: the document states another record ({len(names)} named)"
+        )
 
 
 _Items = list[tuple[str | None, list[AdvisoryIdentifier]]]
@@ -3533,14 +3689,31 @@ def _match_key(match: ScannerMatch) -> tuple[str, ...]:
     """A scanner match's place in the canonical order: package pin, then advisory and scanner."""
     eco = match.ecosystem
     name = package_name(eco, match.module)
-    return (str(eco), name, match.installed_version, match.advisory, match.module, match.scanner)
+    return (
+        str(eco),
+        name,
+        match.distribution or "",
+        str(match.fork is True),
+        match.installed_version,
+        match.advisory,
+        match.module,
+        match.scanner,
+        match.purl or "",
+    )
 
 
 def _result_key(result: MatchAdjudication) -> tuple[str, ...]:
     """A result's place in the canonical order: ecosystem, package, installed version, advisory."""
     dep = result.dependency
     name = package_name(dep.ecosystem, dep.module)
-    return (str(dep.ecosystem), name, dep.installed_version, dep.advisory)
+    return (
+        str(dep.ecosystem),
+        name,
+        dep.purl or "",
+        str(dep.fork is True),
+        dep.installed_version,
+        dep.advisory,
+    )
 
 
 def _lead_key(lead: MatchLead) -> tuple[str, ...]:
@@ -3658,6 +3831,22 @@ class StoredAdvisories:
     def __init__(self, uow: TraustUnitOfWork) -> None:
         self._uow = uow
 
+    def hold(self) -> None:
+        """Until the caller's transaction ends, the one writer of advisory links or recorder
+        reading them (PostgreSQL's lock; SQLite has one writer)."""
+        with self._uow as uow:
+            uow.advisories.lock_links()
+
+    def clock_past(self) -> bool:
+        """Whether the database clock has passed the newest advisory and link."""
+        with self._uow as uow:
+            return uow.advisories.clock_past_links()
+
+    def any_since(self, at: datetime) -> bool:
+        """Whether any advisory or link is dated at or after `at`."""
+        with self._uow as uow:
+            return uow.advisories.any_link_since(at)
+
     def canonical(self, identifier: str) -> Advisory | None:
         """The canonical advisory a stored identifier or alias names."""
         with self._uow as uow:
@@ -3666,26 +3855,63 @@ class StoredAdvisories:
                 return found
             return uow.advisories.get(found.alias_of_id)
 
-    def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
-        """The one ecosystem in which the stored advisory names `module`; None when it names
-        the module in none or in more than one, so an ecosystem is never guessed."""
-        ecosystems = self.ecosystems_of(advisory_id, module)
-        return next(iter(ecosystems)) if len(ecosystems) == 1 else None
-
-    def ecosystems_of(self, advisory_id: UUID, module: str) -> frozenset[str]:
-        """Every ecosystem in which the stored advisory names `module`."""
+    def kept(self, identifier: str, module: str) -> KeptAdvisory | None:
+        """What the store keeps under `identifier` for `module`, to read it as of a time (D31);
+        None when it keeps no such advisory."""
         with self._uow as uow:
-            packages = (
-                uow.packages.get(link.package_id)
-                for link in uow.advisory_packages.list_for_advisory(advisory_id)
-            )
-            ecosystems = {
-                p.ecosystem
-                for p in packages
-                if p is not None
-                and stored_name(p.ecosystem, p.name) == stored_name(p.ecosystem, module)
-            }
-        return frozenset(ecosystems)
+            named = uow.advisories.find_by_identifier(identifier)
+        canonical = self.canonical(identifier)
+        if named is None or canonical is None or canonical.id is None:
+            return None
+        assert named.created_at is not None
+        return KeptAdvisory(named.created_at, canonical, self._links(canonical.id, module))
+
+    def _links(self, advisory_id: UUID, module: str) -> tuple[tuple[str, datetime], ...]:
+        """(ecosystem, when the link was kept) for each package of the advisory named `module`."""
+        with self._uow as uow:
+            links = uow.advisory_packages.list_for_advisory(advisory_id)
+            packages = {p.id: p for p in uow.packages.list_by_ids({k.package_id for k in links})}
+        found = []
+        for link in links:
+            package = packages[link.package_id]
+            if stored_name(package.ecosystem, package.name) == stored_name(
+                package.ecosystem, module
+            ):
+                assert link.created_at is not None
+                found.append((package.ecosystem, link.created_at))
+        return tuple(found)
+
+
+@dataclass(frozen=True, slots=True)
+class KeptAdvisory:
+    """An advisory as the store keeps it under one name, for one module: when that name was
+    kept, its canonical advisory, and when each link naming the module was kept. Advisories
+    and their links are append-only (contracts 0012), so what it held at a time is exact."""
+
+    named_at: datetime
+    canonical: Advisory
+    links: tuple[tuple[str, datetime], ...]
+
+    @property
+    def ecosystem(self) -> str | None:
+        """The one ecosystem its links name the module in; None for none or several, so an
+        ecosystem is never guessed."""
+        return _one_ecosystem(e for e, _ in self.links)
+
+    # strictly before `at`: a recording's links are dated before its audit (on SQLite, whose
+    # clock is millisecond-grained, the recording waits for its clock to pass the newest link:
+    # `AdvisoryRepository.lock_links`), and a link a feed writes in the audit's millisecond after
+    # it was never read
+    def canonical_as_of(self, at: datetime) -> Advisory | None:
+        return self.canonical if self.named_at < at else None
+
+    def ecosystem_as_of(self, at: datetime) -> str | None:
+        return _one_ecosystem(e for e, kept in self.links if kept < at)
+
+
+def _one_ecosystem(ecosystems: Iterable[str]) -> str | None:
+    found = set(ecosystems)
+    return found.pop() if len(found) == 1 else None
 
 
 def _exposure_candidate(
@@ -3907,13 +4133,39 @@ class AdvisoryCvssCache:
             return parsed
 
 
+class StoredPackages:
+    """The packages findings are filed against, in the caller's transaction: the findings
+    domain's one door onto the packages table (a vendor's scope matches them, D2)."""
+
+    def file(self, uow: TraustUnitOfWork, ecosystem: str, name: str) -> Package:
+        return uow.packages.get_or_add(Package(ecosystem=ecosystem, name=name))
+
+    def filed(
+        self, uow: TraustUnitOfWork, filed: Mapping[UUID, tuple[UUID, str | None]]
+    ) -> dict[UUID, FindingPackage]:
+        """Each finding's package, from its stored (package id, distribution), with one read of
+        the packages named; one whose ecosystem no vendor's product can name is absent."""
+        if not filed:
+            return {}
+        stored = {p.id: p for p in uow.packages.list_by_ids({p for p, _ in filed.values()})}
+        return {
+            finding_id: found
+            for finding_id, (package_id, distribution) in filed.items()
+            if (package := stored.get(package_id)) is not None
+            and (found := FindingPackage.of(package.ecosystem, package.name, distribution))
+            is not None
+        }
+
+
 class AdvisoryCvssReader:
     """The latest `advisory-cvss` build, read in the caller's transaction: the door every
-    view's authority scores come through; inside `pinned`, which build is read once."""
+    view's authority scores come through; inside `pinned`, which build is read once.
+    `packages`: what those scores' vendor scopes are matched against."""
 
     def __init__(self, objects: ObjectStore, cache: AdvisoryCvssCache) -> None:
         self._objects = objects
         self._cache = cache
+        self.packages = StoredPackages()
         self._pinned = 0
         self._latest: tuple[FeedSnapshot | None] | None = None
 

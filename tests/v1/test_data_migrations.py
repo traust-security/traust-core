@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 import sqlalchemy as sa
 
-from tests.v1.conftest import SQL_BACKENDS, contract_db
+from tests.v1.conftest import PG_URL, SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed, apart
 from traust_core.v1 import data_migrations
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
@@ -101,6 +101,54 @@ def test_an_existing_store_gets_every_findings_score_from_the_fold(
                 )
             }
         assert again == rows
+
+
+VENDOR_ENTRY = "0006_finding_current_vendor_cvss_backfill"
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_an_existing_store_restamps_every_findings_score_under_the_vendor_source(
+    backend: str, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from traust_core.v1.models.cvss import CvssPublisher, CvssScore, CvssSource
+    from traust_core.v1.services.exposure import StoredPackages
+
+    with contract_db(backend, tmp_path) as engine:
+        finding_table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
+        with SqlTraustUnitOfWork(engine) as uow:
+            seed = Seed(uow)
+            repository = seed.repository(url="https://github.com/example/backfill-vendor")
+            advisory = seed.advisory()
+            found = seed.finding(repository, advisory_id=advisory.id, advisory_match="confirmed")
+            seed.occurrence(found, seed.assessment(seed.repository_ref(repository)), severity="low")
+            uow.commit()
+        vendor = CvssScore(
+            source=CvssSource.VENDOR,
+            version="3.1",
+            vector=HIGH,
+            score=Decimal("7.5"),
+            document="rh-cve:CVE-2099-0101",
+            publisher=CvssPublisher(name="Example Vendor", namespace="https://vendor.example"),
+        )
+        cvss = SimpleNamespace(
+            packages=StoredPackages(),
+            read=lambda uow, ids: SimpleNamespace(scores={advisory.id: (vendor,)}),
+        )
+        with engine.begin() as conn:  # the store before the vendor source: entry pending
+            conn.exec_driver_sql(f"UPDATE {finding_table} SET current_cvss_score = NULL")
+            conn.exec_driver_sql(f"DELETE FROM core_upgrade WHERE name = '{VENDOR_ENTRY}'")
+
+        assert [entry.name for entry in data_migrations.pending(engine)] == [VENDOR_ENTRY]
+        applied = data_migrations.run(engine, cvss=cvss)  # type: ignore[arg-type]
+
+        assert [entry.name for entry in applied] == [VENDOR_ENTRY]
+        with engine.connect() as conn:
+            row = conn.exec_driver_sql(
+                f"SELECT current_severity, current_cvss_score FROM {finding_table}"
+            ).one()
+        assert (row[0], Decimal(str(row[1]))) == ("high", Decimal("7.5"))
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
@@ -406,3 +454,142 @@ def test_a_database_gone_before_the_lock_is_a_one_line_refusal() -> None:
     ):
         pass
     assert "db.internal" not in str(refused.value)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_carrying_a_later_upgrade_than_one_it_lacks_is_refused(
+    backend: str, tmp_path: Path
+) -> None:
+    # missing one 0012 guard yet carrying 0013's columns: the runner would replay 0013 onto
+    # columns it already has, so the plan names the gap instead of half-replaying it
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        with engine.begin() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("DROP TRIGGER advisory_package_reject_delete")
+            else:
+                conn.exec_driver_sql(
+                    "DROP TRIGGER advisory_package_reject_mutation ON traust.advisory_package"
+                )
+        with pytest.raises(StoreRefused, match=r"carries 0013_.* lacks 0012_advisory_append_only"):
+            data_migrations.plan_channel(engine)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not PG_URL, reason="TRAUST_TEST_DATABASE_URL not set")
+def test_a_replica_only_advisory_guard_never_proves_0012(tmp_path: Path) -> None:
+    # a replica-only trigger never fires for an ordinary session, so it guards nothing
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db("postgres", tmp_path) as engine:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "ALTER TABLE traust.advisory ENABLE REPLICA TRIGGER advisory_reject_mutation"
+            )
+        with pytest.raises(StoreRefused, match="lacks 0012_advisory_append_only"):
+            data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_carrying_0013s_columns_without_one_of_its_guards_is_refused(
+    backend: str, tmp_path: Path
+) -> None:
+    # 0013 is proved by its columns and every guard it adds; with the columns there it can't
+    # run again, so a store missing one guard is refused, never stamped nor replayed
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        with engine.begin() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("DROP TRIGGER decision_reject_nonpositive_rowid")
+            else:
+                conn.exec_driver_sql("DROP TRIGGER decision_reject_delete ON traust.decision")
+        with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
+            data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_whose_decision_update_guard_is_older_than_0013_is_refused(
+    backend: str, tmp_path: Path
+) -> None:
+    # 0013 recreates the update guard to cover the move columns: 0007's guard of the same name
+    # (or, on PostgreSQL, one made replica-only) leaves moves editable, so 0013 isn't proved
+    from tests.v1.conftest import _guard_as_of
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        with engine.begin() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("DROP TRIGGER decision_reject_update")
+                conn.exec_driver_sql(
+                    _guard_as_of("0007_decision_challenged_cvss_vector", "decision_reject_update")
+                )
+            else:
+                conn.exec_driver_sql(
+                    "ALTER TABLE traust.decision ENABLE REPLICA TRIGGER decision_reject_mutation"
+                )
+        with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
+            data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_lacking_a_0012_guard_with_0013_partly_present_is_refused(
+    backend: str, tmp_path: Path
+) -> None:
+    # 0013's columns with its older update guard, and one 0012 guard missing: replaying 0012
+    # then 0013 would stop on the columns, so the refusal counts the partly present 0013
+    from tests.v1.conftest import _guard_as_of
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        with engine.begin() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("DROP TRIGGER advisory_package_reject_delete")
+                conn.exec_driver_sql("DROP TRIGGER decision_reject_update")
+                conn.exec_driver_sql(
+                    _guard_as_of("0007_decision_challenged_cvss_vector", "decision_reject_update")
+                )
+            else:
+                conn.exec_driver_sql(
+                    "DROP TRIGGER advisory_package_reject_mutation ON traust.advisory_package"
+                )
+                conn.exec_driver_sql(
+                    "ALTER TABLE traust.decision DISABLE TRIGGER decision_reject_mutation"
+                )
+        with pytest.raises(StoreRefused, match=r"carries 0013_.* lacks 0012_advisory_append_only"):
+            data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_without_0013s_move_audit_column_is_refused(backend: str, tmp_path: Path) -> None:
+    # every other 0013 object present, its move_assessment_id under another name: 0013 isn't
+    # carried whole and can't run again, so the store is refused, never stamped
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        table = "decision" if engine.dialect.name == "sqlite" else "traust.decision"
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"ALTER TABLE {table} RENAME COLUMN move_assessment_id TO audit")
+        with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
+            data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_carrying_0014s_table_without_one_of_its_guards_is_refused(
+    backend: str, tmp_path: Path
+) -> None:
+    # 0014 is proved by its table and every guard it adds; with the table there it can't run
+    # again, so a store missing one guard is refused, never stamped nor replayed
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        with engine.begin() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("DROP TRIGGER review_item_row_reject_delete")
+            else:
+                conn.exec_driver_sql(
+                    "DROP TRIGGER review_item_row_reject_truncate ON traust.review_item_row"
+                )
+        with pytest.raises(StoreRefused, match="carries part of 0014_review_item_row"):
+            data_migrations.plan_channel(engine)

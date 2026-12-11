@@ -1138,6 +1138,7 @@ class Context:
             ledger=None
             if self.config.ledger is None
             else partial(LedgerService, config=self.config.ledger),
+            packages=cvss.packages,
         )
         identity = self.config.identity
         spend = SpendService(
@@ -1517,6 +1518,7 @@ class Context:
                 comment_sources(self.forge_api, clock=self.clock),
                 StatementPolicy(),
                 settle_move=findings.settle_move,
+                hold_settlement=findings.hold_settlement,
             ),
             exposure=exposure,
             checkouts=self.checkouts,

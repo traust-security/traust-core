@@ -54,6 +54,11 @@ DECISION = TableSpec(
         sa.Column("folded_unverified", sa.Boolean, nullable=True),
         text_column("folded_policy_version", nullable=True),
         text_column("challenged_cvss_vector", nullable=True),
+        text_column("from_fingerprint_algo", nullable=True),
+        text_column("from_fingerprint", nullable=True),
+        text_column("to_fingerprint_algo", nullable=True),
+        text_column("to_fingerprint", nullable=True),
+        uuid_column("move_assessment_id", nullable=True),
     ),
     append_only=True,
 )
@@ -87,6 +92,16 @@ class DecisionRepository(RecordRepository[Decision], Protocol):
         ...
 
     def list_finding_ids_with_claims(self) -> list[UUID]: ...
+
+    def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
+        """These findings' recorded moves (a `baseline_rewrite` recording from and to), oldest
+        first, in bounded batches."""
+        ...
+
+    def clock_past_moves(self) -> bool:
+        """Whether the database clock has passed the newest recorded move: SQLite's is
+        millisecond-grained, and either may be set back."""
+        ...
 
     def list_finding_ids_with_validity(self, validity: Validity) -> list[UUID]:
         """Findings any decision ever judged `validity`: the candidates for that folded answer."""
@@ -266,6 +281,36 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
             .distinct()
         )
         return list(self._execute("findings with retained claims", stmt).scalars())
+
+    def clock_past_moves(self) -> bool:
+        if self._connection.dialect.name == "postgresql":
+            past = (
+                "SELECT coalesce(max(created_at) < clock_timestamp(), true) FROM traust.decision "
+                "WHERE from_fingerprint IS NOT NULL"
+            )
+            return bool(self._execute("clock past moves", past).scalar())
+        newest = "SELECT max(created_at) FROM decision WHERE from_fingerprint IS NOT NULL"
+        latest = self._execute("newest move", newest).scalar()
+        now = self._execute("now", "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").scalar()
+        return latest is None or str(latest) < str(now)
+
+    def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
+        c = self.table.c
+        found: list[Decision] = []
+        for batch in self._batches(finding_ids):
+            stmt = (
+                sa.select(self.table)
+                .where(
+                    c.finding_id.in_(batch),
+                    c.reason == DecisionReason.BASELINE_REWRITE,
+                    c.from_fingerprint.is_not(None),
+                )
+                .order_by(c.created_at, c.id)
+            )
+            found += [
+                self._to_record(r) for r in self._execute("rebaseline moves", stmt).mappings()
+            ]
+        return sorted(found, key=lambda d: (d.created_at, str(d.id)))
 
     def list_finding_ids_for_review(self) -> list[UUID]:
         c = self.table.c

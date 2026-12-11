@@ -8,7 +8,7 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, time
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 import pydantic
@@ -33,6 +33,7 @@ from traust_core.v1.models.artifacts import (
     ReportArtifact,
     RepoStateArtifact,
     ThreatModelArtifact,
+    VulnFindingsArtifact,
 )
 from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
@@ -117,7 +118,8 @@ from traust_core.v1.services.artifact_publishing import (
 )
 from traust_core.v1.services.cloud_config import CloudConfigCitations
 from traust_core.v1.services.findings.decisions import FindingDecisions
-from traust_core.v1.services.findings.exposures import with_exposures
+from traust_core.v1.services.findings.exposures import hold_links, with_exposures
+from traust_core.v1.services.findings.identity import moved
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.findings.service import FindingService
@@ -133,6 +135,10 @@ if TYPE_CHECKING:
     from traust_core.v1.services.operations import OpsService
 
 log = logging.getLogger(__name__)
+
+# The documents whose findings rows each bind their admitted finding (D31, computed from the
+# stored document): a report and a vuln scan, the two a rebaseline review holds.
+_ROW_SCHEMAS = frozenset({ReportArtifact.schema, VulnFindingsArtifact.schema})
 
 AUDIT_LINT = Lint(
     {
@@ -677,10 +683,10 @@ class AssessmentService:
             for entry, candidate in zip(doc.findings, candidates, strict=True):
                 if entry.fingerprint is None and entry.fingerprint_algo is None:
                     continue
-                native = self._intake.fingerprint(candidate)
-                if entry.fingerprint != native.value or entry.fingerprint_algo not in (
-                    None,
-                    native.algo,
+                if not any(
+                    entry.fingerprint == stamp.value
+                    and entry.fingerprint_algo in (None, stamp.algo)
+                    for stamp in self._intake.stamps(candidate)
                 ):
                     raise ValidationError(
                         f"report label {candidate.label}: fingerprint stamp mismatch"
@@ -813,7 +819,9 @@ class AssessmentService:
     ) -> tuple[Assessment, Artifact, IntakeResult]:
         """`_record` and the findings the document states, refused before anything is written.
         With `hold_moves`, a candidate that reports a recorded finding under another identity
-        waits for its rebaseline review (`FindingService.hold_moves`) instead of being admitted."""
+        waits for its rebaseline review (`FindingService.hold_moves`) instead of being admitted.
+        A replay of a report or a vuln scan is read and never checked against today's feed:
+        its rows bound as recorded (`row_findings`), with nothing admitted or held again."""
         if self._intake is None:
             raise ConfigError(f"recording {assessment.kind} findings needs finding intake")
         if hold_moves and self._findings is None:
@@ -822,18 +830,54 @@ class AssessmentService:
             raise ConfigError(
                 "recording findings needs assessment and intake to share a unit of work"
             )
-        candidates = with_exposures(doc, candidates, self._advisories)
-        with self._uow as uow:
+        with self._uow.write() as uow:
+            # no feed writes a link while this records (SQLite: write intent before any read;
+            # PostgreSQL: the link lock): one it wrote is committed before the audit row, so a
+            # read as of the audit sees exactly what this recording saw
+            if self._advisories is not None:
+                self._advisories.hold()
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
+            # the one lookup of this recording: a replay is told apart before any feed is read
+            replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
+            if replayed is not None and doc.schema in _ROW_SCHEMAS:
+                recorded, report = replayed
+                return recorded, report, self._replayed(recorded, doc)
+            # a replay writes nothing, so only a recording waits for the clock
+            hold_links(uow, self._advisories)
+            candidates = with_exposures(doc, candidates, self._advisories)
             self._intake.check(repository_id, candidates)
-            if hold_moves:
+            holds: list[tuple[UUID, int]] = []
+            if hold_moves and replayed is None:
                 # Before the audit row: its review then predates it, which is how settling
                 # finds the audits it holds (`FindingService._held`).
                 assert self._findings is not None
-                held = {m.label for m in self._findings.hold_moves(repository_id, candidates)}
-                candidates = [c for c in candidates if c.label not in held]
-            recorded, report = self._record(doc, assessment, artifact)
-            assert recorded.id is not None
+                reviews = {
+                    moved(m): item
+                    for m, item in self._findings.hold_moves(repository_id, candidates)
+                }
+                if reviews:  # the exact rows held: another row sharing a label is still admitted
+                    keys = self._intake.identities(candidates)
+                    holds = [(reviews[k], n) for n, k in enumerate(keys) if k in reviews]
+                    candidates = [
+                        c for c, k in zip(candidates, keys, strict=True) if k not in reviews
+                    ]
+            recorded, report = replayed or self._write(doc, assessment, artifact)
+            if holds:
+                # each held row's hold, in this recording's transaction (contracts
+                # `review_item_row`): a row is held exactly when one is recorded
+                assert self._findings is not None and report.id is not None
+                self._findings.hold_rows(report.id, holds)
+            assert recorded.id is not None and recorded.created_at is not None
+            linked_since = self._advisories is not None and self._advisories.any_since(
+                recorded.created_at
+            )
+            if replayed is None and linked_since:
+                # the clock went back after the check: a link this recording read would be
+                # dated at or after its audit, so a read as of the audit wouldn't see it
+                raise ConflictError(
+                    f"assessment {recorded.id}: the database clock is behind an advisory link "
+                    "this recording read; retry once it has passed it"
+                )
             taken = self._intake.accept(recorded.id, candidates)
             uow.commit()
         return recorded, report, taken
@@ -855,6 +899,23 @@ class AssessmentService:
             )
             stated.update(f for f in matched if f is not None)
         self._decisions.require_challengeable(repository_id, named - stated)
+
+    def _replayed(self, recorded: Assessment, doc: AssessmentArtifact) -> IntakeResult:
+        """What a replayed report or vuln scan admitted, read and never written: its rows bound
+        as recorded (`FindingIntake.row_findings`); a held row binds none until settled."""
+        assert self._intake is not None
+        rows = self._intake.row_findings(
+            recorded,
+            cast(ReportArtifact | VulnFindingsArtifact, doc),
+            advisories=self._advisories,
+        )
+        return IntakeResult(
+            findings={
+                Label(entry.id): finding_id
+                for entry, finding_id in zip(doc.findings, rows, strict=True)
+                if finding_id is not None
+            }
+        )
 
     def _prepare_record(
         self,
@@ -958,11 +1019,23 @@ class AssessmentService:
         assessment: Assessment,
         artifact: ArtifactRef | StagedArtifact[AssessmentArtifact],
     ) -> tuple[Assessment, Artifact]:
-        digest = sha256_hex(doc.payload)
         with self._uow as uow:
-            existing = self._recorded(assessment, doc.schema, (digest,))
+            existing = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
             if existing is not None:
                 return existing
+            written = self._write(doc, assessment, artifact)
+            uow.commit()
+        return written
+
+    def _write(
+        self,
+        doc: AssessmentArtifact,
+        assessment: Assessment,
+        artifact: ArtifactRef | StagedArtifact[AssessmentArtifact],
+    ) -> tuple[Assessment, Artifact]:
+        """`_record` once its lookup found no recording of the document."""
+        digest = sha256_hex(doc.payload)
+        with self._uow as uow:
             if isinstance(artifact, StagedArtifact):
                 if self._publisher is None:
                     raise ConfigError("recording staged bytes needs the original publisher")
@@ -1448,7 +1521,7 @@ class AssessmentService:
             doc = self.report(assessment_id)
             if doc is None:
                 raise NotFoundError(f"assessment {assessment_id} has no report artifact")
-            return self._intake.bindings(assessment, doc, strict=True)
+            return self._intake.bindings(assessment, doc, strict=True, advisories=self._advisories)
 
     def observation_target(
         self, *, repository_id: UUID | None = None, repo_url: str | None = None

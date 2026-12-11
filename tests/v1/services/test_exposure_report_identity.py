@@ -201,3 +201,142 @@ def test_many_impact_occurrences_cost_two_reads_not_one_per_occurrence(
 def _ids(engine: Engine, assessment_id: UUID) -> set[UUID]:
     with SqlTraustUnitOfWork(engine) as uow:
         return {o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)}
+
+
+CVE_ALIAS = "CVE-2023-44487"
+V_FORK = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
+V_A = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+V_B = "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+
+
+def _audit_of(*rows: dict[str, Any]) -> SecurityAuditArtifact:
+    body = copy.deepcopy(BODY)
+    template = body["findings"][0]
+    findings = [{**copy.deepcopy(template), **row} for row in rows]
+    body["findings"] = findings
+    ids = [f["id"] for f in findings]
+    for summary in body["findings_summary"]:
+        summary["finding_ids"] = [f["id"] for f in findings if f["severity"] == summary["severity"]]
+        summary["count"] = len(summary["finding_ids"])
+    body["executive_summary"]["severity_counts"] = {
+        k: sum(f["severity"] == k for f in findings)
+        for k in body["executive_summary"]["severity_counts"]
+    }
+    body["remediation_roadmap"] = [{**body["remediation_roadmap"][0], "addresses": ids}]
+    return SecurityAuditArtifact.from_document(body)
+
+
+def _row(label: str, path: str, vector: str, **dependency: Any) -> dict[str, Any]:
+    stated = {"advisory": str(GHSA), "module": "google.golang.org/grpc", "ecosystem": "go"}
+    return {
+        "id": label,
+        "title": f"{GHSA} in {(stated | dependency)['module']}",
+        "category": "supply-chain",
+        "cwes": ["CWE-400"],
+        "locations": [{"path": path, "lines": "7"}],
+        "cvss": {"vector": vector},
+        "severity": "high" if vector != V_FORK else "medium",
+        "dependency": stated | dependency,
+    }
+
+
+def _occurrences(engine: Engine, assessment_id: UUID) -> list[Any]:
+    with SqlTraustUnitOfWork(engine) as uow:
+        return uow.occurrences.list_for_assessment(assessment_id)
+
+
+def _paths(engine: Engine, occurrence_id: UUID | None) -> set[str]:
+    assert occurrence_id is not None
+    with SqlTraustUnitOfWork(engine) as uow:
+        return {loc.path for loc in uow.locations.list_for_occurrences([occurrence_id])}
+
+
+def test_one_advisory_across_scanning_points_is_one_finding_with_each_its_own_evidence(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """Plan test 15 (2026-12-10): a vuln scan names the CVE and an audit names its GHSA alias,
+    for one repository and package, at different paths. One finding UUID, one occurrence per
+    assessment each keeping its own locations, a replay changes neither count, and a later
+    impact-only occurrence doesn't hide the report's selected CVSS. A fork of the package and
+    two distributions' builds are each their own identity with their own UUID and CVSS basis."""
+    from tests.v1.services.test_assessment_record_findings import scan, scanned
+    from tests.v1.services.test_exposure_impact import GRPC
+    from traust_core.v1.models.dependencies import AdvisoryIdentifier
+
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    aliased = GRPC.model_copy(update={"aliases": (*GRPC.aliases, AdvisoryIdentifier(CVE_ALIAS))})
+    exposure = service(engine, aliased)
+    exposure.ingest_sbom(SAMPLE, app.id)
+    found = advisory_id(exposure)  # the GHSA, with its CVE alias, kept before either records
+    services = _services(engine, tmp_path)
+
+    def recorded(doc: Any, kind: AssessmentKind, day: int) -> UUID:
+        saved = services.assessment.record(
+            doc,
+            app.id,
+            kind,
+            "skill:test",
+            "0.1.0",
+            Provenance(
+                run_id=uuid4(),
+                source=SourceType.INTERACTIVE,
+                occurred_at=datetime(2026, 10, day, 9, tzinfo=UTC),
+            ),
+        )
+        assert saved.id is not None
+        return saved.id
+
+    swept = scan(
+        scanned(
+            "REPO-abcdef0-015",
+            "vendor/modules.txt",
+            2,
+            category="supply-chain",
+            dependency={
+                "advisory": CVE_ALIAS,
+                "module": "google.golang.org/grpc",
+                "ecosystem": "go",
+            },
+        )
+    )
+    audit = _audit_of(
+        _row("GRPC-1", "go.mod", VECTOR),
+        _row("FORK-1", "third_party/grpc/server.go", V_FORK, fork=True),
+        _row("LIB-A", "Containerfile", V_A, module="example-lib", ecosystem="rpm",
+             purl="pkg:rpm/vendor-a/example-lib@1.0-1?arch=x86_64"),
+        _row("LIB-B", "Containerfile", V_B, module="example-lib", ecosystem="rpm",
+             purl="pkg:rpm/vendor-b/example-lib@1.0-1?arch=x86_64"),
+    )  # fmt: skip
+    scan_id = recorded(swept, AssessmentKind.VULN_SCAN_CANONICAL, 21)
+    audit_id = recorded(audit, AssessmentKind.SECURE_CODE_CANONICAL, 22)
+
+    [scanned_occurrence] = _occurrences(engine, scan_id)
+    by_finding = {o.finding_id: o for o in _occurrences(engine, audit_id)}
+    finding_id = scanned_occurrence.finding_id
+    assert finding_id in by_finding and len(by_finding) == 4  # one UUID across both
+    assert _paths(engine, scanned_occurrence.id) == {"vendor/modules.txt"}
+    assert _paths(engine, by_finding[finding_id].id) == {"go.mod"}
+
+    assert recorded(swept, AssessmentKind.VULN_SCAN_CANONICAL, 21) == scan_id  # replays
+    assert recorded(audit, AssessmentKind.SECURE_CODE_CANONICAL, 22) == audit_id
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert len(uow.occurrences.list_for_finding(finding_id)) == 2
+        assert len(uow.occurrences.list_for_assessment(audit_id)) == 4
+
+    impact = exposure.record(
+        app.id, affected_doc(one(exposure.prepare(found, app.id))), provenance()
+    )
+    assert impact.finding_id == finding_id
+    views = {v.finding.id: v for v in services.findings.list_by_ids(list(by_finding))}
+    assert views[finding_id].cvss is not None and views[finding_id].cvss.vector == VECTOR
+    rows = services.findings.intake.row_findings(
+        services.assessment.get(audit_id),
+        audit,
+        advisories=services.findings._advisories,
+    )
+    own = dict(zip(["GRPC-1", "FORK-1", "LIB-A", "LIB-B"], rows, strict=True))
+    assert len(set(own.values())) == 4 and own["GRPC-1"] == finding_id
+    for label, vector in (("FORK-1", V_FORK), ("LIB-A", V_A), ("LIB-B", V_B)):
+        view = views[own[label]]
+        assert view.cvss is not None and view.cvss.vector == vector  # its own basis
