@@ -531,3 +531,31 @@ def test_a_store_whose_decision_update_guard_is_older_than_0013_is_refused(
                 )
         with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
             data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_lacking_a_0012_guard_with_0013_partly_present_is_refused(
+    backend: str, tmp_path: Path
+) -> None:
+    # 0013's columns with its older update guard, and one 0012 guard missing: replaying 0012
+    # then 0013 would stop on the columns, so the refusal counts the partly present 0013
+    from tests.v1.conftest import _guard_as_of
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        with engine.begin() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("DROP TRIGGER advisory_package_reject_delete")
+                conn.exec_driver_sql("DROP TRIGGER decision_reject_update")
+                conn.exec_driver_sql(
+                    _guard_as_of("0007_decision_challenged_cvss_vector", "decision_reject_update")
+                )
+            else:
+                conn.exec_driver_sql(
+                    "DROP TRIGGER advisory_package_reject_mutation ON traust.advisory_package"
+                )
+                conn.exec_driver_sql(
+                    "ALTER TABLE traust.decision DISABLE TRIGGER decision_reject_mutation"
+                )
+        with pytest.raises(StoreRefused, match=r"carries 0013_.* lacks 0012_advisory_append_only"):
+            data_migrations.plan_channel(engine)

@@ -52,6 +52,8 @@ class FingerprintInput(Model):
     locations: tuple[FingerprintLocation, ...] = ()
     # the finding's dependency is a fork (`dependency.fork`), never an import of the package
     fork: bool = False
+    # the distro package's distribution (`pkg:rpm/vendor-a/x`: `vendor-a`), only when one is set
+    distribution: str | None = None
 
     @classmethod
     def from_report(cls, finding: Mapping[str, Any], repo: str | None) -> FingerprintInput:

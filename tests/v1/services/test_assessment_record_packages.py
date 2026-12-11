@@ -874,3 +874,77 @@ def test_a_non_distro_purls_namespace_is_never_a_distribution(
     entry["dependency"] |= {"module": module, "ecosystem": ecosystem}
     (found,) = _filed(context, ref, entry)
     assert found.package_id is not None and found.distribution is None
+
+
+def test_two_distributions_at_one_path_are_two_findings_before_the_advisory_is_stored(
+    context: Any, ref: UUID
+) -> None:
+    """With the advisory not kept yet, each row is filed by its path. Two distributions'
+    packages at one path and weakness are two findings, each with its own distribution, and
+    a row naming no distribution keeps the path identity it had."""
+    path = "usr/lib/libexample.so"
+    (bare,) = _filed(context, ref, _distro("R-0", path))
+    rows = [
+        _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib@1.0-1"),
+        _distro("R-B", path, purl="pkg:rpm/vendor-b/example-lib@1.0-1"),
+        _distro("R-0", path),
+    ]
+    found = _filed(context, ref, *rows)
+    by_distribution = {f.distribution: f for f in found}
+    assert set(by_distribution) == {"vendor-a", "vendor-b", None}
+    assert len({f.id for f in found}) == 3
+    assert {f.fingerprint_algo for f in found} == {"v3"}
+    assert by_distribution[None].id == bare.id
+    assert by_distribution[None].fingerprint == bare.fingerprint
+
+
+def test_a_distribution_claiming_a_legacy_path_finding_re_keys_it_with_the_move_recorded(
+    context: Any, ref: UUID
+) -> None:
+    """A path finding filed before Core recorded a finding's package (keyed with no
+    distribution, no package recorded) is the first distribution's to claim: recording moves
+    it to that distribution's path key, the move recorded; another distribution's package at
+    the path is its own finding."""
+    from traust_core.v1.models.findings import REBASELINER
+
+    path = "usr/lib/libexample.so"
+    (legacy,) = _filed(context, ref, _distro("R-0", path))
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update().where(table.c.id == legacy.id).values(package_id=None)
+        )
+        uow.commit()
+    (claimed,) = _filed(context, ref, _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib"))
+    assert claimed.id == legacy.id and claimed.distribution == "vendor-a"
+    assert claimed.fingerprint != legacy.fingerprint
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [move] = uow.decisions.list_moves([legacy.id])
+    assert move.actor == REBASELINER
+    assert (move.from_fingerprint, move.to_fingerprint) == (legacy.fingerprint, claimed.fingerprint)
+    (other,) = _filed(context, ref, _distro("R-B", path, purl="pkg:rpm/vendor-b/example-lib"))
+    assert other.id != legacy.id and other.distribution == "vendor-b"
+
+
+def test_a_distro_path_rows_stamp_may_be_the_recipe_without_its_distribution(
+    context: Any, ref: UUID
+) -> None:
+    """The pinned report schema states the path recipe without a distribution: a distro row's
+    stamps are its own and that one (the row is filed under its own)."""
+    from traust_core.v1.models.findings import FindingCandidate
+
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
+    path = "usr/lib/libexample.so"
+    parts = [canon_repo(repository.url), path, "CWE-1395"]
+    plain = hashlib.sha256("|".join(parts).encode()).hexdigest()
+    named = hashlib.sha256("|".join([*parts, "distribution:vendor-a"]).encode()).hexdigest()
+    assert repository.id is not None
+    rows = report(_distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib")).findings
+    (candidate,) = FindingCandidate.of_report(rows, repository.id)
+    intake = context.services().findings.intake
+    assert [(s.algo, s.value) for s in intake.stamps(candidate)] == [("v3", named), ("v3", plain)]
+    stamped = _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib")
+    stamped |= {"fingerprint": plain, "fingerprint_algo": "v3"}
+    (filed,) = _filed(context, ref, stamped)
+    assert filed.fingerprint == named

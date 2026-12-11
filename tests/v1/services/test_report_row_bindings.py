@@ -5,7 +5,6 @@ settled; a settled move keeps every fingerprint the finding had (its recorded `f
 
 from __future__ import annotations
 
-import itertools
 from typing import Any
 from uuid import UUID
 
@@ -629,13 +628,18 @@ def test_held_audits_moving_a_finding_away_and_back_leave_it_on_the_newest(
         record(context, report(row), ref, container)
         for row in (at_a, at_b, at_a | {"title": "re-audited at the web manifest again"})
     ]
+    with SqlTraustUnitOfWork(context.database) as uow:
+        original = uow.findings.get(old).fingerprint
     _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
     with SqlTraustUnitOfWork(context.database) as uow:
         moved = uow.findings.get(old)
         moves = [d for d in uow.decisions.list_for_finding(old) if d.from_fingerprint]
-    assert len(moves) == 3
-    a = (moves[0].to_fingerprint_algo, moves[0].to_fingerprint)
-    assert (moved.fingerprint_algo, moved.fingerprint) == a
+    assert len(moves) == 3  # compared as a walk: two moves may share a millisecond
+    steps = [(m.from_fingerprint, m.to_fingerprint) for m in moves]
+    a = next(t for f, t in steps if f == original)
+    b = next(t for f, t in steps if f == a)
+    assert moved.fingerprint == a
+    assert sorted(steps) == sorted([(original, a), (a, b), (b, a)])
     assert all(_rows(context, audit) == [old] for audit in (first, *audits))
 
 
@@ -643,8 +647,8 @@ def test_held_audits_crossing_one_pair_of_identities_twice_record_every_step(
     context: Any, ref: UUID
 ) -> None:
     """Four re-audits hold one finding at A, B, A, then B. Each step's record names its own
-    audit, so the second A-to-B step is a move of its own and the history ends where the
-    finding does."""
+    audit (`move_assessment_id`), so the second A-to-B step is a move of its own and the
+    history ends where the finding does."""
     container = AssessmentKind.CONTAINER
     held = _widget("H-1", "package.json")
     held["dependency"].pop("ecosystem")
@@ -654,15 +658,17 @@ def test_held_audits_crossing_one_pair_of_identities_twice_record_every_step(
     at_b = held | {"locations": [{"path": "package.json"}, {"path": "api/package.json"}]}
     for n, row in enumerate((at_a, at_b, at_a, at_b)):
         record(context, report(row | {"title": f"re-audit {n}"}), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        original = uow.findings.get(old).fingerprint
     _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
     with SqlTraustUnitOfWork(context.database) as uow:
         moved = uow.findings.get(old)
         moves = uow.decisions.list_moves([old])
-    assert len(moves) == 4 and len({m.rationale for m in moves}) == 4
-    last = (moves[-1].to_fingerprint_algo, moves[-1].to_fingerprint)
-    assert (moved.fingerprint_algo, moved.fingerprint) == last
-    steps = [(m.from_fingerprint, m.to_fingerprint) for m in moves]
-    assert all(a[1] == b[0] for a, b in itertools.pairwise(steps))
+    # two moves may share a millisecond, so the steps are compared as a walk, not by row order
+    assert len(moves) == 4 and len({m.move_assessment_id for m in moves}) == 4
+    steps = sorted((m.from_fingerprint, m.to_fingerprint) for m in moves)
+    a, b = next(t for f, t in steps if f == original), moved.fingerprint
+    assert a != b and steps == sorted([(original, a), (a, b), (b, a), (a, b)])
 
 
 def test_settled_moves_through_two_advisories_link_the_newest(context: Any, ref: UUID) -> None:
@@ -684,12 +690,16 @@ def test_settled_moves_through_two_advisories_link_the_newest(context: Any, ref:
         "dependency": row["dependency"] | {"advisory": OTHER},
     }
     record(context, report(again), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        original = uow.findings.get(old).fingerprint
     _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
     with SqlTraustUnitOfWork(context.database) as uow:
         found = uow.findings.get(old)
         moves = [d for d in uow.decisions.list_for_finding(old) if d.from_fingerprint]
-    assert len(moves) == 2
-    assert (found.fingerprint, found.advisory_id) == (moves[-1].to_fingerprint, newer)
+    assert len(moves) == 2  # compared as a walk: two moves may share a millisecond
+    first_step = next(m.to_fingerprint for m in moves if m.from_fingerprint == original)
+    last = next(m.to_fingerprint for m in moves if m.from_fingerprint == first_step)
+    assert (found.fingerprint, found.advisory_id) == (last, newer)
 
 
 def test_a_finding_moved_onto_an_identity_another_left_after_a_report_never_takes_its_row(
@@ -709,6 +719,9 @@ def test_a_finding_moved_onto_an_identity_another_left_after_a_report_never_take
     _answer(context, _review_of(context, f1), f1, AttestationDecision.CONFIRM)
     third = record(context, report(wider, one | {"id": "X-1"}), ref, container)
     assert f2 not in _occurrences(context, third.id)  # X-1 held as F2's move
+    # held, X-1 binds nothing: F1 held its wider identity when the third report was admitted,
+    # never the one it left (its recorded `from`) beside it
+    assert _rows(context, third) == [f1, None]
     _answer(context, _review_of(context, f2), f2, AttestationDecision.CONFIRM)
     with SqlTraustUnitOfWork(context.database) as uow:
         assert (
@@ -755,3 +768,134 @@ def test_a_row_moved_from_after_its_repositorys_url_changed_still_binds(
     _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
     assert _rows(context, again) == [old]
     assert _rows(context, first) == [old]
+
+
+def test_a_feed_writing_an_alias_while_a_report_records_never_swaps_its_rows(
+    context: Any, ref: UUID
+) -> None:
+    """A feed keeps the advisory with A's stated id as its alias while a report of A and B is
+    recorded. The feed and the recording take one lock, so the recording reads the alias the
+    feed committed, never a link that is invisible to it yet dated before its audit: A and B
+    are the one exposure on every read, and the strict door covers what was admitted."""
+    import threading
+
+    from traust_core.v1.models.dependencies import AdvisoryRecord
+
+    if context.database.dialect.name != "postgresql":
+        pytest.skip("SQLite has one writer")
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+    row_a = _widget("A-1", "package.json", advisory=ALIAS)
+    row_b = _widget("B-1", "package.json")
+    row_b["dependency"].pop("ecosystem")
+    linked, go = threading.Event(), threading.Event()
+    recorded: list[Any] = []
+    failures: list[BaseException] = []
+
+    def feed() -> None:
+        try:
+            exposure = context.services().exposure
+            with SqlTraustUnitOfWork(context.database) as uow:
+                kept = AdvisoryRecord(identifier=ADVISORY, aliases=(ALIAS,), source="osv")
+                exposure._keep_advisory(uow, kept)
+                linked.set()
+                go.wait(10)
+                uow.commit()
+        except BaseException as error:
+            failures.append(error)
+            linked.set()
+
+    def recording() -> None:
+        try:
+            linked.wait(10)
+            recorded.append(record(context, report(row_a, row_b), ref, CODE))
+        except BaseException as error:
+            failures.append(error)
+
+    threads = [threading.Thread(target=feed), threading.Thread(target=recording)]
+    for thread in threads:
+        thread.start()
+    threads[1].join(2)  # without the lock the recording finishes while the feed is open
+    go.set()
+    for thread in threads:
+        thread.join(30)
+    assert failures == []
+    [assessment] = recorded
+    found = _by_algo(context, assessment.id)
+    assert set(found) == {"exposure-v1"}
+    assert _rows(context, assessment) == [found["exposure-v1"]] * 2
+    bound = context.services().assessment.intake_bindings(assessment.id).findings
+    assert bound == {"A-1": found["exposure-v1"], "B-1": found["exposure-v1"]}
+
+
+def test_a_finding_leaving_an_exposure_for_a_path_identity_drops_its_advisory(
+    context: Any, ref: UUID
+) -> None:
+    """A path finding is held by two re-audits: the older names a kept advisory (its package's
+    exposure), the newer one an advisory not kept (a path identity at a second manifest).
+    Confirming ends it on the newer path identity, with no advisory: never the older step's."""
+    container = AssessmentKind.CONTAINER
+    row = _widget("H-1", "package.json")
+    row["dependency"].pop("ecosystem")
+    first = record(context, report(row), ref, container)
+    (old,) = _occurrences(context, first.id)
+    kept = _store_advisory(context, ADVISORY)
+    _link_packages(context, kept, ("npm", "example-widget"))
+    record(context, report(row | {"title": "re-audited"}), ref, container)
+    wider = row | {
+        "title": "re-audited at a second manifest",
+        "locations": [{"path": "package.json"}, {"path": "web/package.json"}],
+        "dependency": row["dependency"] | {"advisory": OTHER},
+    }
+    record(context, report(wider), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = uow.findings.get(old)
+        moves = uow.decisions.list_moves([old])
+    assert len(moves) == 2
+    assert found.fingerprint_algo == "v3"
+    assert (found.advisory_id, found.advisory_match) == (None, None)
+
+
+def test_two_findings_swapping_identities_through_a_third_keep_each_reports_rows(
+    context: Any, ref: UUID
+) -> None:
+    """A report admits F1 at X and F2 at Y. Then F1 moves X to T, F2 moves Y to X and F1 moves
+    T to Y, each settled from its own audit. The first report still reads F1 at X and F2 at Y,
+    a report after the moves reads F1 at Y and F2 at X: a move applies to reports of its audit
+    and after it, an earlier report reads its `from` (contracts 0013)."""
+    import hashlib
+
+    from tests.v1.repositories.tables.conftest import Seed
+    from tests.v1.services.findings.test_rebaseline import attest
+    from traust_core.v1.models.findings import IdentityMove
+
+    container = AssessmentKind.CONTAINER
+    at_x = finding("X-1", "src/x.py", cwes=["CWE-79"])
+    at_y = finding("Y-1", "src/y.py", cwes=["CWE-79"])
+    first = record(context, report(at_x, at_y), ref, container)
+    f1, f2 = _rows(context, first)
+    assert f1 is not None and f2 is not None and f1 != f2
+    services = context.services()
+    with SqlTraustUnitOfWork(context.database) as uow:
+        x, y = (uow.findings.get(f).fingerprint for f in (f1, f2))
+        repository_ref = uow.repository_refs.get(ref)
+    t = hashlib.sha256(b"a third identity").hexdigest()
+    for finding_id, to in ((f1, t), (f2, x), (f1, y)):
+        with SqlTraustUnitOfWork(context.database) as uow:
+            audit = Seed(uow).assessment(repository_ref, kind="container")
+            uow.commit()
+        assert audit.id is not None
+        move = IdentityMove(
+            finding_id=finding_id,
+            label="X-1",
+            fingerprint_algo="v3",
+            fingerprint=to,
+            matched_by="path_set",
+        )
+        services.findings.intake.rebaseline(
+            [move], attest(services, finding_id), assessment_id=audit.id
+        )
+    later = record(context, report(at_y | {"id": "Y-2"}, at_x | {"id": "X-2"}), ref, container)
+    assert _rows(context, first) == [f1, f2]
+    assert _rows(context, later) == [f1, f2]  # Y-2 names F1 now, X-2 F2

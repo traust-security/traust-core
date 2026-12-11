@@ -601,7 +601,12 @@ def test_rebaseline_moves_are_the_baseline_rewrites_recording_from_and_to(seed: 
     """Contracts 0013: Core's own `baseline_rewrite` of a settled move, oldest first; a
     person's `baseline_rewrite` and a claim's carry no move."""
     finding, other = seed.finding(), seed.finding()
-    move = {"from_fingerprint_algo": "v3", "to_fingerprint_algo": "v3"}
+    audit = seed.assessment()
+    move = {
+        "from_fingerprint_algo": "v3",
+        "to_fingerprint_algo": "v3",
+        "move_assessment_id": audit.id,
+    }
     seed.decision(finding, reason="baseline_rewrite", validity=None)
     seed.decision(finding, reason="baseline_rewrite", artifact_id=seed.artifact().id)
     first = seed.decision(

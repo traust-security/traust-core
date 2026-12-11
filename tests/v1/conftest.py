@@ -308,6 +308,7 @@ def drop_since_rebaseline_move(connection: Any) -> None:
         "DROP TRIGGER decision_reject_rowid_replace",
         "DROP TRIGGER decision_reject_nonpositive_rowid",
         "DROP TRIGGER decision_reject_update",  # 0013's, which names the move columns
+        "ALTER TABLE decision DROP COLUMN move_assessment_id",
         "ALTER TABLE decision DROP COLUMN to_fingerprint",
         "ALTER TABLE decision DROP COLUMN to_fingerprint_algo",
         "ALTER TABLE decision DROP COLUMN from_fingerprint",

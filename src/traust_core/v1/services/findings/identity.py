@@ -120,8 +120,19 @@ ALGO_LADDER: tuple[Rung, ...] = (
 )
 
 
-def _digest(repo: str | None, paths: list[str], cwe: str, *, fork: bool = False) -> str:
+def _digest(
+    repo: str | None,
+    paths: list[str],
+    cwe: str,
+    *,
+    fork: bool = False,
+    distribution: str | None = None,
+) -> str:
     parts = [canon_repo(repo), ";".join(paths), cwe]
+    if distribution is not None:
+        # one distribution's package at a path is never another's; a finding naming no
+        # distribution keeps the identity it always had
+        parts.append(f"distribution:{distribution}")
     # a fork is never the import at its path; an import keeps the identity it always had
     payload = "|".join([*parts, "fork"] if fork else parts)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -129,8 +140,8 @@ def _digest(repo: str | None, paths: list[str], cwe: str, *, fork: bool = False)
 
 class IdentityPolicy:
     def match_key(self, finding: FingerprintInput, *, strict: bool = False) -> Fingerprint:
-        """The current recipe; a fork's adds its marker. strict refuses a finding with no
-        usable location."""
+        """The current recipe; a distro package's adds its distribution and a fork's its
+        marker, each only when set. strict refuses a finding with no usable location."""
         paths = _paths_v3(finding)
         if strict and not paths:
             raise ValidationError(
@@ -139,7 +150,13 @@ class IdentityPolicy:
                 "artifact the finding concerns, or use a controlled pseudo-path from "
                 "traust-contracts enums/v1/repo-scope-path.json"
             )
-        digest = _digest(finding.repo, paths, _cwe_v3(finding), fork=finding.fork)
+        digest = _digest(
+            finding.repo,
+            paths,
+            _cwe_v3(finding),
+            fork=finding.fork,
+            distribution=finding.distribution,
+        )
         return Fingerprint(ALGO_VERSION, digest)
 
     def exposure_key(self, repo: str, key: ExposureKey) -> Fingerprint:

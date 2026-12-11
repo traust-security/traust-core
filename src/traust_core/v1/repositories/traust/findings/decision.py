@@ -58,6 +58,7 @@ DECISION = TableSpec(
         text_column("from_fingerprint", nullable=True),
         text_column("to_fingerprint_algo", nullable=True),
         text_column("to_fingerprint", nullable=True),
+        uuid_column("move_assessment_id", nullable=True),
     ),
     append_only=True,
 )

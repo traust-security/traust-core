@@ -183,6 +183,15 @@ def reaudit(repository_id: UUID, paths: tuple[str, ...]) -> FindingCandidate:
     )
 
 
+def reaudited(engine: Engine, repo: UUID) -> UUID:
+    """The re-audit a move is settled from (its audit, contracts 0013)."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        run = Seed(uow).assessment(uow.repository_refs.list_for(repo)[0], kind="secure-code")
+        uow.commit()
+    assert run.id is not None
+    return run.id
+
+
 def attest(services: Any, finding_id: UUID, reason: str = "rebaseline_mapping") -> UUID:
     """A person accepts the finding's `reason` review, restating its severity as a baseline
     restatement; the accepted review item attests the move."""
@@ -204,9 +213,13 @@ def test_a_moved_finding_keeps_its_id_and_history(engine: Engine, services: Any)
     (move,) = services.findings.moves(repo, [again])
     assert (move.finding_id, move.matched_by) == (finding_id, "path_set")
     attested = attest(services, finding_id)
-    (moved,) = services.findings.intake.rebaseline([move], attested)
+    (moved,) = services.findings.intake.rebaseline(
+        [move], attested, assessment_id=reaudited(engine, repo)
+    )
     assert (moved.id, moved.fingerprint) == (finding_id, move.fingerprint)
-    assert services.findings.intake.rebaseline([move], attested) == [moved]
+    assert services.findings.intake.rebaseline(
+        [move], attested, assessment_id=reaudited(engine, repo)
+    ) == [moved]
     with SqlTraustUnitOfWork(engine) as uow:
         run = Seed(uow).assessment(uow.repository_refs.list_for(repo)[0], kind="secure-code")
         uow.commit()
@@ -236,7 +249,9 @@ def test_rebaseline_event_never_logs_unvalidated_fingerprints(
     move = move.model_copy(update={"fingerprint": secret})
     attested = attest(services, finding_id)
     with caplog.at_level(logging.INFO, logger="traust_core.v1.services.findings.intake"):
-        (moved,) = services.findings.intake.rebaseline([move], attested)
+        (moved,) = services.findings.intake.rebaseline(
+            [move], attested, assessment_id=reaudited(engine, repo)
+        )
     assert moved.fingerprint == secret
     assert str(finding_id) in caplog.text
     assert secret not in caplog.text
@@ -256,11 +271,13 @@ def test_a_move_needs_a_person_s_mapping_decision_on_that_finding(
     ]
     for decision, error, message in cases:
         with pytest.raises(error, match=message):
-            services.findings.intake.rebaseline([move], decision)
+            services.findings.intake.rebaseline(
+                [move], decision, assessment_id=reaudited(engine, repo)
+            )
     with pytest.raises(ValidationError, match="needs a move"):
-        services.findings.intake.rebaseline([], cases[0][0])
+        services.findings.intake.rebaseline([], cases[0][0], assessment_id=uuid4())
     with pytest.raises(NotFoundError):
-        services.findings.intake.rebaseline([move], uuid4())
+        services.findings.intake.rebaseline([move], uuid4(), assessment_id=reaudited(engine, repo))
 
 
 def test_a_move_onto_a_held_fingerprint_conflicts(engine: Engine, services: Any) -> None:
@@ -272,7 +289,9 @@ def test_a_move_onto_a_held_fingerprint_conflicts(engine: Engine, services: Any)
         uow.commit()
     services.findings.intake.accept(run.id, [again])
     with pytest.raises(ConflictError, match="already holds"):
-        services.findings.intake.rebaseline([move], attest(services, finding_id))
+        services.findings.intake.rebaseline(
+            [move], attest(services, finding_id), assessment_id=reaudited(engine, repo)
+        )
 
 
 def test_moves_compare_one_repository(engine: Engine, services: Any) -> None:
@@ -309,7 +328,9 @@ def test_baseline_mapping_decisions_are_not_retained_claim_corrections(
         ),
         PERSON,
     )
-    (moved,) = services.findings.intake.rebaseline([move], accepted.id)
+    (moved,) = services.findings.intake.rebaseline(
+        [move], accepted.id, assessment_id=reaudited(engine, repo)
+    )
     assert moved.id == finding_id and moved.fingerprint == move.fingerprint
 
 
@@ -336,7 +357,7 @@ def test_a_settled_moves_record_is_proved_in_the_ledger_with_its_move(
             ledger=lambda batch: LedgerService(batch, LedgerConfig()),
             packages=StoredPackages(),
         )
-        intake.rebaseline([move], attested)
+        intake.rebaseline([move], attested, assessment_id=reaudited(engine, repo))
         uow.commit()
     with SqlTraustUnitOfWork(engine) as uow:
         decisions = uow.decisions.list_for_finding(finding_id)

@@ -1475,6 +1475,7 @@ class ExposureService:
             return check.model_copy(update={"conflict": conflict})
         best = matches[0]
         with self._uow as uow:
+            uow.advisories.lock_links()
             advisory = uow.advisories.find_by_identifier(best.identifier) or uow.advisories.add(
                 Advisory(
                     identifier=best.identifier,
@@ -1620,6 +1621,8 @@ class ExposureService:
         )
 
     def _keep_advisory(self, uow: TraustUnitOfWork, record: AdvisoryRecord) -> Advisory:
+        # one writer of links with any recording, so a recording reads links as of its audit
+        uow.advisories.lock_links()
         # Aliases join the first one already known, so one vulnerability keeps one canonical row.
         names = [record.identifier, *record.aliases]
         known = [a for a in map(uow.advisories.find_by_identifier, names) if a is not None]

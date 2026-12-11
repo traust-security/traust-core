@@ -166,11 +166,17 @@ def test_container_population_is_cumulative_image_scoped_and_decision_driven(
     assert all(not row.history for row in before_decision.findings)
     payload = json.loads(model.model_dump_json())
     assert {row["view"]["finding"]["id"] for row in payload["findings"]} == set(map(str, by_id))
-    # a history entry states the four move fields (contracts 0013), all null for no move
+    # a history entry states the five move fields (contracts 0013), all null for no move
     [entry] = next(r for r in payload["findings"] if r["view"]["finding"]["id"] == str(repeated))[
         "history"
     ]
-    moves = ("from_fingerprint_algo", "from_fingerprint", "to_fingerprint_algo", "to_fingerprint")
+    moves = (
+        "from_fingerprint_algo",
+        "from_fingerprint",
+        "to_fingerprint_algo",
+        "to_fingerprint",
+        "move_assessment_id",
+    )
     assert {k: entry[k] for k in moves} == dict.fromkeys(moves)
     # the container fold carries no report prose: the contract's finding_view states none
     assert all(

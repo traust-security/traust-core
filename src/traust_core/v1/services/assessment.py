@@ -831,6 +831,9 @@ class AssessmentService:
                 "recording findings needs assessment and intake to share a unit of work"
             )
         with self._uow as uow:
+            # no feed writes a link while this records: one it wrote is committed before the
+            # audit row, so a read as of the audit sees exactly what this recording saw
+            uow.advisories.lock_links()
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
             # the one lookup of this recording: a replay is told apart before any feed is read
             replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))

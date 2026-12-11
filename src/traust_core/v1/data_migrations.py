@@ -473,6 +473,14 @@ def _every(*sentinels: _Sentinel) -> _Every:
     return _Every(sentinels)
 
 
+def _some(carries: _Sentinel, inspector: sa.Inspector, postgres_store: bool) -> bool:
+    """Whether the store carries any of a script's objects: all of them, or part of a script
+    proved by several."""
+    if isinstance(carries, _Every):
+        return carries.partly(inspector, postgres_store)
+    return carries(inspector, postgres_store)
+
+
 _ADVISORY_GUARDS = ("advisory", "advisory_package")
 
 
@@ -560,8 +568,8 @@ def _verified_prefix(engine: Engine, shipped: list[contracts.Upgrade]) -> list[c
             # the runner would replay every later script, so a store carrying one of them
             # lacks an earlier script's objects (dropped or disabled since): refused, never
             # half-replayed
-            later = [n for n, c in sentinels if n in by_name and c(inspector, postgres)]
-            if isinstance(carries, _Every) and carries.partly(inspector, postgres):
+            later = [n for n, c in sentinels if n in by_name and _some(c, inspector, postgres)]
+            if isinstance(carries, _Every) and _some(carries, inspector, postgres):
                 later = [name, *later]
             if later:
                 carried = f"part of {name}" if later[0] == name else later[0]

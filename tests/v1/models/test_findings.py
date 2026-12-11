@@ -706,9 +706,9 @@ def test_tied_people_refuting_take_the_later_statement() -> None:
 
 def test_a_rebaseline_moves_statement_key_covers_its_move_and_time_only_when_it_has_one() -> None:
     """Core's own `baseline_rewrite` of a settled move is a statement of that move at its time,
-    for the audit its rationale names: another move, the same at another time, or for another
-    audit, is another statement; a decision recording no move keeps the key it always had
-    (contracts 0013 adds the columns)."""
+    settled from its audit: another move, the same at another time, or from another audit, is
+    another statement; a decision recording no move keeps the key it always had (contracts
+    0013 adds the columns)."""
     from traust_core.v1.models.findings import REBASELINER, Decision, statement_key
 
     plain = Decision(
@@ -725,6 +725,7 @@ def test_a_rebaseline_moves_statement_key_covers_its_move_and_time_only_when_it_
             "from_fingerprint": "fp-a",
             "to_fingerprint_algo": "v3",
             "to_fingerprint": "fp-b",
+            "move_assessment_id": uuid4(),
         }
     )
     assert statement_key(plain) == statement_key(
@@ -735,6 +736,6 @@ def test_a_rebaseline_moves_statement_key_covers_its_move_and_time_only_when_it_
         move.model_copy(update={"occurred_at": T0 + timedelta(days=1)})
     )
     assert statement_key(move) != statement_key(
-        move.model_copy(update={"rationale": "for another audit"})
+        move.model_copy(update={"move_assessment_id": uuid4()})
     )
-    assert statement_key(plain) == statement_key(plain.model_copy(update={"rationale": "edited"}))
+    assert statement_key(move) == statement_key(move.model_copy(update={"rationale": "retried"}))

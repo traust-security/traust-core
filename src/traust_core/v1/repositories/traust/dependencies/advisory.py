@@ -4,6 +4,8 @@ from collections.abc import Collection
 from typing import Protocol
 from uuid import UUID
 
+import sqlalchemy as sa
+
 from traust_core.v1.models.dependencies import Advisory
 from traust_core.v1.repositories.tables import (
     TRAUST,
@@ -37,6 +39,11 @@ class AdvisoryRepository(RecordRepository[Advisory], Protocol):
         ...
 
     def get_or_add(self, record: Advisory) -> Advisory: ...
+    def lock_links(self) -> None:
+        """Until the transaction ends, the one writer of advisory links or recorder reading
+        them (PostgreSQL; SQLite has one writer): a link is visible to a recording exactly when
+        its `created_at` precedes the recording's audit."""
+        ...
 
 
 class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
@@ -59,3 +66,10 @@ class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
         return self._get_or_add(
             record, ("identifier",), lambda: self.find_by_identifier(record.identifier)
         )
+
+    def lock_links(self) -> None:
+        if self._connection.dialect.name == "postgresql":
+            lock = sa.func.pg_advisory_xact_lock(
+                sa.func.hashtext("traust.advisory"), sa.func.hashtext("links")
+            )
+            self._execute("lock advisory links", sa.select(lock))
