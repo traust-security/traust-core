@@ -376,6 +376,7 @@ _COVERAGE_GAPS = frozenset(
         ImpactState.UNRESOLVED_MANIFEST,
     }
 )
+_EMPTY_SCOPE = "no repositories in scope: nothing here is judged"
 _UNCHECKED = "coverage unknown: the manifest scan predates a rule for this ecosystem"
 _DOCUMENT = "coverage unknown: the SBOM was given as a document, and no scan replaces one"
 _TICK = timedelta(microseconds=1)
@@ -1979,12 +1980,16 @@ class ExposureService:
             wanted = set(repository_ids)
             tracked = tuple(t for t in tracked if t.repository_id in wanted)
         if not ecosystems or not tracked:
+            # a scope holding no tracked repository judges nothing: never "complete"
+            empty_scope = repository_ids is not None and not tracked
             return ImpactAnswer(
                 advisory_id=record.advisory_id,
                 identifier=record.identifier,
                 aliases=record.aliases,
                 ecosystems=ecosystems,
                 unmodeled_ecosystems=record.unmodeled_ecosystems,
+                complete=not empty_scope,
+                caveats=(_EMPTY_SCOPE,) if empty_scope else (),
             )
 
         answers, _ = self._answers(record, ecosystems, tracked)

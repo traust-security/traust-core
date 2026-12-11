@@ -63,6 +63,7 @@ def advisory_impact(
     _: Caller,
     group_by: ImpactGroupBy = ImpactGroupBy.REPOSITORY,
     repository_ids: Annotated[list[UUID] | None, Query()] = None,
+    scoped: bool = False,
 ) -> ImpactAnswer:
     """Every tracked ref's outcome for the advisory (any id its source knows, or its recorded
     id): branch rows for the refs using its ecosystems, counts for the proven rest and every
@@ -71,8 +72,11 @@ def advisory_impact(
     `not_observed` rest on a reachability verdict recorded at that exact head — and the
     answer's caveats name what its evidence cannot see. The answer always carries every
     rollup of the same branches: `repositories` (canonical), `products` with releases that
-    reference them by id, and the `unassigned` integrity lane; `group_by` is reserved."""
-    return exposure.impact(_advisory(identifier), group_by=group_by, repository_ids=repository_ids)
+    reference them by id, and the `unassigned` integrity lane; `group_by` is reserved.
+    `scoped=true` makes `repository_ids` the whole scope even when none are given: an empty
+    scope answers incomplete, never "not affected"."""
+    scope = repository_ids if repository_ids or not scoped else []
+    return exposure.impact(_advisory(identifier), group_by=group_by, repository_ids=scope)
 
 
 @router.post("/v1/advisories/{identifier}/impact/resolve", responses=PROBLEMS(401, 403, 404, 422))

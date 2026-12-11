@@ -928,6 +928,21 @@ def test_nothing_tracked_is_under_investigation(engine: Engine) -> None:
     )
 
 
+def test_an_empty_scope_is_never_complete_nor_not_affected(engine: Engine) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        default_ref(uow, Seed(uow))
+    service = filled(engine, tool, objects)
+    # empty, or naming only repositories nothing tracks: the same answer
+    for scope in ([], [uuid4()]):
+        answer = service.impact(CVE, repository_ids=scope)
+        assert answer.repositories == () and answer.counts == {}
+        assert answer.complete is False
+        assert answer.verdict is ImpactVerdict.UNDER_INVESTIGATION
+        assert any("no repositories in scope" in c for c in answer.caveats)
+        assert answer.manual_resolves is None  # the fleet-wide count is not the scope's
+
+
 def test_an_unassigned_upstream_rides_its_own_lane_and_the_fork_names_it(
     engine: Engine, tmp_path: Path
 ) -> None:

@@ -67,6 +67,18 @@ def test_the_impact_answer_over_http(context: Context, client: TestClient) -> No
     assert counts == {ImpactState.COVERAGE_UNKNOWN.value: 1, ImpactState.NO_SBOM.value: 1}
 
 
+def test_an_explicitly_empty_scope_over_http(context: Context, client: TestClient) -> None:
+    context.advisories = Lookup(LODASH)  # type: ignore[assignment]
+    seeded(context, with_sbom=False)
+    url = f"/v1/advisories/{CVE}/impact"
+
+    empty = client.get(url, params={"scoped": "true"}, headers=bearer(context)).json()
+    same_as_in_process(empty, context.services().exposure.impact(CVE, repository_ids=[]))
+    assert (empty["complete"], empty["verdict"]) == (False, "under_investigation")
+    unscoped = client.get(url, headers=bearer(context)).json()
+    assert unscoped["counts"] == {ImpactState.NO_SBOM.value: 1}
+
+
 def test_impact_by_recorded_id_unknown_and_malformed(context: Context, client: TestClient) -> None:
     context.advisories = Lookup(LODASH)  # type: ignore[assignment]
     seeded(context, with_sbom=False)
