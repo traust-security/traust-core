@@ -1626,9 +1626,10 @@ class ExposureService:
         # one writer of links with any recording, so a recording reads links as of its audit
         uow.advisories.lock_links()
         self._links_after_recordings()
-        kept = self._keep_advisory_links(uow, record)
-        # the clock set back while this wrote: a link could be dated before a recorded audit
-        if not self._log.clock_past_recordings():
+        kept, written = self._keep_advisory_links(uow, record)
+        # every row this wrote is dated after every recorded audit, as stored: a clock set back
+        # while it wrote is refused, to retry, never an alias an older audit reads as kept
+        if written and self._log.any_recorded_since(min(written)):
             raise ConflictError(
                 "the database clock is behind a recorded assessment; retry once it has passed it"
             )
@@ -1647,7 +1648,16 @@ class ExposureService:
                 )
             sleep(0.001)
 
-    def _keep_advisory_links(self, uow: TraustUnitOfWork, record: AdvisoryRecord) -> Advisory:
+    def _keep_advisory_links(
+        self, uow: TraustUnitOfWork, record: AdvisoryRecord
+    ) -> tuple[Advisory, list[datetime]]:
+        """The canonical advisory, and when each advisory and link this added was stored."""
+        written: list[datetime] = []
+
+        def added(row: Advisory | AdvisoryPackage) -> None:
+            assert row.created_at is not None
+            written.append(row.created_at)
+
         # Aliases join the first one already known, so one vulnerability keeps one canonical row.
         names = [record.identifier, *record.aliases]
         known = [a for a in map(uow.advisories.find_by_identifier, names) if a is not None]
@@ -1658,21 +1668,27 @@ class ExposureService:
             canonical = uow.advisories.get_or_add(
                 Advisory(identifier=record.identifier, published_at=record.published_at)
             )
+            added(canonical)
         assert canonical.id is not None
         for name in {n for n in names if n != canonical.identifier} - {a.identifier for a in known}:
             published = record.published_at if name == record.identifier else None
-            uow.advisories.get_or_add(
-                Advisory(alias_of_id=canonical.id, identifier=name, published_at=published)
+            added(
+                uow.advisories.get_or_add(
+                    Advisory(alias_of_id=canonical.id, identifier=name, published_at=published)
+                )
             )
         for affected in record.affected:
             package = uow.packages.get_or_add(
                 Package(ecosystem=affected.ecosystem, name=affected.name)
             )
             assert package.id is not None
-            uow.advisory_packages.get_or_add(
-                AdvisoryPackage(advisory_id=canonical.id, package_id=package.id)
-            )
-        return canonical
+            if uow.advisory_packages.find(canonical.id, package.id) is None:
+                added(
+                    uow.advisory_packages.get_or_add(
+                        AdvisoryPackage(advisory_id=canonical.id, package_id=package.id)
+                    )
+                )
+        return canonical, written
 
     def advisory_names(self, finding_ids: Collection[UUID]) -> dict[UUID, AdvisoryNames]:
         """Each finding's advisory names, canonical first, then every alias, in batched reads:

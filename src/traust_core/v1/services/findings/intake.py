@@ -1096,17 +1096,6 @@ class FindingIntake:
                 why=f"rebaseline accepted by decision {answer.id}",
                 audit=assessment_id,
             )
-            # every report that admitted it before is dated before the move, so it reads the
-            # move's `from`: a clock set back since one was admitted is refused, to retry
-            assert recorded.created_at is not None
-            for occurrence in uow.occurrences.list_for_finding(finding.id):
-                if occurrence.assessment_id == assessment_id or occurrence.created_at is None:
-                    continue
-                if occurrence.created_at >= recorded.created_at:
-                    raise ConflictError(
-                        f"finding {finding.id}: the database clock is behind a report that "
-                        "admitted it; retry once it has passed it"
-                    )
             self._prove(uow, [(recorded, finding.repository_id)])
             uow.commit()
         self._uow.after_commit(lambda: log.info("finding %s moved", finding.id))
@@ -1180,7 +1169,16 @@ class FindingIntake:
         )
         draft = draft.model_copy(update={"statement_key": statement_key(draft)})
         draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
-        return uow.decisions.add_statement(draft)  # a retried settle's twin returns its row
+        recorded = uow.decisions.add_statement(draft)  # a retried settle's twin returns its row
+        # every report that admitted it before is dated at or before the move (a tie reads its
+        # `from`), so it reads the move's `from`: a clock set back since is refused, to retry
+        assert recorded.created_at is not None
+        if uow.occurrences.admitted_after(finding.id, recorded.created_at, audit):
+            raise ConflictError(
+                f"finding {finding.id}: the database clock is behind a report that admitted "
+                "it; retry once it has passed it"
+            )
+        return recorded
 
 
 def _filed_package(candidate: FindingCandidate) -> tuple[str, str] | None:

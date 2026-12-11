@@ -112,6 +112,10 @@ class AssessmentRepository(RecordRepository[Assessment], Protocol):
         millisecond-grained, and either may be set back."""
         ...
 
+    def any_since(self, at: datetime) -> bool:
+        """Whether any assessment is dated at or after `at`."""
+        ...
+
     def list_by_ids(
         self, assessment_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
     ) -> list[Assessment]: ...
@@ -346,6 +350,10 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
         return self._many(
             f"list for order {run_order_id}", self.table.c.run_order_id == run_order_id
         )
+
+    def any_since(self, at: datetime) -> bool:
+        stmt = sa.select(sa.literal(1)).where(self.table.c.created_at >= at).limit(1)
+        return self._execute("assessment since", stmt).first() is not None
 
     def clock_past_recordings(self) -> bool:
         if self._connection.dialect.name == "postgresql":

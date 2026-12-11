@@ -224,6 +224,11 @@ class AssessmentLog:
         with self._uow as uow:
             return uow.assessments.get(assessment_id)
 
+    def any_recorded_since(self, at: datetime) -> bool:
+        """Whether any assessment is dated at or after `at`."""
+        with self._uow as uow:
+            return uow.assessments.any_since(at)
+
     def clock_past_recordings(self) -> bool:
         """Whether the database clock has passed the newest recorded assessment."""
         with self._uow as uow:

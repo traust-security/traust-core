@@ -1469,3 +1469,89 @@ def test_an_unverified_caller_answering_an_unknown_review_is_refused_as_unverifi
                 occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
             ),
         )
+
+
+def test_a_report_admitted_in_the_moves_own_instant_never_refuses_the_move(
+    context: Context, ref: UUID
+) -> None:
+    """A report that admitted the finding in the same instant as a move reads the move's
+    `from`, the safe side: only one admitted strictly after the move refuses it."""
+    from datetime import timedelta
+    from uuid import uuid4
+
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(_widget("H-1", "package.json")), ref, container)
+    (found,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [occurrence] = uow.occurrences.list_for_assessment(first.id)
+        at = occurrence.created_at
+        assert at is not None
+        assert not uow.occurrences.admitted_after(found, at, uuid4())  # a tie: not after
+        assert uow.occurrences.admitted_after(found, at - timedelta(milliseconds=1), uuid4())
+        assert not uow.occurrences.admitted_after(found, at - timedelta(milliseconds=1), first.id)
+
+
+def test_a_claim_dated_before_a_report_that_admitted_its_finding_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """A distribution's first claim re-keys a legacy finding with a recorded move: while the
+    clock is behind a report that already admitted the finding, that report would read the
+    claimed key, so the claim is refused, to retry."""
+    from datetime import UTC, datetime, timedelta
+
+    from tests.v1.conftest import lift_append_only_guards
+    from tests.v1.services.test_assessment_record_packages import _distro
+    from traust_core.v1.errors import ConflictError
+
+    _store_advisory(context, "CVE-2099-0101")
+    container = AssessmentKind.CONTAINER
+    legacy_row = _distro("R-1", "Containerfile")
+    first = record(context, report(legacy_row), ref, container)
+    (legacy,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves it, its report ahead
+        table = uow.findings.table
+        uow.connection.execute(table.update().where(table.c.id == legacy).values(package_id=None))
+        lift_append_only_guards(uow.connection, "occurrence")
+        occurrences = uow.occurrences.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            occurrences.update()
+            .where(occurrences.c.assessment_id == first.id)
+            .values(created_at=later)
+        )
+        uow.commit()
+    claim = _distro("C-1", "Containerfile", purl="pkg:rpm/example/example-lib")
+    with pytest.raises(ConflictError, match="behind a report that admitted it"):
+        record(context, report(claim | {"title": "claimed"}), ref, container)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.decisions.list_moves([legacy]) == []
+
+
+def test_a_feed_row_stored_before_a_recorded_audit_is_refused_after_the_clock_recovers(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The feed compares the times its new rows were stored at, not the clock after: a row
+    stored before a recorded audit is refused even when the clock has recovered since."""
+    from datetime import UTC, datetime, timedelta
+
+    from tests.v1.conftest import lift_append_only_guards
+    from traust_core.v1.errors import ConflictError
+    from traust_core.v1.models.dependencies import AdvisoryRecord
+    from traust_core.v1.services.artifact_publishing import AssessmentLog
+
+    audit = record(context, report(_widget("A-1", "package.json")), ref, CODE)
+    with SqlTraustUnitOfWork(context.database) as uow:  # an audit dated after what's written
+        lift_append_only_guards(uow.connection, "assessment")
+        table = uow.assessments.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.id == audit.id).values(created_at=later)
+        )
+        uow.commit()
+    monkeypatch.setattr(AssessmentLog, "clock_past_recordings", lambda self: True)  # recovered
+    exposure = context.services().exposure
+    with (
+        SqlTraustUnitOfWork(context.database) as uow,
+        pytest.raises(ConflictError, match="behind a recorded assessment"),
+    ):
+        exposure._keep_advisory(uow, AdvisoryRecord(identifier=ADVISORY, source="osv"))
