@@ -201,8 +201,13 @@ def contract_db(kind: str, tmp_path: Path) -> Generator[Engine]:
 
 
 @cache
+def _scratch() -> Path:
+    return Path(tempfile.mkdtemp(prefix="traust-contract-"))
+
+
+@cache
 def _sqlite_template() -> Path:
-    path = Path(tempfile.mkdtemp(prefix="traust-contract-")) / "template.db"
+    path = _scratch() / "template.db"
     eng = create_database_engine(f"sqlite:///{path}")
     apply_contract_db(eng)
     eng.dispose()
@@ -249,6 +254,8 @@ def _postgres_copy() -> Generator[Engine]:
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:
+    if _scratch.cache_info().currsize:
+        shutil.rmtree(_scratch(), ignore_errors=True)
     if PG_URL and _postgres_template.cache_info().currsize:
         admin = _pg_admin()
         with admin.connect() as conn:
