@@ -271,6 +271,37 @@ def test_products_shipping_each_row(engine: Engine, tmp_path: Path) -> None:
     assert row.product_slugs == ("ocp",)
 
 
+def test_a_release_keeps_its_shipped_commit_after_its_line_moves(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        shipped = seed.repository_ref(repo, name="release-4.16", sha="a" * 40)
+        uow.commit()
+        seed.component(seed.release(seed.product(slug="ocp")), shipped)
+        uow.commit()
+        apart()
+        moved = seed.repository_ref(repo, name="release-4.16", sha="b" * 40)
+        uow.commit()
+    assert repo.id is not None and shipped.id is not None and moved.id is not None
+    ingest(engine, tool, objects, moved.id, AFFECTED, tmp_path / "m", locked=True)
+
+    answer = exposure(engine, tool, objects).impact(CVE)
+    [group] = answer.repositories
+    by_ref = {row.repository_ref_id: row for row in group.branches}
+    assert by_ref[shipped.id].product_slugs == ("ocp",)
+    # never scanned, and not a head its line moved past: a gap to fill, not a stale scan
+    assert by_ref[shipped.id].state is ImpactState.NO_SBOM
+    assert by_ref[moved.id].product_slugs == ()
+    assert answer.fixable == 1
+    [product] = answer.products
+    [release] = product.releases
+    assert release.repository_ids == (repo.id,)
+    assert answer.unassigned.repository_ids == ()
+
+
 def test_an_unknown_advisory_raises_and_a_uuid_answers(engine: Engine, tmp_path: Path) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     service = exposure(engine, tool, objects)

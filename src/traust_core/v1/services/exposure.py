@@ -2069,15 +2069,20 @@ class ExposureService:
     ) -> tuple[tuple[ProductImpactGroup, ...], UnassignedImpact]:
         """Prod-sec's rollup: products by release, repositories referenced by id (no nested
         copies). Product counts roll up distinct lines once; release counts their own. A
-        commit no release ships lands in `unassigned` by id."""
+        repository no release ships any commit of lands in `unassigned` by id; one whose tip
+        has moved past what its releases ship is still shipped, never unassigned."""
         shipped: defaultdict[tuple[str, str, str], list[_Answer]] = defaultdict(list)
-        unassigned_ids: set[UUID] = set()
+        seen_repos: set[UUID] = set()
+        shipping_repos: set[UUID] = set()
         for answer in answers:
+            repository_id = tracked[answer.ref_id].repository_id
+            seen_repos.add(repository_id)
             members = membership.get(answer.ref_id, ())
-            if not members:
-                unassigned_ids.add(tracked[answer.ref_id].repository_id)
+            if members:
+                shipping_repos.add(repository_id)
             for m in members:
                 shipped[(m.slug, m.name, m.version)].append(answer)
+        unassigned_ids = seen_repos - shipping_repos
         products: defaultdict[tuple[str, str], defaultdict[str, list[_Answer]]] = defaultdict(
             lambda: defaultdict(list)
         )
@@ -2620,6 +2625,7 @@ class ExposureService:
         unprotected = set(ecosystems) - PROTECTED_ECOSYSTEMS
         gap_repos = {r.repository_id for r in refs if r.manifest_sbom_id is None}
         scanned = set(portfolio.scanned_lines(gap_repos))
+        heads = portfolio.line_heads(gap_repos)
 
         answers: list[_Answer] = []
         unclassified: dict[UUID, RepositoryRef] = {}
@@ -2627,10 +2633,11 @@ class ExposureService:
         for ref in refs:
             assert ref.id is not None
             if ref.manifest_sbom_id is None:
+                # stale: a head its line's earlier scan no longer describes; a shipped commit
+                # the line has moved past was never scanned, so it is a gap to fill
                 line = (ref.repository_id, ref.name or "")
-                answers.append(
-                    _Answer(ref.id, ImpactState.STALE if line in scanned else ImpactState.NO_SBOM)
-                )
+                stale = line in scanned and ref.id in heads
+                answers.append(_Answer(ref.id, ImpactState.STALE if stale else ImpactState.NO_SBOM))
             elif ref.manifest_sbom_assessment_id is None:
                 answers.append(_Answer(ref.id, ImpactState.COVERAGE_UNKNOWN))
             elif ref.manifest_sbom_id in eco_sboms or ref.id in carried:

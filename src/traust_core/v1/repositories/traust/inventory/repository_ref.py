@@ -62,7 +62,11 @@ class RepositoryRefRepository(MutableRecordRepository[RepositoryRef], Protocol):
     ) -> list[RepositoryRef]: ...
     def default(self, repository_id: UUID) -> RepositoryRef | None: ...
     def list_lines(
-        self, repository_id: UUID | None = None, *, read_budget: RecordBudget | None = None
+        self,
+        repository_id: UUID | None = None,
+        *,
+        repository_ids: Collection[UUID] | None = None,
+        read_budget: RecordBudget | None = None,
     ) -> list[RepositoryRef]: ...
     def list_for_manifest_sbom(self, sbom_id: UUID) -> list[RepositoryRef]: ...
     def list_for_manifest_sboms(self, sbom_ids: Collection[UUID]) -> list[RepositoryRef]: ...
@@ -156,11 +160,35 @@ class SqlRepositoryRefRepository(SqlMutableRepository[RepositoryRef]):
         return None if row is None else self._to_record(row)
 
     def list_lines(
-        self, repository_id: UUID | None = None, *, read_budget: RecordBudget | None = None
+        self,
+        repository_id: UUID | None = None,
+        *,
+        repository_ids: Collection[UUID] | None = None,
+        read_budget: RecordBudget | None = None,
     ) -> list[RepositoryRef]:
-        """Each named branch line's latest ref — the tracked set's rows, one repository's or the
-        fleet's. A line is attached by having a named branch ref at all; its latest commit is
-        the newest naming or recording, never a tie."""
+        """Each named branch line's latest ref — one repository's, some repositories' (read in
+        bounded batches), or the fleet's. A line is attached by having a named branch ref at
+        all; its latest commit is the newest naming or recording, never a tie."""
+        c = self.table.c
+        if repository_ids is not None:
+            return [
+                ref
+                for batch in self._batches(repository_ids)
+                for ref in self._lines(
+                    c.repository_id.in_(batch),
+                    f"list lines of {len(batch)} repositories",
+                    read_budget,
+                )
+            ]
+        if repository_id is not None:
+            return self._lines(
+                c.repository_id == repository_id, f"list lines of {repository_id}", read_budget
+            )
+        return self._lines(sa.true(), "list lines", read_budget)
+
+    def _lines(
+        self, where: sa.ColumnElement[bool], operation: str, read_budget: RecordBudget | None
+    ) -> list[RepositoryRef]:
         c = self.table.c
         named = sa.func.coalesce(c.default_named_at, c.created_at)
         ranked = (
@@ -173,10 +201,8 @@ class SqlRepositoryRefRepository(SqlMutableRepository[RepositoryRef]):
                 )
                 .label("rank")
             )
-            .where(c.kind == RefKind.BRANCH, c.name.is_not(None))
+            .where(c.kind == RefKind.BRANCH, c.name.is_not(None), where)
         )
-        if repository_id is not None:
-            ranked = ranked.where(c.repository_id == repository_id)
         latest = ranked.subquery()
         stmt = (
             sa.select(*(latest.c[col.name] for col in self.table.columns))
@@ -185,10 +211,7 @@ class SqlRepositoryRefRepository(SqlMutableRepository[RepositoryRef]):
         )
         if read_budget is not None:
             stmt = stmt.limit(read_budget.remaining + 1)  # bound the fetch, as _many does
-        rows = self._execute(
-            f"list lines{' of ' + str(repository_id) if repository_id else ''}", stmt
-        ).mappings()
-        tracked = [self._to_record(row) for row in rows]
+        tracked = [self._to_record(row) for row in self._execute(operation, stmt).mappings()]
         if read_budget is not None:
             read_budget.consume(len(tracked))
         return tracked

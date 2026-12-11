@@ -69,3 +69,37 @@ def test_tracked_refs_refuse_an_unbounded_fleet(uow: SqlTraustUnitOfWork, seed: 
 def test_an_unknown_repository_has_no_tracked_refs(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
     with pytest.raises(NotFoundError):
         portfolio(uow).tracked_refs_of(uuid4())
+
+
+def test_a_shipped_commit_stays_tracked_after_its_line_moves(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    # a release ships what it shipped: its line moving on never takes that commit out
+    repo = seed.repository()
+    shipped = seed.repository_ref(repo, name="release-4.16", sha=SHA)
+    seed.component(seed.release(), shipped)
+    uow.commit()
+    apart()
+    moved = seed.repository_ref(repo, name="release-4.16", sha=MOVED)
+    uow.commit()
+    assert same_rows(portfolio(uow).tracked_refs(), [shipped, moved])
+    assert same_rows(portfolio(uow).tracked_refs_of(repo.id), [shipped, moved])  # type: ignore[arg-type]
+
+
+def test_a_shipped_bare_commit_is_tracked(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
+    repo = seed.repository()
+    bare = seed.repository_ref(repo, name=None, kind=None, sha=SHA)
+    seed.component(seed.release(), bare)
+    uow.commit()
+    assert portfolio(uow).tracked_refs() == [bare]
+    assert portfolio(uow).tracked_refs_of(repo.id) == [bare]  # type: ignore[arg-type]
+
+
+def test_one_commit_shipped_twice_is_tracked_once(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
+    repo = seed.repository()
+    head = seed.repository_ref(repo, name="main", sha=SHA, is_default=True)
+    seed.component(seed.release(), head)
+    seed.component(seed.release(), head)
+    uow.commit()
+    assert portfolio(uow).tracked_refs() == [head]
+    assert portfolio(uow).tracked_refs_of(repo.id) == [head]  # type: ignore[arg-type]

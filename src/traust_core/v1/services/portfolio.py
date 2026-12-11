@@ -1392,21 +1392,42 @@ class PortfolioService:
     def tracked_refs(self, *, max_records: int = 100_000) -> list[RepositoryRef]:
         """The commits an impact answer covers: the latest commit of every named branch line —
         the default line, the release components' lines, and any branch a user attached (a
-        line with a ref row is attached; a branch never registered is invisible by design)."""
+        line with a ref row is attached; a branch never registered is invisible by design) —
+        plus every commit a release component ships. A release keeps what it shipped: its line
+        moving on never takes that commit out, and a shipped bare commit is covered too."""
         budget = RecordBudget(
             max_records,
             "tracked refs",
             hint="use PortfolioService.tracked_refs(max_records=...) for a larger workload",
         )
         with self._uow as uow:
-            return uow.repository_refs.list_lines(read_budget=budget)
+            lines = uow.repository_refs.list_lines(read_budget=budget)
+            linked = {c.repository_ref_id for c in uow.components.list_all(read_budget=budget)}
+            shipped = uow.repository_refs.list_by_ids(linked, read_budget=budget)
+        return _tracked(lines, shipped)
 
     def tracked_refs_of(self, repository_id: UUID) -> list[RepositoryRef]:
-        """`tracked_refs` for one repository: each of its named branch lines' latest commits —
-        what an order's work walks."""
+        """`tracked_refs` for one repository: its named branch lines' latest commits and the
+        commits its releases ship — what an order's work walks."""
         with self._uow as uow:
             uow.repositories.get(repository_id)
-            return uow.repository_refs.list_lines(repository_id)
+            lines = uow.repository_refs.list_lines(repository_id)
+            refs = uow.repository_refs.list_for(repository_id)
+            linked = {
+                c.repository_ref_id
+                for c in uow.components.list_for_refs([r.id for r in refs if r.id is not None])
+            }
+        return _tracked(lines, [r for r in refs if r.id in linked])
+
+    def line_heads(self, repository_ids: Collection[UUID]) -> set[UUID]:
+        """The ids of these repositories' line heads. A tracked commit outside the set is one a
+        release shipped and its line has since moved past: never scanned is its gap, not a
+        stale head."""
+        if not repository_ids:
+            return set()
+        with self._uow as uow:
+            heads = uow.repository_refs.list_lines(repository_ids=repository_ids)
+        return {r.id for r in heads if r.id is not None}
 
     def scanned_lines(
         self, repository_ids: Collection[UUID] | None = None
@@ -2223,10 +2244,16 @@ class PortfolioSync:
         default = self._portfolio.inventory.default_line(repository_id)
         observed: list[RefName] = []
         unobserved: list[RefName] = []
-        for ref in self._portfolio.tracked_refs_of(repository_id):
-            if ref.name is None or (default is not None and ref.name == default.name):
+        # a line is observed once, however many of its commits releases ship
+        lines = dict.fromkeys(
+            ref.name
+            for ref in self._portfolio.tracked_refs_of(repository_id)
+            if ref.name is not None and ref.kind == RefKind.BRANCH
+        )
+        for name in lines:
+            if default is not None and name == default.name:
                 continue
-            branch = RefName(ref.name)
+            branch = RefName(name)
             try:
                 self.import_branch(repository_id, url, branch)
             except (SourceError, ValidationError) as e:
@@ -2400,3 +2427,15 @@ class RepoStateQuery:
 def _measured(doc: RepoStateArtifact) -> dict[str, object]:
     """What a repo-state document says, apart from when it was said."""
     return {k: v for k, v in json.loads(doc.payload).items() if k != "observed_at"}
+
+
+def _tracked(
+    lines: Sequence[RepositoryRef], shipped: Iterable[RepositoryRef]
+) -> list[RepositoryRef]:
+    """Line heads and shipped commits, each once, in the lines' order: repository, branch name
+    (a bare commit first), then recording."""
+    unique = {r.id: r for r in (*lines, *shipped) if r.id is not None}
+    return sorted(
+        unique.values(),
+        key=lambda r: (str(r.repository_id), r.name or "", str(r.created_at), str(r.id)),
+    )
