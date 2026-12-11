@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -131,15 +132,21 @@ def exposure(
 
 
 def filled(
-    engine: Engine, tool: Tool, objects: InMemoryObjectStore, *records: AdvisoryRecord
+    engine: Engine,
+    tool: Tool,
+    objects: InMemoryObjectStore,
+    *records: AdvisoryRecord,
+    ops_type: type[OpsService] = OpsService,
+    **ops_kw: Any,
 ) -> ExposureService:
     uow = SqlTraustUnitOfWork(engine)
-    ops = OpsService(
+    ops = ops_type(
         uow,
         FixedClock(AT),
         # the run manifest publishes inside the order transaction: one unit of work
         ArtifactPublisher(PublishSpecs(PublishSpec(RunManifestArtifact)), objects, uow),
         inventory=Inventory(SqlTraustUnitOfWork(engine)),
+        **ops_kw,
     )
     return exposure(engine, tool, objects, *records, ops=ops)
 

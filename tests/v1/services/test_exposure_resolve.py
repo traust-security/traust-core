@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -29,11 +31,22 @@ from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.artifacts import ManifestCoverageArtifact
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.dependencies import ImpactGap, ImpactState
+from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.inventory import Repository
-from traust_core.v1.models.operations import OrderState, ResolveAction, ResolvePlan, ResolveReason
+from traust_core.v1.models.operations import (
+    DenyCode,
+    DenyIssue,
+    OrderState,
+    PreflightRequest,
+    PreflightResult,
+    ResolveAction,
+    ResolvePlan,
+    ResolveReason,
+)
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
-from traust_core.v1.services.exposure import IMPACT_RESOLVE
+from traust_core.v1.services.exposure import IMPACT_RESOLVE, ExposureService
+from traust_core.v1.services.operations import OpsService, PolicyDenied
 
 __all__ = ["engine"]
 
@@ -319,4 +332,50 @@ def test_work_already_open_anywhere_is_not_queued_again_and_starts_no_batch(
     plan = service.resolve(CVE, OPERATOR)
     assert planned(plan) == {repo.id: SCAN}
     assert plan.batch is None
+
+
+class DenyingOps(OpsService):
+    """The real ops door, denying every request on the named repositories."""
+
+    def __init__(self, *args: Any, denied: Collection[UUID | None], **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.denied = set(denied)
+
+    def preflight(self, request: PreflightRequest, principal: Principal) -> PreflightResult:
+        if request.repository_id in self.denied:
+            raise PolicyDenied((DenyIssue(code=DenyCode.ROLE_DENIED, detail="not granted"),))
+        return super().preflight(request, principal)
+
+
+def denying(engine: Engine, objects: InMemoryObjectStore, *denied: UUID | None) -> ExposureService:
+    return filled(engine, Tool(), objects, ops_type=DenyingOps, denied=denied)
+
+
+def test_a_preflight_denied_repository_is_skipped_not_fatal(engine: Engine) -> None:
+    objects = InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        mine, theirs = seed.repository(), seed.repository()
+        uow.commit()
+        default_ref(uow, seed, repository=mine)
+        default_ref(uow, seed, repository=theirs)
+
+    plan = denying(engine, objects, theirs.id).resolve(CVE, OPERATOR)
+    assert plan.batch is not None and plan.batch.id is not None
+    assert sorted(batch_orders(engine, plan.batch.id)) == [
+        ("manifest_sbom", mine.id, "planned"),
+        ("repo_state", mine.id, "planned"),
+    ]
+
+
+def test_a_caller_denied_everywhere_gets_no_batch_and_leaves_none(engine: Engine) -> None:
+    objects = InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        uow.commit()
+        default_ref(uow, seed, repository=repo)
+
+    service = denying(engine, objects, repo.id)
+    assert service.resolve(CVE, OPERATOR).batch is None
     assert no_batch(engine, service.impact(CVE).advisory_id)

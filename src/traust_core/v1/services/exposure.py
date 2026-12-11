@@ -2915,12 +2915,7 @@ class ExposureService:
         allowed = {
             repository_id
             for repository_id, assets in work.items()
-            if all(
-                ops.preflight(
-                    PreflightRequest(asset=asset, repository_id=repository_id), principal
-                ).allowed
-                for asset, _ in assets
-            )
+            if _may_queue(ops, principal, repository_id, [a for a, _ in assets])
         }
         if not allowed:
             return None
@@ -3744,6 +3739,18 @@ class _Answer:
     @classmethod
     def of(cls, row: RefImpact) -> _Answer:
         return cls(row.repository_ref_id, row.state, row, row.reason, row.gap)
+
+
+def _may_queue(
+    ops: OpsService, principal: Principal, repository_id: UUID, assets: Sequence[AssetName]
+) -> bool:
+    try:
+        return all(
+            ops.preflight(PreflightRequest(asset=a, repository_id=repository_id), principal).allowed
+            for a in assets
+        )
+    except PolicyDenied:
+        return False
 
 
 def _deepens(
