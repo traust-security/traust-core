@@ -97,23 +97,27 @@ def test_uris_kept_is_the_rows_retention_would_not_remove(
     assert expired.uri not in kept
 
 
-def test_uris_is_every_rows_uri(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
+def test_names_are_every_rows_uri_and_digest(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
     imported = _imported(seed, "artifacts/repo-liveness/imported.json")
     held = _held(seed, "artifacts/security-audit/held.json", kind="security-audit")
 
-    uris = uow.artifacts.uris()
+    names = uow.artifacts.names()
 
-    assert {imported.uri, held.uri} <= uris
-    assert "artifacts/repo-liveness/unnamed.json" not in uris
+    assert {imported.uri, imported.digest, held.uri, held.digest} <= names
+    assert "artifacts/repo-liveness/unnamed.json" not in names
 
 
-def test_uris_among_narrows_to_the_uris_rows_name(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
-    named = _imported(seed, "artifacts/repo-liveness/named.json")
+def test_names_among_narrows_to_the_uris_and_digests_rows_name(
+    uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    by_key = _imported(seed, "artifacts/repo-liveness/named.json")
+    absolute = seed.artifact(
+        assessment_id=None, kind=KIND, digest="a" * 64, uri="s3://bucket/elsewhere.json"
+    )
+    asked = [by_key.uri, "a" * 64, "b" * 64, "artifacts/repo-liveness/unnamed.json"]
 
-    assert uow.artifacts.uris_among([named.uri, "artifacts/repo-liveness/unnamed.json"]) == {
-        named.uri
-    }
-    assert uow.artifacts.uris_among([]) == set()
+    assert uow.artifacts.names_among(asked) == {by_key.uri, absolute.digest}
+    assert uow.artifacts.names_among([]) == set()
 
 
 def test_oldest_id_is_the_first_row_written(uow: SqlTraustUnitOfWork, seed: Seed) -> None:

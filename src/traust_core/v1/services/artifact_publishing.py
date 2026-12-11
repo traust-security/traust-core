@@ -249,9 +249,9 @@ class ArtifactLane:
             return uow.artifacts.uris_kept(kind, cutoff)
 
     def named(self) -> set[str]:
-        """Every uri some row names."""
+        """Every uri and digest some row names."""
         with self._uow as uow:
-            return uow.artifacts.uris()
+            return uow.artifacts.names()
 
     def catalog(self) -> UUID | None:
         """The catalog's fingerprint: its first artifact row."""
@@ -260,10 +260,10 @@ class ArtifactLane:
 
     @contextmanager
     def bytes_exclusive(self) -> Iterator[Callable[[Collection[str]], set[str]]]:
-        """Hold the bytes lock exclusively for one batch; yields which of some uris rows name."""
+        """Hold the bytes lock exclusively for one batch; yields which of some names rows name."""
         with self._uow.write() as uow:
             uow.artifacts.lock_bytes(exclusive=True)
-            yield uow.artifacts.uris_among
+            yield uow.artifacts.names_among
 
 
 class AssessmentLog:

@@ -284,7 +284,7 @@ class OrphanedObjects:
             batch: list[ObjectKey] = []
             for key in self._objects.list(_ARTIFACTS):
                 tally["listed"] += 1
-                if str(key) not in named and staged_key(str(key)):
+                if staged_key(str(key)) and not _names(key) & named:
                     batch.append(key)
                 if len(batch) == _ORPHAN_BATCH:
                     self._collect(self._objects, batch, cutoff, tally, apply=apply)
@@ -318,9 +318,9 @@ class OrphanedObjects:
         with self._rows.bytes_exclusive() as named:
             # Under the lock no new row can be admitted: those committed since the pass read
             # every uri are seen here, and a writer that comes after finds its bytes gone.
-            taken = named([str(key) for key in batch])
+            taken = named([name for key in batch for name in _names(key)])
             for key in batch:
-                if str(key) in taken:
+                if _names(key) & taken:
                     continue
                 try:
                     # a re-staged identical document rewrites its bytes: read just before deleting
@@ -346,3 +346,8 @@ class OrphanedObjects:
             return UUID(json.loads(raw)["artifact_id"])
         except (ValueError, KeyError, TypeError) as e:
             raise RepositoryError("the store's catalog binding is unreadable") from e
+
+
+def _names(key: ObjectKey) -> set[str]:
+    """How a row may name a staged key: the key itself, or the digest its name begins with."""
+    return {str(key), str(key).rsplit("/", 1)[1][:64]}

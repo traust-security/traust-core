@@ -67,12 +67,13 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         row (never pruned) and every row published at or after `since`."""
         ...
 
-    def uris(self) -> set[str]:
-        """Every row's `uri`: the bytes some row names (one read of the whole table)."""
+    def names(self) -> set[str]:
+        """Every row's `uri` and `digest`: the bytes some row names, by key or by content (a
+        row may locate them absolutely); one read of the whole table."""
         ...
 
-    def uris_among(self, uris: Collection[str]) -> set[str]:
-        """Those of `uris` some row names."""
+    def names_among(self, names: Collection[str]) -> set[str]:
+        """Those of `names` some row's `uri` or `digest` is."""
         ...
 
     def oldest_id(self) -> UUID | None:
@@ -210,16 +211,18 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
         stmt = sa.select(c.uri).where(c.kind == kind, kept)
         return set(self._execute(f"uris kept for {kind}", stmt).scalars())
 
-    def uris(self) -> set[str]:
+    def names(self) -> set[str]:
         # No DISTINCT, as for uris_kept: the caller builds a set.
-        return set(self._execute("every uri", sa.select(self.table.c.uri)).scalars())
+        rows = self._execute("every name", sa.select(self.table.c.uri, self.table.c.digest))
+        return {name for row in rows for name in row}
 
-    def uris_among(self, uris: Collection[str]) -> set[str]:
-        if not uris:
+    def names_among(self, names: Collection[str]) -> set[str]:
+        if not names:
             return set()
         c = self.table.c
-        stmt = sa.select(c.uri).where(c.uri.in_(uris))
-        return set(self._execute(f"uris among {len(uris)}", stmt).scalars())
+        stmt = sa.select(c.uri, c.digest).where(sa.or_(c.uri.in_(names), c.digest.in_(names)))
+        rows = self._execute(f"names among {len(names)}", stmt)
+        return {name for row in rows for name in row} & set(names)
 
     def oldest_id(self) -> UUID | None:
         c = self.table.c

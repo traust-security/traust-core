@@ -617,6 +617,21 @@ def test_staged_bytes_no_row_names_go_once_past_the_grace_period(
     assert all(store.exists(key) for key in (young, named, *kept))
 
 
+def test_bytes_a_row_names_by_digest_from_an_absolute_uri_are_kept(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    """Contracts let a row locate its bytes absolutely (`file://`, `s3://`); its digest still
+    names the content-addressed key, so the bytes are not an orphan."""
+    store = LocalObjectStore(tmp_path)
+    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    seed.artifact(kind="verification", digest=_hex(1), uri=f"file://{tmp_path}/{key}")
+
+    found = _bound(uow, seed, store).sweep(apply=True)
+
+    assert (found.orphaned, found.deleted) == (0, 0)
+    assert store.exists(key)
+
+
 def test_an_unbound_store_is_counted_but_never_swept(
     uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
 ) -> None:
@@ -737,7 +752,7 @@ def test_a_staged_value_published_after_its_bytes_were_reclaimed_is_refused(
         publisher.publish_staged(staged)
 
     with SqlTraustUnitOfWork(engine) as unit:
-        assert unit.artifacts.uris_among([str(written.key)]) == set()
+        assert unit.artifacts.names_among([str(written.key)]) == set()
     assert publisher.publish_staged(publisher.stage(staged.artifact)).artifact_id is not None
 
 
@@ -758,7 +773,7 @@ def test_a_recorded_companion_whose_bytes_were_reclaimed_is_refused(
         publisher.record_companion(staged)
 
     with SqlTraustUnitOfWork(engine) as unit:
-        assert unit.artifacts.uris_among([str(staged.primary.key)]) == set()
+        assert unit.artifacts.names_among([str(staged.primary.key)]) == set()
 
 
 def test_a_renderer_never_writes_a_recorded_companions_kind() -> None:

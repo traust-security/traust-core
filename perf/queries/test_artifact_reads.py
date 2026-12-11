@@ -135,7 +135,7 @@ def test_retention_expired_page_walks_the_time_ordered_kind_index(explained: Pro
 def test_orphan_pass_reads_every_uri_in_one_statement(explained: Profile) -> None:
     # The orphan pass's one database read: the whole table's uris, once per pass (an operator's
     # maintenance command, never a request path), so a scan is its plan; the budget bounds it.
-    (uris,) = explained(lambda unit: unit.artifacts.uris())
+    (uris,) = explained(lambda unit: unit.artifacts.names())
     assert uris.execution_ms < 2_000, uris.plan
 
 
@@ -148,7 +148,7 @@ def test_orphan_batch_rereads_its_candidates_in_one_statement(
         uris = list(
             unit.connection.execute(sa.select(unit.artifacts.table.c.uri).limit(50)).scalars()
         )
-    (named,) = explained(lambda unit: unit.artifacts.uris_among(uris))
+    (named,) = explained(lambda unit: unit.artifacts.names_among(uris))
     assert named.execution_ms < 2_000, named.plan
 
 
