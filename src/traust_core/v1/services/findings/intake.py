@@ -524,14 +524,14 @@ class FindingIntake:
         # a row a pending rebaseline review holds binds nothing until its review settles,
         # never by a fallback; read only when a row needs one
         held_rows = self.held_rows(assessment) if self.held_rows is not None else set()
-        # else each row falls back so that every finding the report admitted is some row's:
-        # a certain exposure (its links as the store held them) binds outright; rows with fewer
-        # candidates choose first, each taking the first of its fallbacks, in order, naming a
-        # finding no other row accounts for, and the first that names any when none is left
-        # (two rows admitted to one finding)
+        # else each row falls back so that every finding the report admitted is some row's: a
+        # certain exposure (its links as the store held them) binds outright; the rest are
+        # matched to the findings no row accounts for, as many as can be (each row trying its
+        # candidates in order, `_covering`), and a row left over takes its first candidate
+        # naming any (two rows admitted to one finding)
         owned = {f for found, _, _, _ in named for f in found}
         chosen: dict[int, frozenset[UUID]] = {}
-        open_rows: list[tuple[int, list[set[UUID]]]] = []
+        open_rows: dict[int, list[set[UUID]]] = {}
         for n, (found, strict, fallbacks, row) in enumerate(named):
             if found or row in held_rows:
                 continue
@@ -539,13 +539,15 @@ class FindingIntake:
             if certain is not None:
                 chosen[n] = frozenset(certain)
             elif any(fallbacks):
-                open_rows.append((n, fallbacks))
+                open_rows[n] = fallbacks
         needed = set(admitted) - owned - {f for c in chosen.values() for f in c}
-        for n, fallbacks in sorted(open_rows, key=lambda r: len(set().union(*r[1]))):
-            free = next((f & needed for f in fallbacks if f & needed), None)
-            pick = free if free is not None else next(f for f in fallbacks if f)
-            chosen[n] = frozenset(pick)
-            needed -= pick
+        matched = _covering(open_rows, needed)
+        for n, fallbacks in open_rows.items():
+            chosen[n] = (
+                frozenset({matched[n]})
+                if n in matched
+                else frozenset(next(f for f in fallbacks if f))
+            )
         return [found or chosen.get(n, frozenset()) for n, (found, _, _, _) in enumerate(named)]
 
     def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
@@ -1229,6 +1231,38 @@ def _filed_package(candidate: FindingCandidate) -> tuple[str, str] | None:
     if stated is None or stated.ecosystem is None:
         return None
     return stated.ecosystem, exposures.stored_name(stated.ecosystem, stated.module)
+
+
+def _covering(rows: Mapping[int, list[set[UUID]]], needed: set[UUID]) -> dict[int, UUID]:
+    """A matching of rows to the `needed` findings, as large as can be: each row tries its
+    candidates in order, and a row holding a finding gives it up when it can take another
+    (augmenting paths), so no needed finding is left uncovered while some row could cover it."""
+    order = {
+        n: [f for f in dict.fromkeys(f for found in sets for f in sorted(found)) if f in needed]
+        for n, sets in rows.items()
+    }
+    holder: dict[UUID, int] = {}
+
+    def take(n: int, seen: set[UUID]) -> bool:
+        for finding in order[n]:
+            if finding in seen:
+                continue
+            seen.add(finding)
+            if finding not in holder or take(holder[finding], seen):
+                holder[finding] = n
+                return True
+        return False
+
+    def first_elsewhere(n: int) -> bool:
+        first = next((found for found in rows[n] if found), set())
+        return not (first & needed)
+
+    # a row with fewer findings it could cover goes first, then one whose first candidate is
+    # such a finding: the one row that can cover a finding keeps it, and a row whose first
+    # candidate lies elsewhere falls back to that one
+    for n in sorted(rows, key=lambda r: (len(order[r]), first_elsewhere(r), r)):
+        take(n, set())
+    return {n: finding for finding, n in holder.items()}
 
 
 @dataclass(frozen=True, slots=True)

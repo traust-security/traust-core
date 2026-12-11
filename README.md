@@ -516,8 +516,9 @@ at the bare key, whatever it has done since. An exposure the store's links named
 before the report (its ecosystem stated, or its advisory's one link) is the row's whoever else
 names it. Otherwise (an exposure only the row's purl settles, a link dated the audit's own
 instant, whose order a tie can't tell, or the path's legacy key) the report's coverage decides:
-rows with fewer candidates choose first, each taking the first candidate naming a finding no
-other row accounts for, and the first naming any when none is left. No fallback ever binds a row a
+rows are matched to the findings no row accounts for, as many as can be (augmenting paths; a
+row with fewer such candidates, then one whose first candidate is such a finding, first), and a
+row left over takes its first candidate naming any. No fallback ever binds a row a
 pending rebaseline review holds (as settling reads it), so a held row never
 borrows its sibling's. The child, else the base. `advisory` and
 `advisory_package` are append-only (contracts `0012`), and feed link writes and recordings take

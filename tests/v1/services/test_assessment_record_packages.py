@@ -1367,3 +1367,55 @@ def test_an_old_audit_keeps_a_path_row_a_link_tied_after_it_never_resolved(
         uow.commit()
     assert set(by_algo) == {"exposure-v1", "v3"}
     assert _rows(context, first) == [by_algo["v3"], by_algo["exposure-v1"]]
+
+
+def test_an_old_audit_covers_every_finding_when_its_rows_are_equally_ambiguous(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Core before filed two distro rows naming an advisory id it didn't keep by their bare
+    paths (A, B) and a third, its ecosystem from the kept advisory's one link, as the bare
+    exposure. A feed then kept the first id as the advisory's alias, and the link reads as
+    stored, in the audit's own instant. Every row is equally ambiguous; read back, each finding
+    the report admitted is still some row's: A, B and the exposure."""
+    from tests.v1.conftest import lift_append_only_guards
+    from tests.v1.services.test_report_row_bindings import _rows
+    from traust_core.v1.models.dependencies import Advisory
+    from traust_core.v1.services.findings import exposures, intake
+
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("rpm", "example-lib"))
+    alias = "GHSA-2099-wdgt-0101"
+    purl = "pkg:rpm/vendor-a/example-lib@1.0-1"
+    at_a = _distro("R-A", "usr/lib/a/libexample.so", purl=purl, advisory=alias)
+    at_b = _distro("R-B", "usr/lib/b/libexample.so", purl=purl, advisory=alias) | {
+        "title": "the second path"
+    }
+    canonical = _distro("R-C", "usr/lib/b/libexample.so", purl=purl) | {"title": "kept id"}
+    canonical["dependency"].pop("ecosystem")
+    with monkeypatch.context() as before:  # the Core before: no distribution, no purl ecosystem
+        before.setattr(intake, "_path_distribution", lambda candidate: None)
+        before.setattr(exposures, "stated_distribution", lambda candidate, ecosystem: None)
+        before.setattr(exposures, "purl_ecosystem", lambda candidate: None)
+        first = record(context, report(at_a, at_b, canonical), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        admitted = {
+            o.finding_id: uow.findings.get(o.finding_id)
+            for o in uow.occurrences.list_for_assessment(first.id)
+        }
+        audit_at = uow.assessments.get(first.id).created_at
+        kept = uow.advisories.get_or_add(Advisory(identifier=alias, alias_of_id=advisory_id))
+        lift_append_only_guards(uow.connection, "advisory", "advisory_package")
+        for table, where in (
+            (uow.advisories.table, uow.advisories.table.c.id == kept.id),
+            (
+                uow.advisory_packages.table,
+                uow.advisory_packages.table.c.advisory_id == advisory_id,
+            ),
+        ):
+            uow.connection.execute(table.update().where(where).values(created_at=audit_at))
+        uow.commit()
+    paths = {f.id: f for f in admitted.values() if f.fingerprint_algo == "v3"}
+    assert len(admitted) == 3 and len(paths) == 2
+    rows = _rows(context, first)
+    assert set(rows) == set(admitted)  # every admitted finding is some row's
+    assert rows[2] not in paths  # the kept id's row keeps the exposure
