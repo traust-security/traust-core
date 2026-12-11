@@ -104,3 +104,18 @@ def test_the_report_file_route_declares_the_media_types_the_handler_serves(
     for media in ("text/markdown", "text/html", "text/csv"):
         assert response["content"][media]["schema"] == {"type": "string"}
     assert "Content-Disposition" in response["headers"]
+
+
+def test_a_finding_dependency_types_its_ecosystem_and_gap_as_named_enums(
+    client: TestClient,
+) -> None:
+    from traust_core.v1 import contracts
+
+    schemas = client.get("/openapi.json").json()["components"]["schemas"]
+    properties = schemas["FindingDependency"]["properties"]
+    for name, enum in (("ecosystem", "Ecosystem"), ("gap", "DependencyGap")):
+        assert {"$ref": f"#/components/schemas/{enum}"} in properties[name]["anyOf"], name
+        assert {"type": "null"} in properties[name]["anyOf"], name
+    assert schemas["Ecosystem"]["enum"] == list(contracts.enum_values("ecosystem"))
+    # only the verdicts a row can state: never a settled `applicable` or `not_applicable`
+    assert schemas["DependencyGap"]["enum"] == ["undetermined"]

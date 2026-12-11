@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from tests.v1.conftest import _sqlite_template
+from tests.v1.conftest import _scratch, _sqlite_template
 from traust_core.v1.models.artifacts import (
     AdapterResultArtifact,
     RepoLivenessArtifact,
@@ -255,7 +255,8 @@ class _Harness:
 
 
 def _contract_db() -> SqlTraustUnitOfWork:
-    """A fresh SQLite contract database (a copy of the session template)."""
-    path = Path(tempfile.mkdtemp(prefix="traust-observe-")) / "contract.db"
+    """A fresh SQLite contract database (a copy of the session template), beside the template
+    so the session's cleanup removes it too."""
+    path = Path(tempfile.mkdtemp(prefix="observe-", dir=_scratch())) / "contract.db"
     shutil.copyfile(_sqlite_template(), path)
     return SqlTraustUnitOfWork(create_database_engine(f"sqlite:///{path}"))

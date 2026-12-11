@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -29,11 +31,44 @@ from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.config_matrix import YamlLoader
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner, ProcessTimeout
 
+log = logging.getLogger(__name__)
+
 # The bundled scanner Python uses the process locale, not PYTHONUTF8.
 OPENGREP_ENV = {
     "LC_ALL": "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8",
     "SEMGREP_SEND_METRICS": "off",
 }
+
+
+def run_opengrep(
+    runner: ProcessRunner,
+    argv: Sequence[str],
+    *,
+    check: bool = True,
+    timeout_seconds: float | None = None,
+    max_output_bytes: int | None = None,
+) -> ProcessResult:
+    """Run opengrep with a temp dir of its own, removed when the run returns: opengrep leaves
+    a semgrep-*.rules file in its temp dir on every validate, test and scan."""
+    try:
+        scratch = tempfile.mkdtemp(prefix="opengrep-run-")
+    except OSError as e:
+        raise ServiceError(
+            f"opengrep failed to run: no temp dir: {e}", operation="process.run"
+        ) from e
+    try:
+        return runner.run(
+            argv,
+            env={**OPENGREP_ENV, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch},
+            check=check,
+            timeout_seconds=timeout_seconds,
+            max_output_bytes=max_output_bytes,
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+        if os.path.lexists(scratch):
+            log.warning("opengrep temp dir could not be removed: %s", scratch)
+
 
 _OUTPUT_LIMIT = 4 << 20
 _SKIPPABLE_ERRORS = re.compile(r"\b[1-9]\d*\s+(?:fatal|skippable)\s+errors?\b", re.I)
@@ -502,12 +537,12 @@ def _snapshot(
 def _run(
     runner: ProcessRunner, argv: Sequence[str], timeout: int, budget: NativeBudget | None
 ) -> ProcessResult:
-    return runner.run(
+    return run_opengrep(
+        runner,
         argv,
         check=False,
         timeout_seconds=budget.timeout(timeout) if budget is not None else timeout,
         max_output_bytes=_OUTPUT_LIMIT,
-        env=OPENGREP_ENV,
     )
 
 

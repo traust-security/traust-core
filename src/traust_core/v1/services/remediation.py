@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, overload
 from urllib.parse import urlsplit
@@ -1319,6 +1319,23 @@ class RemediationService:
         reads once per repository."""
         return self._items(repository_id)
 
+    def fixed_on(
+        self, repository_ref_ids: Sequence[UUID], fix_branch: str, fix_sha: str
+    ) -> list[WorkItem]:
+        """The work items opened on these commits whose recorded fix is `fix_branch` at
+        `fix_sha`; only their own decisions and reports are read."""
+        with self._uow:
+            opened = self._log.list_of(REMEDIATION, repository_ref_ids)
+            said: defaultdict[UUID, list[Decision]] = defaultdict(list)
+            for d in self._findings.decisions.for_assessments({a.id for a in opened}):  # type: ignore[misc]
+                said[d.assessment_id].append(d)  # type: ignore[index]
+            items = self._assemble(opened, said)
+        return [
+            i
+            for i in items
+            if i.fix_branch == fix_branch and i.fix_commit and fix_sha.startswith(i.fix_commit)
+        ]
+
     def items_in(self, repository_ids: Collection[UUID]) -> dict[UUID, list[WorkItem]]:
         """Every work item of these repositories, oldest first, keyed by repository id: the
         batched `items_of` — one query per table over the whole set, never one listing per
@@ -1750,7 +1767,8 @@ class VerificationService:
             provenance,
             lease_generation=lease_generation,
         )
-        return self._record(doc, provenance, run_order_id, guard)
+        work_item_id = ops.get(run_order_id).work_item_id
+        return self._record(doc, provenance, run_order_id, guard, work_item_id)
 
     def record(self, doc: VerificationArtifact, provenance: Provenance) -> Verification:
         """Record a local verification report and its findings and verdicts atomically."""
@@ -1762,10 +1780,14 @@ class VerificationService:
         provenance: Provenance,
         run_order_id: UUID | None,
         guard: AbstractContextManager[object],
+        work_item_id: UUID | None = None,
     ) -> Verification:
         if warnings := check_verification(doc):
             log.warning("verification report has %d warnings", len(warnings))
         meta = doc.metadata
+        occurred_at = provenance.occurred_at
+        if occurred_at.tzinfo is None:  # UTC on every store, as the SQLite binder reads it
+            occurred_at = occurred_at.replace(tzinfo=UTC)
         if meta.fix_repository:
             raise ValidationError(
                 "metadata.fix_repository: record a cross-repo fix per finding (cross_repo), on "
@@ -1832,9 +1854,14 @@ class VerificationService:
                         assessor=VERIFY_ASSESSOR,
                         assessor_version=meta.harness_version,
                         baseline_assessment_id=self._audit_of(
-                            list(verdicts), meta.original_commit, ref
+                            list(verdicts),
+                            meta.original_commit,
+                            ref,
+                            self._fixed_work_refs(
+                                list(verdicts), doc, ref, work_item_id, occurred_at
+                            ),
                         ),
-                        occurred_at=provenance.occurred_at,
+                        occurred_at=occurred_at,
                     ),
                     published,
                     digest,
@@ -1872,33 +1899,83 @@ class VerificationService:
                 return verification
         raise IntegrityError(f"verification assessment {assessment_id} lacks its recorded result")
 
+    def _fixed_work_refs(
+        self,
+        finding_ids: Sequence[UUID],
+        doc: VerificationArtifact,
+        patched: RepositoryRef,
+        work_item_id: UUID | None,
+        occurred_at: datetime,
+    ) -> list[RepositoryRef]:
+        """The commits of the work items whose fix the report verified (only the order's own,
+        when it names one): opened by then on its original commit (on its original ref, when it
+        states one), their recorded fix branch and commit its patched ref and commit, all on one
+        line and together covering every verified finding."""
+        meta = doc.metadata
+        if patched.name is None:
+            return []
+        at = [
+            r
+            for r in self._inventory.list_refs(patched.repository_id, meta.original_commit)
+            if meta.ref is None or r.name == meta.ref
+        ]
+        if not at:
+            return []
+        wanted = set(finding_ids)
+        refs = {r.id: r for r in at}
+        covered: defaultdict[str | UUID, set[UUID]] = defaultdict(set)
+        for i in self._remediation.fixed_on(list(refs), patched.name, patched.sha):  # type: ignore[arg-type]
+            if (
+                wanted & set(i.finding_ids)
+                and work_item_id in (None, i.work_item_id)
+                and i.opened_at <= occurred_at
+            ):
+                ref = refs[i.repository_ref_id]
+                covered[ref.name or i.repository_ref_id].update(i.finding_ids)
+        if len(covered) > 1:
+            log.warning("work items on several lines are fixed by %s", patched.sha)
+        if len(covered) != 1:
+            return []
+        ((line, ids),) = covered.items()
+        return [r for r in at if (r.name or r.id) == line] if wanted <= ids else []
+
     def _audit_of(
-        self, finding_ids: Sequence[UUID], original_commit: str, patched: RepositoryRef
+        self,
+        finding_ids: Sequence[UUID],
+        original_commit: str,
+        patched: RepositoryRef,
+        audited: Sequence[RepositoryRef] = (),
     ) -> UUID | None:
-        """The original audit on the verified line, never another line at the same SHA."""
+        """The original audit on the line of the work item the report verified, else on the
+        verified line; never another line at the same SHA."""
         runs = self._log.list_by_ids(
             {o.assessment_id for o in self._findings.occurrences(finding_ids=finding_ids)}
         )
         refs = {
             r.id: r for r in self._inventory.list_refs_by_ids({a.repository_ref_id for a in runs})
         }
-        audits = [
-            a
-            for a in runs
-            if refs[a.repository_ref_id].sha == original_commit
-            and (
-                a.repository_ref_id == patched.id
-                or (patched.name is not None and refs[a.repository_ref_id].name == patched.name)
-            )
-        ]
-        if not audits:
-            log.warning(
-                "no recorded run of %s on line %s reported the verified findings",
-                original_commit,
-                patched.name,
-            )
-            return None
-        return max(audits, key=lambda a: a.occurred_at).id
+
+        def on_line(ref: RepositoryRef, line: RepositoryRef) -> bool:
+            return ref.id == line.id or (line.name is not None and ref.name == line.name)
+
+        for lines in (audited, [patched]):
+            audits = [
+                a
+                for a in runs
+                if refs[a.repository_ref_id].sha == original_commit
+                and any(on_line(refs[a.repository_ref_id], line) for line in lines)
+            ]
+            found = {refs[a.repository_ref_id].name or a.repository_ref_id for a in audits}
+            if len(found) == 1:
+                return max(audits, key=lambda a: a.occurred_at).id
+            if found:
+                log.warning("the verified work items' audits of %s span lines", original_commit)
+        log.warning(
+            "no recorded run of %s on line %s reported the verified findings",
+            original_commit,
+            patched.name,
+        )
+        return None
 
     def list(self, filter: VerificationFilter, page: PageRequest) -> Page[Verification]:
         """The repository's verifications oldest first, optionally those of one work item."""

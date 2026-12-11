@@ -30,9 +30,11 @@ from traust_core.v1.models.vocabulary import (
     AliasMatchedBy,
     DecisionReason,
     DependencyEvidenceLevel,
+    DependencyGap,
     DispositionAssurance,
     DispositionResolution,
     DivergenceReason,
+    Ecosystem,
     EvidenceGrade,
     FindingKind,
     ImpactClassification,
@@ -1804,7 +1806,7 @@ class FindingDependency(Model):
 
     advisory: str
     module: str
-    ecosystem: str | None = None
+    ecosystem: Ecosystem | None = None
     purl: str | None = None
     vulnerable_range: str | None = None
     fixed_version: str | None = None
@@ -1813,7 +1815,7 @@ class FindingDependency(Model):
     classification: ImpactClassification | None = None
     impact_artifact: str | None = None
     # a filed match whose impact row would eliminate it: why it stands (contracts gap)
-    gap: Literal["undetermined"] | None = None
+    gap: DependencyGap | None = None
     # forked or vendored code kept in the repository, not an imported package (contracts#215)
     fork: StrictBool | None = None
 

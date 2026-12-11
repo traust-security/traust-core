@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 from itertools import pairwise
 from uuid import uuid4
 
+import pydantic
 import pytest
 
+from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.cvss import cvss_base_score
 from traust_core.v1.models.dependencies import (
@@ -25,8 +27,14 @@ from traust_core.v1.models.dependencies import (
     repo_label,
     version_key,
 )
-from traust_core.v1.models.findings import FindingContext, SubjectRef
+from traust_core.v1.models.findings import (
+    DependencyGap,
+    FindingContext,
+    FindingDependency,
+    SubjectRef,
+)
 from traust_core.v1.models.vocabulary import (
+    BelowRangeVerdict,
     Ecosystem,
     ImpactBinaryStringScan,
     ImpactClassification,
@@ -544,3 +552,68 @@ def test_a_rows_dependency_block_reads_every_field_the_report_contract_states() 
 
     block = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
     assert set(FindingDependency.model_fields) == set(block["properties"])
+
+
+def _block(**fields: object) -> dict[str, object]:
+    return {"advisory": "CVE-2026-0001", "module": "example.com/widget/lib", **fields}
+
+
+@pytest.mark.parametrize("ecosystem", contracts.enum_values("ecosystem"))
+def test_a_dependency_reads_every_contract_ecosystem(ecosystem: str) -> None:
+    dependency = FindingDependency.model_validate(_block(ecosystem=ecosystem))
+    assert dependency.ecosystem is Ecosystem(ecosystem)
+    assert dependency.model_dump(mode="json")["ecosystem"] == ecosystem
+
+
+@pytest.mark.parametrize("ecosystem", ["golang", "Go", "pip", "crates.io", "", " go"])
+def test_a_dependency_refuses_an_ecosystem_outside_the_contract(ecosystem: str) -> None:
+    with pytest.raises(pydantic.ValidationError, match="ecosystem"):
+        FindingDependency.model_validate(_block(ecosystem=ecosystem))
+
+
+def test_a_dependency_reads_the_undetermined_gap_and_no_gap() -> None:
+    gapped = FindingDependency.model_validate(_block(gap="undetermined"))
+    assert gapped.gap is DependencyGap.UNDETERMINED
+    assert gapped.gap == BelowRangeVerdict.UNDETERMINED  # the contract's review verdict
+    assert gapped.model_dump(mode="json")["gap"] == "undetermined"
+    assert FindingDependency.model_validate(_block()).gap is None
+    assert FindingDependency.model_validate(_block(gap=None)).gap is None
+
+
+@pytest.mark.parametrize(
+    "gap", ["stale", "coverage_unknown", "UNDETERMINED", "", "applicable", "not_applicable"]
+)
+def test_a_dependency_refuses_any_other_gap(gap: str) -> None:
+    # the report contract's gap admits only `undetermined`, never a settled verdict
+    with pytest.raises(pydantic.ValidationError, match="gap"):
+        FindingDependency.model_validate(_block(gap=gap))
+
+
+def test_the_gap_vocabulary_is_the_verdicts_the_report_contract_admits() -> None:
+    block = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
+    assert [g.value for g in DependencyGap] == block["properties"]["gap"]["enum"]
+    assert {g.value for g in DependencyGap} <= set(contracts.enum_values("below-range-verdict"))
+
+
+def test_a_gap_the_contract_admits_that_is_no_verdict_refuses_to_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+
+    from traust_core.v1.errors import ConfigError
+    from traust_core.v1.models import vocabulary
+
+    report = copy.deepcopy(contracts.schema("report"))
+    gap = report["$defs"]["finding"]["properties"]["dependency"]["properties"]["gap"]
+    gap["enum"] = [*gap["enum"], "partially_applicable"]
+    monkeypatch.setattr(
+        vocabulary.contracts, "schema", lambda name: report if name == "report" else {}
+    )
+    with pytest.raises(ConfigError, match="partially_applicable"):
+        vocabulary._dependency_gap()
+
+
+def test_the_gap_vocabulary_lives_beside_the_verdict_and_keeps_its_findings_path() -> None:
+    from traust_core.v1.models import findings, vocabulary
+
+    assert findings.DependencyGap is vocabulary.DependencyGap
