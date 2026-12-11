@@ -53,12 +53,12 @@ from traust_core.v1.providers.tools.opengrep_additions import (
     vet_rules,
 )
 from traust_core.v1.providers.tools.opengrep_quality import (
-    OPENGREP_ENV,
     NativeBudget,
     NativeBudgetError,
     RuleQualityError,
     SourceBudgetError,
     checked_rules,
+    run_opengrep,
 )
 
 log = logging.getLogger(__name__)
@@ -1054,8 +1054,8 @@ def execute_scan(
             facts = kept
 
         try:
-            version = runner.run(
-                [opengrep_bin, "--version"], check=False, timeout_seconds=timeout, env=OPENGREP_ENV
+            version = run_opengrep(
+                runner, [opengrep_bin, "--version"], check=False, timeout_seconds=timeout
             )
         except ProcessTimeout as error:
             raise ScannerError(
@@ -1147,11 +1147,11 @@ def _scan_snapshot(
         cmd += ["--exclude", excluded]
     cmd += ["--", str(target)]
     try:
-        proc = runner.run(
+        proc = run_opengrep(
+            runner,
             cmd,
             check=False,
             timeout_seconds=timeout,
-            env=OPENGREP_ENV,
             max_output_bytes=output_limit,
         )
     except ProcessTimeout as error:
