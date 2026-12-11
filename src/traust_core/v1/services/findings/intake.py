@@ -167,6 +167,7 @@ class FindingIntake:
             pending: dict[UUID, dict[tuple[str, int | None], CodeSpan]] = {}
             baselines: dict[UUID, set[tuple[str, int | None]]] = {}
             claimed: dict[Fingerprint, Claim] = {}
+            already = {o.finding_id for o in uow.occurrences.list_for_assessment(assessment_id)}
             keys, kinds = self._fingerprints(
                 repo, candidates, f"assessment {assessment_id}", claimed=claimed
             )
@@ -220,6 +221,8 @@ class FindingIntake:
                                 location_id=saved.id, algorithm=claim.algorithm, digest=claim.digest
                             )
                         )
+            admitted = {f for _, (f, _) in took} - already
+            self._admitted_after_moves(uow, assessment_id, admitted)
             uow.commit()
         # every candidate's finding: two rows sharing a label may be two findings
         self._restamp(finding_id for _, (finding_id, _) in took)
@@ -227,6 +230,31 @@ class FindingIntake:
             findings={c.label: finding_id for c, (finding_id, _) in took},
             created=tuple(dict.fromkeys(f for _, (f, new) in took if new)),
         )
+
+    @staticmethod
+    def _admitted_after_moves(
+        uow: TraustUnitOfWork, assessment_id: UUID, finding_ids: Collection[UUID]
+    ) -> None:
+        """Each finding this intake admitted is dated after every move another audit settled
+        for it, as its rows name it (a move applies to a report that admitted the finding
+        after it): a clock set back past one since the recording checked it is refused, to
+        retry, never stored as a report that reads the finding's old identity."""
+        if not finding_ids:
+            return
+        admitted = {
+            o.finding_id: o.created_at
+            for o in uow.occurrences.list_for_assessment(assessment_id)
+            if o.finding_id in finding_ids
+        }
+        for move in uow.decisions.list_moves(finding_ids):
+            at = admitted.get(move.finding_id)
+            if move.move_assessment_id == assessment_id or at is None or move.created_at is None:
+                continue
+            if at <= move.created_at:
+                raise ConflictError(
+                    f"assessment {assessment_id}: the database clock is behind finding "
+                    f"{move.finding_id}'s recorded move; retry once it has passed it"
+                )
 
     def restamp_advisories(self, advisory_ids: Collection[UUID]) -> None:
         """Restamp the findings naming these advisories: a new authority build moves their
@@ -436,7 +464,7 @@ class FindingIntake:
                     except ValidationError as error:
                         refused = error
                         continue
-                    legacy |= older
+                    legacy = legacy or older  # the exposure's, before the path's
                     if bound or found is None:
                         found = bound
                     if bound:
@@ -446,7 +474,7 @@ class FindingIntake:
                     if tie != candidate and tie != plain:
                         try:
                             bound, older = admitted_by(tie)
-                            legacy |= bound | older  # a fallback, as a legacy key is
+                            legacy = legacy or (set(bound) | older)  # a fallback too
                             found = found if found is not None else frozenset()
                         except ValidationError as error:
                             refused = error

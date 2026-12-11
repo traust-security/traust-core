@@ -1111,3 +1111,57 @@ def test_a_report_from_before_distributions_binds_both_rows_it_admitted_to_one_f
         upgraded_to_0013_since_now(uow.connection)
         uow.commit()
     assert _rows(context, both) == [found, found]
+
+
+def test_a_reports_stamp_read_failing_is_an_error_never_a_missing_stamp(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading when the store took 0013 fails loudly (a lock timeout, a lost connection),
+    never reads as a store with no stamp."""
+    import sqlalchemy as sa
+
+    from traust_core.v1.errors import RepositoryError
+
+    real = sa.engine.Connection.execute
+
+    def failing(self: Any, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        if "SELECT applied_at" in str(statement):
+            raise sa.exc.OperationalError(str(statement), {}, Exception("lock timeout"))
+        return real(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(sa.engine.Connection, "execute", failing)
+    with SqlTraustUnitOfWork(context.database) as uow, pytest.raises(RepositoryError):
+        uow.decisions.moves_since()
+
+
+def test_a_report_from_before_distributions_prefers_its_exposure_over_a_path_sibling(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-upgrade report admitted a distro row as its advisory's bare exposure and a code
+    finding at the same path and weakness. After vendor-a claims the exposure, the distro row
+    still names its exposure (the exposure's legacy key before the path's), never neither."""
+    from tests.v1.services.test_report_row_bindings import _rows
+    from traust_core.v1.services.findings import exposures, intake
+
+    _store_advisory(context, ADVISORY)
+    path = "usr/lib/libexample.so"
+    stated = _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib@1.0-1")
+    code = finding("C-1", path, cwes=["CWE-1395"])
+    with monkeypatch.context() as before:  # the Core before keyed no distribution
+        before.setattr(intake, "_path_distribution", lambda candidate: None)
+        before.setattr(exposures, "stated_distribution", lambda candidate, ecosystem: None)
+        first = record(context, report(stated, code), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        by_algo = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(first.id)
+        }
+        table = uow.findings.table  # as 0011 leaves a row filed before it
+        uow.connection.execute(
+            table.update().where(table.c.id == by_algo["exposure-v1"]).values(package_id=None)
+        )
+        upgraded_to_0013_since_now(uow.connection)
+        uow.commit()
+    (claimed,) = _filed(context, ref, stated | {"title": "claimed by vendor-a"})
+    assert claimed.id == by_algo["exposure-v1"] and claimed.distribution == "vendor-a"
+    assert _rows(context, first) == [by_algo["exposure-v1"], by_algo["v3"]]

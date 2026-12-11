@@ -834,13 +834,14 @@ class AssessmentService:
             # no feed writes a link while this records (SQLite: write intent before any read;
             # PostgreSQL: the link lock): one it wrote is committed before the audit row, so a
             # read as of the audit sees exactly what this recording saw
-            hold_links(uow)
+            uow.advisories.lock_links()
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
             # the one lookup of this recording: a replay is told apart before any feed is read
             replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
             if replayed is not None and doc.schema in _ROW_SCHEMAS:
                 recorded, report = replayed
                 return recorded, report, self._replayed(recorded, doc)
+            hold_links(uow)  # a replay writes nothing, so only a recording waits for the clock
             candidates = with_exposures(doc, candidates, self._advisories)
             self._intake.check(repository_id, candidates)
             if hold_moves and replayed is None:

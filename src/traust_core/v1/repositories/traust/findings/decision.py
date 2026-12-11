@@ -301,15 +301,14 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
 
     def moves_since(self) -> datetime | None:
         postgres = self._connection.dialect.name == "postgresql"
+        schema = "traust" if postgres else None
+        if not sa.inspect(self._connection).has_table("db_upgrade", schema=schema):
+            return None  # a store with no stamp table
         table = "traust.db_upgrade" if postgres else "db_upgrade"
         stmt = sa.text(f"SELECT applied_at FROM {table} WHERE name = :name").bindparams(
             name="0013_decision_rebaseline_move"
         )
-        try:
-            with self._connection.begin_nested():
-                found = self._connection.execute(stmt).scalar()
-        except sa.exc.DBAPIError:
-            return None  # a store with no stamp table
+        found = self._execute("0013 stamp", stmt).scalar()
         if found is None or isinstance(found, datetime):
             return found
         return datetime.fromisoformat(str(found).replace("Z", "+00:00"))

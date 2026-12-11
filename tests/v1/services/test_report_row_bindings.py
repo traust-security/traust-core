@@ -1299,3 +1299,57 @@ def test_a_tied_alias_never_lets_a_held_row_borrow_its_siblings_finding(
         )
         uow.commit()
     assert _rows(context, again) == [None, exposure]
+
+
+def test_an_identical_retry_returns_its_receipt_while_the_clock_is_behind_a_link(
+    context: Context, ref: UUID
+) -> None:
+    """A replay of a committed report writes nothing, so it never waits on the clock: with a
+    link dated ahead of a clock set back, the identical retry returns the original receipt."""
+    from datetime import UTC, datetime, timedelta
+
+    rows = report(_widget("A-1", "src/package.json"))
+    first = record(context, rows, ref, CODE)
+    advisory_id = _store_advisory(context, ADVISORY)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        table = uow.advisories.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.insert().values(identifier=ALIAS, alias_of_id=advisory_id, created_at=later)
+        )
+        uow.commit()
+    assert record(context, rows, ref, CODE).id == first.id
+
+
+def test_a_clock_set_back_past_a_move_after_the_check_refuses_the_recording(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recording checked the clock, then it was set back past a finding's recorded move: the
+    finding's occurrence would be dated before the move and read its old identity, so the
+    recording is refused, to retry, and stores nothing."""
+    from datetime import UTC, datetime, timedelta
+
+    from tests.v1.conftest import lift_append_only_guards
+    from traust_core.v1.errors import ConflictError
+    from traust_core.v1.services import assessment as recording
+
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    (old,) = _occurrences(context, record(context, report(held), ref, container).id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:  # the move, ahead of the clock now
+        lift_append_only_guards(uow.connection, "decision")
+        table = uow.decisions.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
+        )
+        uow.commit()
+    # the check passed before the clock went back
+    monkeypatch.setattr(recording, "hold_links", lambda uow: uow.advisories.lock_links())
+    again = web | {"title": "reported at its new identity"}
+    with pytest.raises(ConflictError, match="clock is behind"):
+        record(context, report(again), ref, container)

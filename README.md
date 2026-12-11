@@ -512,7 +512,9 @@ their own identity or are held, so a held row never borrows its sibling's. The c
 one transaction-scoped lock on PostgreSQL (`AdvisoryRepository.lock_links`); on SQLite a
 recording takes write intent before it reads. Either waits (a bounded time, else it is refused
 to retry) for the database clock to pass the newest link and recorded move: SQLite's is
-millisecond-grained, and either may be set back. So a link is visible to a recording
+millisecond-grained, and either may be set back. A replay of a committed recording writes
+nothing and never waits; a recording whose finding would be dated before a move settled for it
+(the clock set back after the check) is refused, to retry. So a link is visible to a recording
 exactly when it is dated strictly before the recording's audit, and the store as of then is
 exact; a link dated an older audit's own instant counts only when nothing else binds the row.
 Settlement takes the same lock (an attestation of a held move takes it before it locks the
