@@ -516,9 +516,10 @@ at the bare key, whatever it has done since. An exposure the store's links named
 before the report (its ecosystem stated, or its advisory's one link) is the row's whoever else
 names it. Otherwise (an exposure only the row's purl settles, a link dated the audit's own
 instant, whose order a tie can't tell, or the path's legacy key) the report's coverage decides:
-rows are matched to the findings no row accounts for, as many as can be (augmenting paths; a
-row with fewer such candidates, then one whose first candidate is such a finding, first), and a
-row left over takes its first candidate naming any. No fallback ever binds a row a
+rows are matched to the findings no row accounts for, as many as can be (each row takes a free
+candidate first, else an augmenting path searched breadth-first; a row with fewer such
+candidates, then one whose first candidate is such a finding, first), and a row left over takes
+its first candidate naming any. No fallback ever binds a row a
 pending rebaseline review holds (as settling reads it), so a held row never
 borrows its sibling's. The child, else the base. `advisory` and
 `advisory_package` are append-only (contracts `0012`), and feed link writes and recordings take
@@ -561,7 +562,8 @@ since. The ladder never proposes a fork as an import's move, nor one distributio
 another's. Settling goes audit by audit in assessment order: the finding takes the audit's
 identity (back onto one it left too), then that audit's held rows are admitted, before the next
 audit's move; an exposure identity links its own advisory, and leaving one
-for a path identity drops it. A settled move is recorded by Core's own `baseline_rewrite`
+for a path identity drops it and takes back the link the finding had on its path (a provenance
+match, say). A settled move is recorded by Core's own `baseline_rewrite`
 decision (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`, `from_fingerprint`,
 `to_fingerprint_algo`, `to_fingerprint` and `move_assessment_id`, the held audit the step is
 settled from, or the claiming report, always one of the finding's own repository; its

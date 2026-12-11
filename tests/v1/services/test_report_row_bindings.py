@@ -1555,3 +1555,41 @@ def test_a_feed_row_stored_before_a_recorded_audit_is_refused_after_the_clock_re
         pytest.raises(ConflictError, match="behind a recorded assessment"),
     ):
         exposure._keep_advisory(uow, AdvisoryRecord(identifier=ADVISORY, source="osv"))
+
+
+def test_a_path_finding_moved_through_an_exposure_to_another_path_keeps_its_own_link(
+    context: Context, ref: UUID
+) -> None:
+    """A path finding carries a probable advisory link (provenance). Two re-audits hold its
+    moves: to a kept advisory's exposure, then to a path identity at a second manifest (an
+    advisory not kept). Confirming ends it on that path identity, linked as it was on its path
+    before, never left unlinked by the exposure step."""
+    container = AssessmentKind.CONTAINER
+    row = _widget("H-1", "package.json")
+    row["dependency"].pop("ecosystem")
+    first = record(context, report(row), ref, container)
+    (old,) = _occurrences(context, first.id)
+    provenance = _store_advisory(context, "CVE-2099-0303")
+    with SqlTraustUnitOfWork(context.database) as uow:
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update()
+            .where(table.c.id == old)
+            .values(advisory_id=provenance, advisory_match="probable")
+        )
+        uow.commit()
+    kept = _store_advisory(context, ADVISORY)
+    _link_packages(context, kept, ("npm", "example-widget"))
+    record(context, report(row | {"title": "re-audited"}), ref, container)  # held: exposure
+    wider = row | {
+        "title": "re-audited at a second manifest",
+        "locations": [{"path": "package.json"}, {"path": "web/package.json"}],
+        "dependency": row["dependency"] | {"advisory": OTHER},
+    }
+    record(context, report(wider), ref, container)  # held: a path identity
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = uow.findings.get(old)
+        moves = uow.decisions.list_moves([old])
+    assert len(moves) == 2 and found.fingerprint_algo == "v3"
+    assert (found.advisory_id, found.advisory_match) == (provenance, "probable")

@@ -788,3 +788,20 @@ def test_registering_a_known_fingerprint_with_other_package_facts_is_a_conflict(
     for other in ({"distribution": "vendor-b"}, {"fork": True}, {"package_id": None}):
         with pytest.raises(ConflictError, match="different record"):
             intake(engine).record(finding.model_copy(update=other))
+
+
+def test_covering_a_long_chain_of_ambiguous_rows_never_exhausts_the_stack() -> None:
+    """A last row whose candidates every earlier row holds is covered through a chain of 5,000
+    rows each moving to its next candidate: searched without recursion, every finding is
+    covered."""
+    from uuid import uuid4
+
+    from traust_core.v1.services.findings.intake import _covering
+
+    size = 5000
+    findings = [uuid4() for _ in range(size + 1)]
+    rows: dict[int, list[set[UUID]]] = {n: [{findings[n]}, {findings[n + 1]}] for n in range(size)}
+    rows[size] = [{findings[0]}, {findings[1]}]  # last in order: both its candidates are held
+    matched = _covering(rows, set(findings))
+    assert len(matched) == size + 1
+    assert set(matched.values()) == set(findings)

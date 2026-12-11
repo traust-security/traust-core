@@ -585,10 +585,16 @@ class FindingService:
             # (on SQLite, past the move's millisecond): a move applies to a report that admitted
             # the finding after it, so each audit reads its own step and the finding ends on
             # the newest
+            # the link the finding had on its path before any step (a provenance match, say): a
+            # step leaving an exposure for a path identity takes it back
+            before = self.intake.get(item.finding_id)
+            path_link = (before.advisory_id, before.advisory_match)
             for assessment_id, rows in by_audit.items():
                 if accepted:
                     for move in dict.fromkeys(m for _, m in rows):
-                        self.intake.rebaseline([move], review_item_id, assessment_id=assessment_id)
+                        self.intake.rebaseline(
+                            [move], review_item_id, assessment_id=assessment_id, path_link=path_link
+                        )
                     hold_links(uow, self._advisories)
                 taken = self.intake.accept(assessment_id, [c for c, _ in rows])
                 findings |= taken.findings

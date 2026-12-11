@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -1072,6 +1073,7 @@ class FindingIntake:
         review_item_id: UUID,
         *,
         assessment_id: UUID,
+        path_link: tuple[UUID | None, str | None] = (None, None),
     ) -> list[Finding]:
         """Move a finding onto the identity a re-audit gives it: same id, so its occurrences and
         decisions follow; a person accepting its `rebaseline_mapping` review attests the move.
@@ -1124,8 +1126,10 @@ class FindingIntake:
                     "advisory_match": AdvisoryMatch.CONFIRMED,
                 }
             elif finding.fingerprint_algo == EXPOSURE_ALGO:
-                # leaving an exposure identity for a path one: the advisory it named goes too
-                update |= {"advisory_id": None, "advisory_match": None}
+                # leaving an exposure identity for a path one: the advisory it named goes, and
+                # the finding takes back the link it had on its path (`path_link`: a provenance
+                # match, say), never one an exposure step left
+                update |= {"advisory_id": path_link[0], "advisory_match": path_link[1]}
             moved = uow.findings.update(finding.model_copy(update=update))
             answer = uow.decisions.get(item.resolved_by_decision_id)
             recorded = self._record_move(
@@ -1234,24 +1238,43 @@ def _filed_package(candidate: FindingCandidate) -> tuple[str, str] | None:
 
 
 def _covering(rows: Mapping[int, list[set[UUID]]], needed: set[UUID]) -> dict[int, UUID]:
-    """A matching of rows to the `needed` findings, as large as can be: each row tries its
-    candidates in order, and a row holding a finding gives it up when it can take another
-    (augmenting paths), so no needed finding is left uncovered while some row could cover it."""
+    """A matching of rows to the `needed` findings, as large as can be. Each row takes its first
+    candidate no row holds yet; only when it has none does it look for a chain of rows that can
+    each move to another candidate (an augmenting path, searched breadth-first without
+    recursion, so a long chain never exhausts the stack), and no needed finding is left
+    uncovered while some row could cover it."""
     order = {
         n: [f for f in dict.fromkeys(f for found in sets for f in sorted(found)) if f in needed]
         for n, sets in rows.items()
     }
     holder: dict[UUID, int] = {}
+    held: dict[int, UUID] = {}
 
-    def take(n: int, seen: set[UUID]) -> bool:
-        for finding in order[n]:
-            if finding in seen:
-                continue
-            seen.add(finding)
-            if finding not in holder or take(holder[finding], seen):
-                holder[finding] = n
-                return True
-        return False
+    def assign(start: int) -> None:
+        free = next((f for f in order[start] if f not in holder), None)
+        if free is not None:  # a free candidate first: no earlier row is displaced for it
+            holder[free], held[start] = start, free
+            return
+        wanted_by: dict[UUID, int] = {}  # a finding, and the row that would take it
+        queue = deque([start])
+        while queue:
+            row = queue.popleft()
+            for finding in order[row]:
+                if finding in wanted_by:
+                    continue
+                wanted_by[finding] = row
+                if finding in holder:
+                    queue.append(holder[finding])
+                    continue
+                # walk the chain back: each row takes the finding the next one gives up
+                while True:
+                    taker = wanted_by[finding]
+                    given_up = held.get(taker)
+                    holder[finding], held[taker] = taker, finding
+                    if taker == start or given_up is None:
+                        return
+                    finding = given_up
+        # none: the row is left over
 
     def first_elsewhere(n: int) -> bool:
         first = next((found for found in rows[n] if found), set())
@@ -1261,8 +1284,8 @@ def _covering(rows: Mapping[int, list[set[UUID]]], needed: set[UUID]) -> dict[in
     # such a finding: the one row that can cover a finding keeps it, and a row whose first
     # candidate lies elsewhere falls back to that one
     for n in sorted(rows, key=lambda r: (len(order[r]), first_elsewhere(r), r)):
-        take(n, set())
-    return {n: finding for finding, n in holder.items()}
+        assign(n)
+    return dict(held)
 
 
 @dataclass(frozen=True, slots=True)
