@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 from datetime import timedelta
@@ -30,6 +31,8 @@ from traust_core.v1.services.findings.review import ReviewConfig
 from traust_core.v1.services.identity import IdentityConfig
 from traust_core.v1.services.ledger import LedgerConfig
 from traust_core.v1.services.remediation import RemediationConfig
+
+log = logging.getLogger(__name__)
 
 
 class _Model(pydantic.BaseModel):
@@ -544,6 +547,8 @@ class Config(_Model):
         # by the schema, never echoing what the file holds
         text, data = load_yaml_config(path, "traust", empty={})
         provided = frozenset(data)
+        if "impact" in provided:
+            log.warning("%s: the impact section is ignored (every registered analyzer runs)", path)
         try:
             locations = Locations.model_validate(
                 {k: v for k, v in data.pop("locations", {}).items() if k in Locations.model_fields}

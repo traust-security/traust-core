@@ -582,3 +582,18 @@ def test_the_longest_window_a_century_still_loads(tmp_path: Path) -> None:
         _home(tmp_path, "retention:\n  artifacts:\n    repo-liveness: 36500d\n")
     )
     assert config.retention.artifacts["repo-liveness"] == timedelta(days=36_500)
+
+
+def test_an_impact_section_loads_with_a_warning_that_it_is_ignored(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "traust.yaml"
+    path.write_text("impact:\n  analyzers: [govulncheck]\n")
+    with caplog.at_level(logging.WARNING, logger="traust_core.v1.context.config"):
+        Config.from_file(path)
+    assert any("impact" in r.getMessage() and "ignored" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    path.write_text("{}\n")
+    with caplog.at_level(logging.WARNING, logger="traust_core.v1.context.config"):
+        Config.from_file(path)
+    assert caplog.records == []
