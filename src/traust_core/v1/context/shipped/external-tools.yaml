@@ -144,6 +144,16 @@ tools:
     expected: "1.24.0"
     consumers: [secure-code-audit, secure-rpm-audit, triage]
 
+  # Universal Ctags, the symbol-facts engine: without it symbols fall back to the builtin
+  # extractor (providers/symbols.py), so its absence degrades precision, never correctness.
+  # macOS's BSD ctags prints no "Universal Ctags" banner and reads as not installed.
+  - name: ctags
+    version_cmd: ["ctags", "--version"]
+    version_regex: 'Universal Ctags (\d+)\.(\d+)\.(\d+)'
+    upstream: {kind: github, ref: universal-ctags/ctags}
+    expected: "6.1.0"
+    consumers: [impact-analysis, code-facts]
+
   - name: pip-audit
     version_cmd: ["pip-audit", "--version"]
     upstream: {kind: pypi, ref: pip-audit}

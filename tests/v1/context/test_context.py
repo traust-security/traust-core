@@ -470,18 +470,18 @@ def test_a_channel_error_in_the_control_surface_is_a_config_error(
         context.apply_db_upgrades()
 
 
-def test_an_unknown_impact_analyzer_refuses_the_config_before_any_request(
+def test_every_registered_analyzer_runs_and_the_impact_section_is_ignored(
     tmp_path: Path,
 ) -> None:
-    # loading fails, so create_app never starts serving with a name no arsenal tool carries
-    with pytest.raises(ConfigError, match="impact"):
-        Config.from_file(
-            _write(tmp_path, f"home: {tmp_path / 'home'}\nimpact:\n  analyzers: [govulncheq]\n")
-        )
-    known = Config.from_file(
-        _write(tmp_path, f"home: {tmp_path / 'home'}\nimpact:\n  analyzers: [govulncheck]\n")
+    # which tools exist is the project's choice: a config naming any (or none) still loads,
+    # and the context builds the whole arsenal, readiness deciding what runs
+    config = Config.from_file(
+        _write(tmp_path, f"home: {tmp_path / 'home'}\nimpact:\n  analyzers: [govulncheq]\n")
     )
-    assert known.impact.analyzers == ("govulncheck",)
+    from traust_core.v1.providers.analysis import IMPACT_ARSENAL
+
+    built = Context(config)._impact_analyzers()
+    assert {a.name for a in built} == IMPACT_ARSENAL
 
 
 def test_the_arsenal_names_are_the_analyzers_context_builds() -> None:

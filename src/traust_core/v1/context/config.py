@@ -25,8 +25,6 @@ from traust_core.v1.models.operations import (
     RecordingStartScope,
     RecordKind,
 )
-from traust_core.v1.models.vocabulary import DependencyEvidenceLevel, Ecosystem, ImpactTier
-from traust_core.v1.providers.analysis import IMPACT_ARSENAL
 from traust_core.v1.services.findings.rating import RatingConfig
 from traust_core.v1.services.findings.review import ReviewConfig
 from traust_core.v1.services.identity import IdentityConfig
@@ -326,32 +324,13 @@ class CampaignConfig(_Model):
     display_name: str | None = None
 
 
-class ImpactPluginConfig(_Model):
-    """A deployment-declared analysis plug-in: a command that prints one impact-evidence
-    document for one query (ecosystem, package, version, checkout path as its trailing
-    arguments), capped at its declared level."""
-
-    name: str
-    ecosystem: Ecosystem
-    level: DependencyEvidenceLevel
-    tier: ImpactTier  # the evidence kind it performs, from the contracts vocabulary
-    run: tuple[str, ...] = pydantic.Field(min_length=1)
-
-
 class ImpactConfig(_Model):
-    """Which analysis tools deepen impact reads. `analyzers` names tools from the registered
-    arsenal (an unknown name refuses startup); absent or empty means L1 only — the SBOM read
-    stays complete without analyzers by construction. `plugins` declare command plug-ins."""
+    """Ignored: every registered analyzer runs, readiness deciding (Context._impact_analyzers).
+    Kept only so a config the traust-contracts schema still admits keeps loading; contracts
+    drops the section next."""
 
     analyzers: tuple[str, ...] = ()
-    plugins: tuple[ImpactPluginConfig, ...] = ()
-
-    @pydantic.field_validator("analyzers")
-    @classmethod
-    def _arsenal_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if unknown := sorted(set(value) - IMPACT_ARSENAL):
-            raise ValueError(f"impact.analyzers names no arsenal tool: {unknown}")
-        return value
+    plugins: tuple[dict[str, object], ...] = ()
 
 
 class OverridesConfig(_Model):

@@ -129,7 +129,7 @@ from traust_core.v1.providers.identity import (
     OidcLogin,
     TokenIdentityProvider,
 )
-from traust_core.v1.providers.impact import CommandAnalyzer, GovulncheckAnalyzer, SourceScanAnalyzer
+from traust_core.v1.providers.impact import GovulncheckAnalyzer, SourceScanAnalyzer
 from traust_core.v1.providers.llm_app import LlmAppDetector
 from traust_core.v1.providers.local import LocalCheckout
 from traust_core.v1.providers.mirror import (
@@ -1049,34 +1049,12 @@ class Context:
     def services(self) -> Services:
         return self._wire(SqlTraustUnitOfWork(self.database), PortfolioPolicy())
 
-    def _impact_analyzers(
-        self,
-    ) -> tuple[GovulncheckAnalyzer | SourceScanAnalyzer | CommandAnalyzer, ...]:
-        """The analyzers a deployment runs: arsenal tools it names, plus its declared
-        command plug-ins. A name no arsenal tool carries refuses startup; absent names mean
-        L1 only — the read is complete without analyzers."""
-        wanted = self.config.impact.analyzers
-        arsenal: tuple[GovulncheckAnalyzer | SourceScanAnalyzer, ...] = (
-            GovulncheckAnalyzer(self.process, self.clock),
-            SourceScanAnalyzer(self.clock),
-        )
-        if unknown := set(wanted) - {a.name for a in arsenal}:
-            raise ConfigError(f"impact.analyzers names no arsenal tool: {sorted(unknown)}")
-        return (
-            *(a for a in arsenal if a.name in wanted),
-            *(
-                CommandAnalyzer(
-                    name=p.name,
-                    ecosystem=p.ecosystem,
-                    level=p.level,
-                    tier=p.tier,
-                    run=p.run,
-                    process=self.process,
-                    clock=self.clock,
-                )
-                for p in self.config.impact.plugins
-            ),
-        )
+    def _impact_analyzers(self) -> tuple[GovulncheckAnalyzer | SourceScanAnalyzer, ...]:
+        """Every registered analyzer: each declares the ecosystems it claims and its level in
+        code, and its readiness (a binary on PATH) decides whether it runs — a missing tool is
+        a note on the row, never an empty finding. Which tools exist is the project's choice,
+        not a deployment's: `traust.yaml`'s `impact` section is ignored."""
+        return (GovulncheckAnalyzer(self.process, self.clock), SourceScanAnalyzer(self.clock))
 
     def _wire(self, uow: SqlTraustUnitOfWork, policy: PortfolioPolicy) -> Services:
         hosts = self.config.forge_hosts

@@ -55,9 +55,8 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider
-from traust_core.v1.providers.impact import CommandAnalyzer, SourceScanAnalyzer
+from traust_core.v1.providers.impact import SourceScanAnalyzer
 from traust_core.v1.providers.osv import parse_osv
-from traust_core.v1.providers.process import ProcessOutputLimit, ProcessRunner
 from traust_core.v1.providers.sources import Commit, CommitFile, SourceError
 from traust_core.v1.providers.tools import ToolRequest
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
@@ -1210,121 +1209,6 @@ class StubProcess:
                 "seconds": 0.0,
             },
         )()
-
-
-def test_a_command_plugin_feeds_evidence_through_the_interface() -> None:
-    doc = json.dumps({"source_import_scan": "imports_found", "notes": "site scan"}).encode()
-    process = StubProcess(doc)
-    plugin = CommandAnalyzer(
-        name="site-scanner",
-        ecosystem=Ecosystem.NPM,
-        level=DependencyEvidenceLevel.SYMBOL_USAGE,
-        tier=ImpactTier.SOURCE_SCAN,
-        run=["site-scanner", "--json"],
-        process=process,  # type: ignore[arg-type]
-        clock=FixedClock(AT),
-    )
-    found = None
-    for version in ("4.17.20", "4.17.15"):  # one query per installed version
-        query = ImpactQuery(
-            advisory=LODASH,
-            package=AffectedPackage(ecosystem=Ecosystem.NPM, name="lodash"),
-            version=Version(version),
-        )
-        found = plugin.evidence(query, ToolRequest(workspace=Path("/tmp/checkout"))).data
-        # the query's operands follow `--`; the version sits in its documented place
-        assert process.argv == [
-            "site-scanner",
-            "--json",
-            "--",
-            "npm",
-            "lodash",
-            version,
-            "/tmp/checkout",
-        ]
-    assert found is not None and found.source_import_scan == "imports_found"
-
-
-def _plugin(doc: bytes, level: DependencyEvidenceLevel) -> CommandAnalyzer:
-    return CommandAnalyzer(
-        name="site-scanner",
-        ecosystem=Ecosystem.NPM,
-        level=level,
-        tier=ImpactTier.SOURCE_SCAN,
-        run=["site-scanner"],
-        process=StubProcess(doc),  # type: ignore[arg-type]
-        clock=FixedClock(AT),
-    )
-
-
-_NPM_QUERY = ImpactQuery(
-    advisory=LODASH, package=AffectedPackage(ecosystem=Ecosystem.NPM, name="lodash")
-)
-
-
-def test_invalid_plugin_output_never_echoes_what_it_printed() -> None:
-    secret = "sk-live-0123456789abcdef"
-    doc = json.dumps({"symbol_usage_scan": secret}).encode()
-    with pytest.raises(ValidationError) as error:
-        _plugin(doc, DependencyEvidenceLevel.SYMBOL).evidence(
-            _NPM_QUERY, ToolRequest(workspace=Path("/tmp/checkout"))
-        )
-    assert secret not in str(error.value)
-    assert error.value.__cause__ is not None  # kept for the logs, out of the answer
-
-
-@pytest.mark.parametrize(
-    ("level", "printed"),
-    [
-        (DependencyEvidenceLevel.MANIFEST, {"symbol_usage_scan": "symbols_used"}),
-        (DependencyEvidenceLevel.BINARY, {"feature_pattern_matches": 3}),
-        (DependencyEvidenceLevel.SYMBOL_USAGE, {"feature_pattern_matches": 1}),
-        (DependencyEvidenceLevel.SYMBOL, {"l1_version_in_range": False}),  # core's own field
-    ],
-    ids=["manifest emits symbol usage", "binary emits a feature match",
-         "symbol-usage emits a feature match", "any plug-in states the L1 range"],
-)  # fmt: skip
-def test_a_plugin_emitting_above_its_level_is_refused(
-    level: DependencyEvidenceLevel, printed: dict[str, object]
-) -> None:
-    with pytest.raises(ValidationError, match="can never claim more than its declared level"):
-        _plugin(json.dumps(printed).encode(), level).evidence(
-            _NPM_QUERY, ToolRequest(workspace=Path("/tmp/checkout"))
-        )
-
-
-def test_plugin_output_past_its_cap_fails_without_buffering_it(tmp_path: Path) -> None:
-    # `yes` repeats its operands forever: the bounded runner stops it at the cap
-    plugin = CommandAnalyzer(
-        name="flood",
-        ecosystem=Ecosystem.NPM,
-        level=DependencyEvidenceLevel.SYMBOL,
-        tier=ImpactTier.SOURCE_SCAN,
-        run=["yes"],
-        process=ProcessRunner(["yes"], timeout_seconds=20),
-        clock=FixedClock(AT),
-    )
-    with pytest.raises(ProcessOutputLimit):
-        plugin.evidence(_NPM_QUERY, ToolRequest(workspace=tmp_path))
-
-
-def test_a_sub_symbol_plugin_cannot_emit_reachability() -> None:
-    doc = json.dumps({"govulncheck": "symbol_reachable"}).encode()
-    plugin = CommandAnalyzer(
-        name="site-scanner",
-        ecosystem=Ecosystem.NPM,
-        level=DependencyEvidenceLevel.MANIFEST,
-        tier=ImpactTier.SOURCE_SCAN,
-        run=["site-scanner"],
-        process=StubProcess(doc),  # type: ignore[arg-type]
-        clock=FixedClock(AT),
-    )
-    query = ImpactQuery(
-        advisory=LODASH,
-        package=AffectedPackage(ecosystem=Ecosystem.NPM, name="lodash"),
-    )
-    with pytest.raises(ValidationError, match="can never claim"):
-        plugin.evidence(query, ToolRequest(workspace=Path("/tmp/checkout")))
 
 
 class _Unlevelled:
