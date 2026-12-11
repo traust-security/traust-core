@@ -20,7 +20,7 @@ from traust_core.v1.models.artifacts import SchemaView
 from traust_core.v1.models.base import AppendOnly, Dto, Entity, Model
 from traust_core.v1.models.candidate_formats import SuppressionStatus
 from traust_core.v1.models.common import CodeHash, CodeSpan, RepoPath
-from traust_core.v1.models.cvss import CvssSource, CvssStatement, SelectedCvss
+from traust_core.v1.models.cvss import CvssPublisher, CvssSource, CvssStatement, SelectedCvss
 from traust_core.v1.models.finding_claims import ClaimLocation
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import canonical_json, sha256_hex
@@ -1627,6 +1627,11 @@ class FindingCvss(Model):
             return None
         return self.selected.source if self.selected is not None else CvssSource.SCANNER
 
+    @property
+    def effective_publisher(self) -> CvssPublisher | None:
+        """The vendor `effective_source` names, when it is a vendor's statement."""
+        return self.selected.publisher if self.selected is not None else None
+
     @pydantic.field_serializer("score", when_used="json")
     def _score(self, value: Decimal | None) -> str | None:
         # the same exact score from every backend: SQLite reads 0E-10 and 7.5000000000
@@ -1685,6 +1690,11 @@ class FindingView(Model):
         if self.cvss is not None:
             return self.cvss.effective_source
         return CvssSource.SCANNER if self.cvss_score is not None else None
+
+    @property
+    def cvss_publisher(self) -> CvssPublisher | None:
+        """The vendor that stated `cvss_score`; None unless `cvss_source` is a vendor."""
+        return self.cvss.effective_publisher if self.cvss is not None else None
 
     def label(self, taxonomy: str) -> str | None:
         return next((fl.label for fl in self.labels if fl.taxonomy == taxonomy), None)
