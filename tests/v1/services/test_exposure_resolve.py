@@ -379,3 +379,20 @@ def test_a_caller_denied_everywhere_gets_no_batch_and_leaves_none(engine: Engine
     service = denying(engine, objects, repo.id)
     assert service.resolve(CVE, OPERATOR).batch is None
     assert no_batch(engine, service.impact(CVE).advisory_id)
+
+
+def test_a_denied_repository_never_appears_in_the_plan(engine: Engine, tmp_path: Path) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        mine, theirs, unlocked = seed.repository(), seed.repository(), seed.repository()
+        uow.commit()
+        default_ref(uow, seed, repository=mine)
+        default_ref(uow, seed, repository=theirs)
+        unlocked_ref = default_ref(uow, seed, repository=unlocked)
+    ingest(engine, tool, objects, unlocked_ref, OTHER_NPM, tmp_path / "a", locked=False)
+
+    service = denying(engine, objects, theirs.id, unlocked.id)
+    # a repository the caller may not ask about is absent, whatever its action
+    assert planned(service.resolve(CVE, OPERATOR)) == {mine.id: SCAN}
+    assert service.resolve(CVE, OPERATOR, [theirs.id, unlocked.id]) == ResolvePlan(batch=None)

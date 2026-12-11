@@ -2843,7 +2843,8 @@ class ExposureService:
             if repository_ids is not None
             or any(b.gap or _deepens(b.state, b.evidence, b.gap) for b in g.branches)
         ]
-        plans = self._plans(groups)
+        # a repository the caller may not ask about is absent from the plan, learning nothing
+        plans = tuple(p for p in self._plans(groups) if _may_ask(ops, principal, p))
         return ResolvePlan(batch=self._queue(record, plans, principal, ops), repositories=plans)
 
     def _plans(self, groups: Sequence[RepositoryImpactGroup]) -> tuple[RepositoryPlan, ...]:
@@ -2909,19 +2910,11 @@ class ExposureService:
         work = {
             p.repository_id: _RESOLVE_ASSETS[p.action] for p in plans if p.action in _RESOLVE_ASSETS
         }
-        # Who may ask, per repository, before anything is written: a repository this caller
-        # may not take is dropped (a machine's grant is repository-scoped), and a caller
-        # denied everywhere learns no batch and leaves none behind.
-        allowed = {
-            repository_id
-            for repository_id, assets in work.items()
-            if _may_queue(ops, principal, repository_id, [a for a, _ in assets])
-        }
-        if not allowed:
+        if not work:
             return None
         series = str(record.advisory_id)
         batch = ops.running_batch(IMPACT_RESOLVE, series)
-        for repository_id in sorted(allowed, key=str):
+        for repository_id in sorted(work, key=str):
             for asset, priority in work[repository_id]:
                 # an open order anywhere (another batch, the scheduler) already does this work
                 if ops.find_open(asset, repository_id) is not None:
@@ -2939,8 +2932,7 @@ class ExposureService:
                         principal,
                     )
                 except PolicyDenied as e:
-                    # A repository the policy won't take (never onboarded, outside a machine's
-                    # grant) is skipped: its gap stays in the answer, never blocking the rest.
+                    # a gate can move between preflight and submit; the rest still queue
                     log.warning(
                         "resolve of %s skips repository %s: %s", record.identifier, repository_id, e
                     )
@@ -3741,13 +3733,24 @@ class _Answer:
         return cls(row.repository_ref_id, row.state, row, row.reason, row.gap)
 
 
+def _may_ask(ops: OpsService, principal: Principal, plan: RepositoryPlan) -> bool:
+    """Whether the caller may ask for the plan's work, or, with nothing planned, for any
+    resolve work on its repository."""
+    work = _RESOLVE_ASSETS.get(plan.action)
+    options = [work] if work else _RESOLVE_ASSETS.values()
+    return any(_may_queue(ops, principal, plan.repository_id, o) for o in options)
+
+
 def _may_queue(
-    ops: OpsService, principal: Principal, repository_id: UUID, assets: Sequence[AssetName]
+    ops: OpsService,
+    principal: Principal,
+    repository_id: UUID,
+    work: Sequence[tuple[AssetName, int]],
 ) -> bool:
     try:
         return all(
             ops.preflight(PreflightRequest(asset=a, repository_id=repository_id), principal).allowed
-            for a in assets
+            for a, _ in work
         )
     except PolicyDenied:
         return False
