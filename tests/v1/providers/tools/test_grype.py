@@ -222,13 +222,14 @@ def test_a_distro_matchs_distribution_is_its_purls_namespace_in_lower_case() -> 
 
 
 def test_a_package_location_is_a_stated_path_and_nothing_else() -> None:
-    """grype's JSON is read as untyped data: a location counts only as a non-empty string path;
-    a number, an object, a blank or a missing path is left out."""
+    """grype's JSON is read as untyped data: a location counts only as a string path, kept as
+    grype reports it (a trailing space is part of a file's name); a number, an object, a blank
+    or a missing path is left out."""
     from traust_core.v1.providers.tools.grype import _paths
 
     artifact: dict[str, object] = {
         "locations": [
-            {"path": " /usr/lib/libexample.so "},
+            {"path": "/usr/lib/libexample.so "},
             {"path": 7},
             {"path": {"nested": "x"}},
             {"path": "  "},
@@ -236,5 +237,5 @@ def test_a_package_location_is_a_stated_path_and_nothing_else() -> None:
             "not-a-location",
         ]
     }
-    assert _paths(artifact) == ["/usr/lib/libexample.so"]
+    assert _paths(artifact) == ["/usr/lib/libexample.so "]  # the name as grype reports it
     assert _paths({"locations": "not-a-list"}) == []

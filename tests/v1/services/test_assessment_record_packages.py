@@ -1219,3 +1219,38 @@ def test_a_report_from_before_0013_never_binds_a_tied_exposure_its_sibling_names
         uow.commit()
     assert set(by_algo) == {"exposure-v1", "v3"}
     assert _rows(context, first) == [by_algo["v3"], by_algo["exposure-v1"]]
+
+
+def test_a_pre_distribution_reports_exposure_rows_keep_their_exposure_after_a_claim(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report from the Core that keyed no distribution filed two rows as one advisory's bare
+    exposure (one stating vendor-a's purl, one stating none) and a third row, its advisory id
+    not kept, by its bare path. After vendor-a claims the exposure, the purl row still names
+    the exposure, never the path row's finding."""
+    from tests.v1.services.test_report_row_bindings import _rows
+    from traust_core.v1.services.findings import exposures, intake
+
+    _store_advisory(context, ADVISORY)
+    path = "usr/lib/libexample.so"
+    stated = _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib@1.0-1")
+    bare = _distro("R-B", path) | {"title": "no package URL"}
+    unknown = _distro("R-C", path, advisory="GHSA-2099-wdgt-0101") | {"title": "unknown id"}
+    with monkeypatch.context() as before:  # the Core before keyed no distribution
+        before.setattr(intake, "_path_distribution", lambda candidate: None)
+        before.setattr(exposures, "stated_distribution", lambda candidate, ecosystem: None)
+        first = record(context, report(stated, bare, unknown), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        by_algo = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(first.id)
+        }
+        table = uow.findings.table  # as 0011 leaves a row filed before it
+        uow.connection.execute(
+            table.update().where(table.c.id == by_algo["exposure-v1"]).values(package_id=None)
+        )
+        uow.commit()
+    (claimed,) = _filed(context, ref, stated | {"title": "claimed by vendor-a"})
+    assert claimed.id == by_algo["exposure-v1"]
+    exposure, path_finding = by_algo["exposure-v1"], by_algo["v3"]
+    assert _rows(context, first) == [exposure, exposure, path_finding]

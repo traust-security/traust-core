@@ -119,8 +119,8 @@ def _paths(artifact: Mapping[str, object]) -> list[str]:
     paths: list[str] = []
     for where in listed:
         path = where.get("path") if isinstance(where, Mapping) else None
-        if isinstance(path, str) and (stated := path.strip()):
-            paths.append(stated)
+        if isinstance(path, str) and path.strip():  # as grype reports it, a blank left out
+            paths.append(path)
     return paths
 
 

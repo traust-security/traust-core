@@ -592,8 +592,8 @@ class FindingService:
 
     def _held_rows(self, assessment: Assessment) -> set[MoveKey]:
         """The rows of an assessment a pending rebaseline review holds (`move_key`: label and
-        identity), as settling would read them (`_held`): only a review opened at or before
-        the audit can hold its rows."""
+        identity), as settling would read them (`_held`, over that one audit's document): only
+        a review opened at or before the audit can hold its rows."""
         assert assessment.created_at is not None and assessment.id is not None
         repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
         with self._uow as uow:
@@ -605,14 +605,19 @@ class FindingService:
                 and i.created_at is not None
                 and i.created_at <= assessment.created_at
             ]
+        if not pending:
+            return set()
+        previous = self.all(FindingFilter(repository_id=repository_id))  # folded once
         return {
-            moved(move)
-            for item in pending
-            for audit, _, move in self._held(item)
-            if audit == assessment.id
+            moved(move) for item in pending for _, _, move in self._held(item, assessment, previous)
         }
 
-    def _held(self, item: ReviewItem) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
+    def _held(
+        self,
+        item: ReviewItem,
+        only: Assessment | None = None,
+        previous: Sequence[FindingView] | None = None,
+    ) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
         """Every row still held under this review, oldest audit first, in row order, with the
         move it proposes. Holding opens the review before it records its audit, so only audits
         recorded since the review opened can hold under it; an audit that already reports the
@@ -623,9 +628,11 @@ class FindingService:
         with self._uow as uow:
             reported = {o.assessment_id for o in uow.occurrences.list_for_finding(item.finding_id)}
         refs = [r.id for r in self._inventory.list_refs(repository_id) if r.id]
+        # `only`: the one audit a read asks about (`_held_rows`), never every audit's documents
+        listed = [only] if only is not None else self._log.list_of(None, refs)
         audits = [
             a
-            for a in self._log.list_of(None, refs)
+            for a in listed
             if a.kind in REBASELINED_KINDS
             and a.created_at is not None
             and a.created_at >= item.created_at
@@ -634,7 +641,8 @@ class FindingService:
         if not audits:
             return []
         schemas = {RECORDED_SCHEMAS[AssessmentKind(a.kind)] for a in audits}
-        previous = self.all(FindingFilter(repository_id=repository_id))
+        if previous is None:
+            previous = self.all(FindingFilter(repository_id=repository_id))
         held: list[tuple[UUID, FindingCandidate, IdentityMove]] = []
         for assessment, artifact in sorted(
             self._log.documents(audits, schemas),
