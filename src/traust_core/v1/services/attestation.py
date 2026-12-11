@@ -200,7 +200,7 @@ class AttestationService:
         policy: StatementPolicy,
         *,
         settle_move: Callable[[UUID], object] | None = None,
-        hold_settlement: Callable[[], object] | None = None,
+        hold_settlement: Callable[[UUID], object] | None = None,
     ) -> None:
         self._uow = uow
         # Applies a person's answer to a held re-audit move (FindingService.settle_move).
@@ -298,11 +298,10 @@ class AttestationService:
         # A rebaseline answer and its settlement commit together: a failed settle leaves the
         # review pending, so answering again retries it.
         with self._uow.write() as uow:
-            pending = uow.review_items.get(review_item_id)
-            if pending.reason == REBASELINE_MAPPING and self._hold_settlement is not None:
+            if self._hold_settlement is not None:
                 # recordings take the link lock before they lock a finding (a held move's
                 # review): so does settling, before the answer locks it
-                self._hold_settlement()
+                self._hold_settlement(review_item_id)
             item = self._review.resolve(review_item_id, statement, principal, status=status)
             if item.reason == REBASELINE_MAPPING and self._settle_move is not None:
                 assert item.id is not None

@@ -536,11 +536,13 @@ class FindingService:
             reviews = [request(uow, move.finding_id, REBASELINE_MAPPING) for move in held]
         return [(move, item.id) for move, item in zip(held, reviews, strict=True) if item.id]
 
-    def hold_settlement(self) -> None:
-        """In the caller's transaction, settlement's lock (`hold_links`), taken before an
-        answer to a held move locks its finding, as recordings take it before theirs."""
+    def hold_settlement(self, review_item_id: UUID) -> None:
+        """In the caller's transaction, before an answer to a held move's review locks its
+        finding, settlement's lock (`hold_links`), as recordings take it before theirs; any
+        other review takes none."""
         with self._uow.write() as uow:
-            hold_links(uow)
+            if uow.review_items.get(review_item_id).reason == REBASELINE_MAPPING:
+                hold_links(uow, self._advisories)
 
     def settle_move(self, review_item_id: UUID) -> IntakeResult:
         """After a person answers a held move's `rebaseline_mapping` review, in one transaction
@@ -551,7 +553,7 @@ class FindingService:
         with self._uow.write() as uow:
             # no recording admits the finding at its old identity between what this reads of
             # the audits and its moves (recordings take the same lock; SQLite has one writer)
-            hold_links(uow)
+            hold_links(uow, self._advisories)
             item = uow.review_items.get(review_item_id)
             if item.reason != REBASELINE_MAPPING:
                 raise ValidationError(f"review item {review_item_id} is not a rebaseline review")
@@ -583,7 +585,7 @@ class FindingService:
                 if accepted:
                     for move in dict.fromkeys(m for _, m in rows):
                         self.intake.rebaseline([move], review_item_id, assessment_id=assessment_id)
-                    hold_links(uow)
+                    hold_links(uow, self._advisories)
                 taken = self.intake.accept(assessment_id, [c for c, _ in rows])
                 findings |= taken.findings
                 created += taken.created

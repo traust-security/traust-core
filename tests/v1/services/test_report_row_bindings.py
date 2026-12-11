@@ -1348,7 +1348,9 @@ def test_a_clock_set_back_past_a_move_after_the_check_refuses_the_recording(
         )
         uow.commit()
     # the check passed before the clock went back
-    monkeypatch.setattr(recording, "hold_links", lambda uow: uow.advisories.lock_links())
+    monkeypatch.setattr(
+        recording, "hold_links", lambda uow, advisories: advisories and advisories.hold()
+    )
     again = web | {"title": "reported at its new identity"}
     with pytest.raises(ConflictError, match="clock is behind"):
         record(context, report(again), ref, container)
@@ -1374,6 +1376,8 @@ def test_a_clock_set_back_past_a_link_after_the_check_refuses_the_recording(
         )
         uow.commit()
     # the check passed before the clock went back
-    monkeypatch.setattr(recording, "hold_links", lambda uow: uow.advisories.lock_links())
+    monkeypatch.setattr(
+        recording, "hold_links", lambda uow, advisories: advisories and advisories.hold()
+    )
     with pytest.raises(ConflictError, match="behind an advisory link"):
         record(context, report(_widget("A-1", "package.json", advisory=ALIAS)), ref, CODE)

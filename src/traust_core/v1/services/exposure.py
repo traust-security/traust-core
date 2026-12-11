@@ -3791,6 +3791,22 @@ class StoredAdvisories:
     def __init__(self, uow: TraustUnitOfWork) -> None:
         self._uow = uow
 
+    def hold(self) -> None:
+        """Until the caller's transaction ends, the one writer of advisory links or recorder
+        reading them (PostgreSQL's lock; SQLite has one writer)."""
+        with self._uow as uow:
+            uow.advisories.lock_links()
+
+    def clock_past(self) -> bool:
+        """Whether the database clock has passed the newest advisory and link."""
+        with self._uow as uow:
+            return uow.advisories.clock_past_links()
+
+    def any_since(self, at: datetime) -> bool:
+        """Whether any advisory or link is dated at or after `at`."""
+        with self._uow as uow:
+            return uow.advisories.any_link_since(at)
+
     def canonical(self, identifier: str) -> Advisory | None:
         """The canonical advisory a stored identifier or alias names."""
         with self._uow as uow:
