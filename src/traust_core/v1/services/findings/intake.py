@@ -449,6 +449,25 @@ class FindingIntake:
                     tied.extend(exposures.with_exposures(doc, reported, advisories, as_of=after))
                 return tied[n]
 
+            # the rows as a Core settling no ecosystem from a purl filed them (its ecosystem stated,
+            # or its advisory's one link), read only for a row that falls back
+            unpurled: list[FindingCandidate] = []
+
+            def without_purl(n: int) -> FindingCandidate:
+                if not unpurled:
+                    bare = [
+                        c.model_copy(
+                            update={"package": c.package.model_copy(update={"purl": None})}
+                        )
+                        if c.package is not None
+                        else c
+                        for c in reported
+                    ]
+                    unpurled.extend(
+                        exposures.with_exposures(doc, bare, advisories, as_of=assessment.created_at)
+                    )
+                return unpurled[n]
+
             named: list[
                 tuple[frozenset[UUID], list[set[UUID]], list[set[UUID]], MoveKey | None]
             ] = []
@@ -493,6 +512,10 @@ class FindingIntake:
                     raise UnboundRowError(
                         f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
+                if not found and any(strict) and without_purl(n).exposure is None:
+                    # an exposure only a purl settles: a Core before it never filed the row so
+                    by_exposure = strict + by_exposure
+                    strict = []
                 named.append((found, strict, by_exposure + by_path, row))
         if all(found for found, _, _, _ in named):
             return [found for found, _, _, _ in named]
@@ -509,8 +532,9 @@ class FindingIntake:
             return frozenset(free if free is not None else next((f for f in fallbacks if f), ()))
 
         def fallback(strict: list[set[UUID]], fallbacks: list[set[UUID]]) -> frozenset[UUID]:
-            # an exposure the store's links already named when the report was filed is the
-            # row's, whoever else names it; a tied link's or a path's is only preferred unowned
+            # an exposure the store's links already named when the report was filed (its
+            # ecosystem stated or its advisory's one link) is the row's, whoever else names it;
+            # one only a purl settles, a tied link's or a path's is only preferred unowned
             first = next((f for f in strict if f), None)
             return frozenset(first) if first is not None else fallen(fallbacks)
 

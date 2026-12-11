@@ -1257,3 +1257,32 @@ def test_a_pre_distribution_reports_exposure_rows_keep_their_exposure_after_a_cl
     assert claimed.id == by_algo["exposure-v1"]
     exposure, path_finding = by_algo["exposure-v1"], by_algo["v3"]
     assert _rows(context, first) == [exposure, exposure, path_finding]
+
+
+def test_an_old_audit_never_binds_a_row_to_an_exposure_only_its_purl_settles(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Core before settled a row's ecosystem from its stated ecosystem or its advisory's one
+    link, never from its purl: it filed a distro row stating no ecosystem (its advisory linking
+    no package) by its bare path, and an explicit rpm sibling as the bare exposure. Read back,
+    the first row keeps its path finding, never the sibling's exposure only its purl settles."""
+    from tests.v1.services.test_report_row_bindings import _rows
+    from traust_core.v1.services.findings import exposures, intake
+
+    _store_advisory(context, ADVISORY)
+    path = "usr/lib/libexample.so"
+    stated = _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib@1.0-1")
+    stated["dependency"].pop("ecosystem")
+    sibling = _distro("R-B", "usr/lib64/libexample.so") | {"title": "rpm stated"}
+    with monkeypatch.context() as before:  # the Core before: no distribution, no purl ecosystem
+        before.setattr(intake, "_path_distribution", lambda candidate: None)
+        before.setattr(exposures, "stated_distribution", lambda candidate, ecosystem: None)
+        before.setattr(exposures, "purl_ecosystem", lambda candidate: None)
+        first = record(context, report(stated, sibling), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        by_algo = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(first.id)
+        }
+    assert set(by_algo) == {"exposure-v1", "v3"}
+    assert _rows(context, first) == [by_algo["v3"], by_algo["exposure-v1"]]
