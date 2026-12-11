@@ -1032,12 +1032,12 @@ class UnassignedImpact(Model):
 
 
 class AnalyzerStatus(Model):
-    """One analysis tool the answer could deepen rows with, and whether it can run now."""
+    """One analysis tool claiming the advisory's ecosystems: what `impact_evidence` runs for
+    them. Whether it ran for a branch is that branch's evidence grade, recorded where it ran
+    (the workers) — never the readiness of the process serving the answer."""
 
     name: str
     ecosystems: tuple[Ecosystem, ...]
-    ready: bool
-    detail: str = ""
 
 
 class ImpactAnswer(Model):
@@ -1055,7 +1055,7 @@ class ImpactAnswer(Model):
     gaps: dict[ImpactGap, int] = Field(default_factory=dict)  # gap branches by what closes them
     verdict: ImpactVerdict = ImpactVerdict.UNDER_INVESTIGATION
     caveats: tuple[str, ...] = ()
-    analyzers: tuple[AnalyzerStatus, ...] = ()  # the advisory's ecosystems' tools, and readiness
+    analyzers: tuple[AnalyzerStatus, ...] = ()  # the tools claiming the advisory's ecosystems
     complete: bool = True
     fixable: int = 0
     # the oldest time a tracked line's head was last confirmed (named at import or observation)

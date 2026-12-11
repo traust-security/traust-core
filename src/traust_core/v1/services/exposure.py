@@ -2007,11 +2007,11 @@ class ExposureService:
             if (gap := answer.gap) is not None:
                 gap_counts[gap] += 1
         analyzers = self._analyzer_statuses(ecosystems)
-        if not any(a.ready for a in analyzers):
-            named_ecosystems = ", ".join(sorted(str(e) for e in ecosystems))
+        claimed = {e for a in analyzers for e in a.ecosystems}
+        if unclaimed := sorted(str(e) for e in ecosystems if e not in claimed):
             caveats.append(
-                f"no analysis tool is ready for {named_ecosystems}: rows rest on SBOM evidence "
-                "alone (a held version in range reads likely_affected, never affected)"
+                f"no analysis tool covers {', '.join(unclaimed)}: rows there rest on manifest "
+                "evidence (a held version in range reads likely_affected, never affected)"
             )
         tracked_by_id = {r.id: r for r in tracked if r.id is not None}
         groups = self._fold_repositories(answers, tracked_by_id, membership, urls, upstream_of)
@@ -2210,23 +2210,15 @@ class ExposureService:
         )
 
     def _analyzer_statuses(self, ecosystems: Sequence[Ecosystem]) -> tuple[AnalyzerStatus, ...]:
-        """The analysis tools claiming any of the advisory's ecosystems, each with whether it
-        can run now: an answer says which deepening was possible, never only what it found."""
+        """The analysis tools claiming any of the advisory's ecosystems: what `impact_evidence`
+        runs for them. Readiness is the workers' (where the tools run), so it is not asked
+        here; a branch's evidence grade says what actually ran for it."""
         wanted = set(ecosystems)
         statuses = []
         for analyzer in self._analyzers:
             claimed = sorted(set(analyzer.ecosystems) & wanted, key=str)
-            if not claimed:
-                continue
-            readiness = analyzer.check()
-            statuses.append(
-                AnalyzerStatus(
-                    name=analyzer.name,
-                    ecosystems=tuple(claimed),
-                    ready=readiness.ready,
-                    detail=readiness.detail,
-                )
-            )
+            if claimed:
+                statuses.append(AnalyzerStatus(name=analyzer.name, ecosystems=tuple(claimed)))
         return tuple(statuses)
 
     @staticmethod

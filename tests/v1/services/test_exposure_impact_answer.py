@@ -1112,35 +1112,37 @@ def test_a_release_pinned_to_a_default_line_says_so(engine: Engine) -> None:
     assert pins == {"4.16.0": False, "4.15.0": True}
 
 
-def test_the_answer_names_its_analysis_tools_and_says_when_none_can_run(
+def test_the_answer_names_the_tools_claiming_its_ecosystems_never_server_readiness(
     engine: Engine, tmp_path: Path
 ) -> None:
+    # the tools run on the workers: an unready binary in the serving process says nothing
+    # about what analysed a branch (its evidence grade does), so the answer never asks
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         default_ref(uow, Seed(uow))
 
-    def read(ready: bool) -> ImpactAnswer:
+    def read(record: AdvisoryRecord) -> ImpactAnswer:
         uow = SqlTraustUnitOfWork(engine)
         service = ExposureService(
             uow,
             FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),
             feeds=ProviderRegistry[FeedProvider]("feed"),
             objects=objects,
-            advisories=Lookup(GRPC),  # type: ignore[arg-type]
+            advisories=Lookup(record),  # type: ignore[arg-type]
             portfolio=PortfolioService(uow, PortfolioPolicy()),
             sbom_tool=tool,  # type: ignore[arg-type]
             clock=None,
-            analyzers=(Analyzer(ready=ready),),  # type: ignore[arg-type]
+            analyzers=(Analyzer(ready=False),),  # type: ignore[arg-type]
         )
-        return service.impact(GRPC.identifier)
+        return service.impact(record.identifier)
 
-    ready = read(True)
-    [status] = ready.analyzers
-    assert (status.name, status.ecosystems, status.ready) == ("govulncheck", (Ecosystem.GO,), True)
-    assert not any("no analysis tool" in c for c in ready.caveats)
-    unready = read(False)
-    assert unready.analyzers[0].detail == "not on PATH"
-    assert any("no analysis tool is ready for go" in c for c in unready.caveats)
+    go = read(GRPC)
+    [status] = go.analyzers
+    assert (status.name, status.ecosystems) == ("govulncheck", (Ecosystem.GO,))
+    assert not any("no analysis tool" in c for c in go.caveats)  # unready here, claimed
+    maven = read(LIB)  # no analyzer claims maven
+    assert maven.analyzers == ()
+    assert any("no analysis tool covers maven" in c for c in maven.caveats)
 
 
 def go_checkout(root: Path, go_mod: str | None) -> Path:
