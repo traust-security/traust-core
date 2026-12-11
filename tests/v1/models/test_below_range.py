@@ -357,3 +357,13 @@ def test_fix_links_skips_a_malformed_reference_url_that_urlsplit_cannot_parse() 
         ),
     )
     assert fix_links(rec, [], GITHUB) == [(2, "https://github.com/ex/lib/pull/7")]
+
+
+def test_the_verdict_keeps_its_import_path_and_is_the_contracts_enum() -> None:
+    from traust_core.v1 import contracts
+    from traust_core.v1.models import below_range, vocabulary
+
+    assert below_range.BelowRangeVerdict is vocabulary.BelowRangeVerdict
+    assert [v.value for v in below_range.BelowRangeVerdict] == list(
+        contracts.enum_values("below-range-verdict")
+    )

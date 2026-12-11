@@ -139,6 +139,7 @@ from traust_core.v1.models.feed_documents import (
 )
 from traust_core.v1.models.findings import (
     Category,
+    DependencyGap,
     FindingCandidate,
     FindingContext,
     Label,
@@ -2058,7 +2059,7 @@ class ExposureService:
                         "outcome": MatchOutcome.FINDING,
                         # filed though its row eliminates: the block says why it stands
                         "dependency": result.dependency.model_copy(
-                            update={"gap": ImpactState.UNDETERMINED}
+                            update={"gap": DependencyGap.UNDETERMINED}
                         ),
                         "unverified": True,
                         "gap": ImpactState.UNDETERMINED,
@@ -2126,7 +2127,7 @@ class ExposureService:
                         "classification": classification,
                         "evidence_level": evidence,
                         "impact_artifact": str(found.analysis.artifact_id) if found else None,
-                        "gap": ImpactState.UNDETERMINED if standing else None,
+                        "gap": DependencyGap.UNDETERMINED if standing else None,
                     }
                 ),
                 aliases=aliases,

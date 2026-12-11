@@ -36,7 +36,6 @@ from traust_core.v1.models.below_range import (
     BelowRangeOutcome,
     BelowRangeScan,
     BelowRangeStatus,
-    BelowRangeVerdict,
     Candidate,
     CommitRef,
     CoverageGap,
@@ -73,7 +72,7 @@ from traust_core.v1.models.dependencies import (
 )
 from traust_core.v1.models.findings import Category, ExposureKey, FindingCandidate, Label
 from traust_core.v1.models.integrity import sha256_hex
-from traust_core.v1.models.vocabulary import Ecosystem
+from traust_core.v1.models.vocabulary import BelowRangeVerdict, Ecosystem
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import Clock, SystemClock
 from traust_core.v1.providers.feeds import AdvisoryLookup, FeedSource, depsdev_direct
