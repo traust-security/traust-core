@@ -187,6 +187,7 @@ from traust_core.v1.services.component_target import ComponentTargetResolver
 from traust_core.v1.services.dashboards import DashboardService
 from traust_core.v1.services.detection_quality import DetectionQualityService
 from traust_core.v1.services.exposure import (
+    IMPACT_RESOLVE,
     AdvisoryCvssCache,
     AdvisoryCvssReader,
     ExposureService,
@@ -1210,6 +1211,7 @@ class Context:
             checkout=self.checkouts,
             ops=ops,
         )
+        ops.on_complete(IMPACT_RESOLVE, exposure.chain)
         sync = PortfolioSync(portfolio, sources, clock=self.clock, hosts=hosts)
         catalog = ProviderCatalog(
             self.tools,

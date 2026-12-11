@@ -156,12 +156,14 @@ from traust_core.v1.models.operations import (
     AssetName,
     FeedSnapshot,
     OrderRequest,
+    OrderState,
     PreflightRequest,
     RepositoryPlan,
     ResolveAction,
     ResolvePlan,
     ResolveReason,
     RunBatch,
+    RunOrder,
     WorkerId,
 )
 from traust_core.v1.models.sbom_formats import parse_sbom
@@ -2846,6 +2848,29 @@ class ExposureService:
         # a repository the caller may not ask about is absent from the plan, learning nothing
         plans = tuple(p for p in self._plans(groups) if _may_ask(ops, principal, p))
         return ResolvePlan(batch=self._queue(record, plans, principal, ops), repositories=plans)
+
+    def chain(self, order: RunOrder, batch: RunBatch) -> None:
+        """The `impact_resolve` completion hook: a finished scan queues the analysis into its
+        batch when the repository's SBOMs hold a package the stored advisory names. It reads
+        only what core keeps (no source fetch, no write): any version qualifies, and the
+        analysis' own evidence_due gate decides whether a head is checked out."""
+        if (
+            order.asset != "manifest_sbom"
+            or order.repository_id is None
+            or order.state not in (OrderState.SUCCEEDED, OrderState.DEGRADED)
+        ):
+            return
+        refs = self._inventory.list_refs(order.repository_id)
+        sboms = {r.manifest_sbom_id for r in refs if r.manifest_sbom_id is not None}
+        # the series is the canonical advisory id resolve kept
+        advisory_id = UUID(batch.period.partition("/")[0])
+        with self._uow as uow:
+            links = uow.advisory_packages.list_for_advisory(advisory_id)
+            named = {link.package_id for link in links}
+            held = {package_id for _, package_id in uow.dependencies.package_ids_for_sboms(sboms)}
+        if named & held:
+            [(asset, priority)] = _RESOLVE_ASSETS[ResolveAction.ANALYSIS]
+            self._require_ops().follow_up(order, asset, priority)
 
     def _plans(self, groups: Sequence[RepositoryImpactGroup]) -> tuple[RepositoryPlan, ...]:
         wanted = {g.repository_id for g in groups}

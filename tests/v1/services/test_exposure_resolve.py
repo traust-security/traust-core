@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -36,12 +37,14 @@ from traust_core.v1.models.inventory import Repository
 from traust_core.v1.models.operations import (
     DenyCode,
     DenyIssue,
+    JobResult,
     OrderState,
     PreflightRequest,
     PreflightResult,
     ResolveAction,
     ResolvePlan,
     ResolveReason,
+    WorkerId,
 )
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
@@ -396,3 +399,68 @@ def test_a_denied_repository_never_appears_in_the_plan(engine: Engine, tmp_path:
     # a repository the caller may not ask about is absent, whatever its action
     assert planned(service.resolve(CVE, OPERATOR)) == {mine.id: SCAN}
     assert service.resolve(CVE, OPERATOR, [theirs.id, unlocked.id]) == ResolvePlan(batch=None)
+
+
+def finish(service: ExposureService, engine: Engine, batch_id: UUID, asset: str) -> None:
+    """Lease and succeed the batch's open `asset` order through the real ops door."""
+    ops = service._require_ops()
+    with SqlTraustUnitOfWork(engine) as uow:
+        for order in uow.run_orders.list_for_batch(batch_id):
+            state = OrderState.QUEUED if order.asset == asset else OrderState.SUCCEEDED
+            uow.run_orders.update(order.model_copy(update={"state": state}))
+        uow.commit()
+    order = ops.claim(WorkerId("w1"), timedelta(minutes=5))
+    assert order is not None and order.asset == asset
+    ops.complete(order.id, WorkerId("w1"), JobResult.succeeded(), lease_generation=1)  # type: ignore[arg-type]
+
+
+def chained(engine: Engine, objects: InMemoryObjectStore, tool: Tool) -> ExposureService:
+    service = filled(engine, tool, objects)
+    service._require_ops().on_complete(IMPACT_RESOLVE, service.chain)
+    return service
+
+
+def scanned_by_resolve(
+    engine: Engine, tmp_path: Path, sbom: bytes, *, hooked: bool = True
+) -> tuple[ExposureService, UUID, UUID, UUID]:
+    """A resolve's scan of one repository, finished with `sbom`: (service, batch, repo, head)."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        uow.commit()
+        head = default_ref(uow, seed, repository=repo)
+    service = chained(engine, objects, tool) if hooked else filled(engine, tool, objects)
+    batch = service.resolve(CVE, OPERATOR).batch
+    assert batch is not None and batch.id is not None and repo.id is not None
+    ingest(engine, tool, objects, head, sbom, tmp_path / "a", locked=True)  # the scan's work
+    finish(service, engine, batch.id, "manifest_sbom")
+    return service, batch.id, repo.id, head
+
+
+def test_a_finished_scan_holding_a_named_package_queues_the_analysis_into_its_batch(
+    engine: Engine, tmp_path: Path
+) -> None:
+    _, batch_id, repo_id, _ = scanned_by_resolve(engine, tmp_path, AFFECTED)
+    assert ("impact_evidence", repo_id, "planned") in batch_orders(engine, batch_id)
+    with SqlTraustUnitOfWork(engine) as uow:
+        orders = uow.run_orders.list_for_batch(batch_id)
+    [evidence] = [o for o in orders if o.asset == "impact_evidence"]
+    assert evidence.requested_by == OPERATOR.ref  # the person who asked, not a machine
+
+
+def test_a_fixed_version_still_chains_but_its_analysis_finds_nothing_due(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # the hook reads only what core keeps (no ranges): the evidence asset's gate decides
+    service, batch_id, repo_id, head = scanned_by_resolve(engine, tmp_path, FIXED)
+    assert ("impact_evidence", repo_id, "planned") in batch_orders(engine, batch_id)
+    assert service.evidence_due(head) == ()
+
+
+@pytest.mark.parametrize(("hooked", "sbom"), [(True, OTHER_NPM), (False, AFFECTED)])
+def test_a_finished_scan_queues_nothing_without_the_hook_or_a_named_package(
+    engine: Engine, tmp_path: Path, hooked: bool, sbom: bytes
+) -> None:
+    _, batch_id, _, _ = scanned_by_resolve(engine, tmp_path, sbom, hooked=hooked)
+    assert [a for a, _, _ in batch_orders(engine, batch_id)] == ["repo_state", "manifest_sbom"]

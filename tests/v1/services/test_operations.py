@@ -25,6 +25,7 @@ from traust_core.v1.errors import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    RepositoryError,
     ValidationError,
 )
 from traust_core.v1.models.artifacts import RunManifestArtifact
@@ -47,6 +48,7 @@ from traust_core.v1.models.operations import (
     Outcome,
     PreflightRequest,
     RecordingStartScope,
+    RunBatch,
     RunOrder,
     SpendDimension,
     SpendEvent,
@@ -594,6 +596,61 @@ def test_a_running_batch_is_the_highest_numbered_with_open_orders(engine: Engine
     service = ops(engine)
     assert service.running_batch("impact_resolve", "a") is None  # a/10 is finished
     assert service.start_batch("impact_resolve", "a").period == "a/11"
+
+
+def test_complete_calls_the_hook_registered_for_its_batch_kind(engine: Engine) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        resolve, drain = seed.run_batch(kind="impact_resolve"), seed.run_batch(kind="drain")
+        uow.commit()
+    seen: list[tuple[UUID | None, str]] = []
+    service = ops(engine)
+    service.on_complete("impact_resolve", lambda o, b: seen.append((o.id, b.kind)))
+    for batch in (resolve, drain, None):
+        seeded(engine, run_batch_id=batch.id if batch else None)
+        order = service.claim(W1, LEASE)
+        assert order is not None
+        service.complete(order.id, W1, JobResult.succeeded(), lease_generation=1)
+        if batch is resolve:
+            assert seen == [(order.id, "impact_resolve")]
+    assert len(seen) == 1  # another kind's batch, or no batch, calls nothing
+
+
+def test_a_failing_completion_hook_never_fails_the_finished_order(engine: Engine) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        batch = Seed(uow).run_batch(kind="impact_resolve")
+        uow.commit()
+
+    def fails(order: RunOrder, batch: RunBatch) -> None:
+        raise NotFoundError("gone")
+
+    service = ops(engine)
+    service.on_complete("impact_resolve", fails)
+    seeded(engine, run_batch_id=batch.id)
+    order = service.claim(W1, LEASE)
+    assert order is not None
+    done = service.complete(order.id, W1, JobResult.succeeded(), lease_generation=1)
+    assert done.state is OrderState.SUCCEEDED
+
+
+def test_a_failing_batch_lookup_never_fails_the_finished_order(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        batch = Seed(uow).run_batch(kind="impact_resolve")
+        uow.commit()
+    service = ops(engine)
+    service.on_complete("impact_resolve", lambda o, b: None)
+    seeded(engine, run_batch_id=batch.id)
+    order = service.claim(W1, LEASE)
+    assert order is not None
+
+    def unreadable(self: SqlRunBatchRepository, record_id: UUID) -> RunBatch:
+        raise RepositoryError("run_batch unreadable")
+
+    monkeypatch.setattr(SqlRunBatchRepository, "get", unreadable)
+    done = service.complete(order.id, W1, JobResult.succeeded(), lease_generation=1)
+    assert done.state is OrderState.SUCCEEDED
 
 
 def test_complete_retried_with_the_same_outcome_changes_nothing(engine: Engine) -> None:
@@ -2034,3 +2091,45 @@ def test_a_refused_completion_leaves_no_unattached_run_manifest(
         )
     # the racing writer's own manifest is the only new row
     assert before is not None and artifacts() == before + 1
+
+
+@pytest.mark.parametrize(
+    ("requested_by", "granted", "follows"),
+    [
+        (OPERATOR.ref, (), True),
+        (SA.ref, ("repo_state", "manifest_sbom"), False),  # granted only the scan
+        (SA.ref, ("manifest_sbom", "impact_evidence"), True),
+    ],
+)
+def test_a_follow_up_takes_the_requesters_own_grant(
+    engine: Engine, requested_by: str, granted: tuple[str, ...], follows: bool
+) -> None:
+    repo_id = subject(engine)
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        batch = seed.run_batch(kind="impact_resolve")
+        done = seed.run_order(
+            run_batch_id=batch.id,
+            repository_id=repo_id,
+            asset="manifest_sbom",
+            state="succeeded",
+            requested_by=requested_by,
+        )
+        uow.commit()
+    service = _ops_with(
+        engine,
+        FixedClock(T0),
+        recording_starts=(
+            RecordingStartScope(principal=SA.ref, assets=granted, repository_ids=(repo_id,)),
+        ),
+        inventory=Inventory(SqlTraustUnitOfWork(engine)),
+    )
+    evidence = AssetName("impact_evidence")
+    if not follows:
+        with pytest.raises(PolicyDenied):
+            service.follow_up(done, evidence, 30)
+        return
+    planned = service.follow_up(done, evidence, 30)
+    assert planned is not None
+    assert (planned.run_batch_id, planned.requested_by) == (batch.id, requested_by)
+    assert service.follow_up(done, evidence, 30) is None  # already open: not twice

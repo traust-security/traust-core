@@ -225,6 +225,9 @@ class Router(Protocol[S, E]):
     ) -> tuple[Route, ...]: ...
 
 
+CompletionHook = Callable[[RunOrder, RunBatch], None]
+
+
 class PolicyDenied(ForbiddenError):
     """A policy gate refused the action; every issue carries a deny code the envelope shows."""
 
@@ -295,6 +298,7 @@ class OpsService:
         self._checkouts = checkouts
         self._component_targets = component_targets
         self._hosts = dict(hosts or DEFAULT_FORGE_HOSTS)
+        self._completion_hooks: dict[str, list[CompletionHook]] = defaultdict(list)
 
     def submit(
         self, request: OrderRequest, principal: Principal, config: Sequence[ConfigDigest] = ()
@@ -563,7 +567,7 @@ class OpsService:
         return principal.is_verified_human() or (
             principal.is_verified_machine()
             and repository_id is not None
-            and self._in_start_scope(principal, asset, repository_id)
+            and self._in_start_scope(principal.ref, asset, repository_id)
         )
 
     def _ordering_issues(self, asset: AssetName, repository_id: UUID | None) -> Iterator[DenyIssue]:
@@ -1041,7 +1045,7 @@ class OpsService:
         ):
             raise ForbiddenError("recording start asset is not authorized for report recording")
         if request.repository_id is None or not self._in_start_scope(
-            principal, request.asset, request.repository_id
+            principal.ref, request.asset, request.repository_id
         ):
             raise ForbiddenError("recording start is outside the machine's asset/repository scope")
         if self._inventory is None:
@@ -1098,9 +1102,9 @@ class OpsService:
                 "granted it in recording.start"
             )
 
-    def _in_start_scope(self, principal: Principal, asset: AssetName, repository_id: UUID) -> bool:
+    def _in_start_scope(self, ref: str, asset: AssetName, repository_id: UUID) -> bool:
         return any(
-            scope.principal == principal.ref
+            scope.principal == ref
             and asset in scope.assets
             and (scope.all_repositories or repository_id in scope.repository_ids)
             for scope in self._recording_starts
@@ -1417,6 +1421,67 @@ class OpsService:
                     extra={"order_id": str(saved.id)},
                 )
             )
+        self._run_completion_hooks(saved)
+        return saved
+
+    def on_complete(self, batch_kind: str, hook: CompletionHook) -> None:
+        """Call `hook` after an order in a batch of `batch_kind` completes: the batch's owner
+        chains its next step without ops knowing that domain."""
+        self._completion_hooks[batch_kind].append(hook)
+
+    def _run_completion_hooks(self, order: RunOrder) -> None:
+        if order.run_batch_id is None or not self._completion_hooks:
+            return
+        # the completion is committed: a failed step never fails it; a later resolve re-plans it
+        try:
+            with self._uow as uow:
+                batch = uow.run_batches.get(order.run_batch_id)
+            for hook in self._completion_hooks.get(batch.kind, ()):
+                hook(order, batch)
+        except PolicyDenied as e:
+            log.warning("order %s: completion hook refused: %s", order.id, e)
+        except Exception:
+            log.exception("order %s: completion hook failed", order.id)
+
+    def follow_up(self, order: RunOrder, asset: AssetName, priority: int) -> RunOrder | None:
+        """Plan `asset` after a finished order, in its batch, on its repository, for its
+        requester (who was allowed to ask); None when one is already open. The subject and
+        ordering gates still apply."""
+        if order.repository_id is None:
+            raise ValidationError(f"order {order.id}: a follow-up needs a repository")
+        _refuse_door_only(asset)
+        ref = order.requested_by
+        # the stored actor was verified when it asked: only its kind and grant are checked
+        if not (ref_is_human(ref) or self._in_start_scope(ref, asset, order.repository_id)):
+            raise PolicyDenied(
+                (
+                    DenyIssue(
+                        code=DenyCode.ROLE_DENIED,
+                        detail=f"{order.requested_by} may not ask for {asset}",
+                    ),
+                )
+            )
+        issues = (
+            *self._subject_issues(order.repository_id),
+            *self._ordering_issues(asset, order.repository_id),
+        )
+        if issues:
+            raise PolicyDenied(issues)
+        with self._uow.write() as uow:
+            if uow.run_orders.find_open(asset, order.repository_id, for_update=True) is not None:
+                return None
+            saved = uow.run_orders.add(
+                RunOrder(
+                    asset=asset,
+                    priority=priority,
+                    repository_id=order.repository_id,
+                    run_batch_id=order.run_batch_id,
+                    state=OrderState.PLANNED,
+                    requested_by=order.requested_by,
+                )
+            )
+            uow.commit()
+        self._uow.after_commit(lambda: log.info("order %s planned after %s", saved.id, order.id))
         return saved
 
     def _settle_fenced_spend(
