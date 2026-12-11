@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -31,7 +30,7 @@ from traust_core.v1.repositories.objects.store import (
     WriteTimes,
 )
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
-from traust_core.v1.services.artifact_publishing import RECORDED_COMPANIONS, ArtifactLane
+from traust_core.v1.services.artifact_publishing import ArtifactLane, staged_key
 
 log = logging.getLogger(__name__)
 _BATCH = 500  # expired documents read per page of one kind's pass
@@ -39,11 +38,8 @@ _CURSOR = "state/retention/{kind}.json"  # where a kind's pass resumes, in the s
 # Staging and its transaction share one call; bytes younger than this may still be published.
 ORPHAN_GRACE = timedelta(days=7)
 _ARTIFACTS = "artifacts"
-_STAGED = re.compile(
-    r"[0-9a-f]{64}(\.json|-("
-    + "|".join(sorted(re.escape(k.value) for k in RECORDED_COMPANIONS))
-    + "))"
-)
+_ORPHAN_BATCH = 50  # keys deleted per hold of the bytes lock: writers wait at most one batch
+_CATALOG = "state/orphans/catalog.json"  # the catalog the store's orphans are judged against
 
 
 class Pruned(Dto):
@@ -226,12 +222,14 @@ class ArtifactRetention:
 
 class Orphans(Dto):
     """One orphan pass: artifact objects listed, unnamed bytes past the grace period (deleted
-    when applied), unnamed bytes still inside it, and the store failure that ended the pass."""
+    when applied), unnamed bytes still inside it, whether the store is bound to this catalog,
+    and the failure that ended the pass."""
 
     listed: int = 0
     orphaned: int = 0
     deleted: int = 0
     young: int = 0
+    bound: bool = False
     stopped: str | None = None
 
     @property
@@ -241,33 +239,92 @@ class Orphans(Dto):
 
 class OrphanedObjects:
     """Delete the staged artifact bytes no row names once they are past `ORPHAN_GRACE`: what a
-    recording left when its transaction rolled back after staging."""
+    recording left when its transaction rolled back after staging. Deleting needs the store
+    bound to this catalog (`bind`), and each batch holds the bytes lock writers of new rows
+    take shared, so a row is never admitted for bytes this pass removed."""
 
     def __init__(self, objects: ObjectStore, uow: AssessmentsUnitOfWork, clock: Clock) -> None:
         self._objects = objects
         self._rows = ArtifactLane(uow)
         self._clock = clock
 
+    def bind(self) -> UUID:
+        """Bind the store to this catalog, by its first artifact row: an operator's call, made
+        once, against the catalog that wrote the store. Refused for an empty catalog and for a
+        store already bound to another."""
+        catalog = self._rows.catalog()
+        if catalog is None:
+            raise ConfigError("this catalog has no artifact rows: it cannot own the store")
+        bound = self._bound_to()
+        if bound not in (None, catalog):
+            raise ConfigError(f"the store is bound to catalog {bound}, not {catalog}")
+        payload = json.dumps({"artifact_id": str(catalog)}).encode()
+        self._objects.put(ObjectKey.parse(_CATALOG), payload)
+        return catalog
+
     def sweep(self, *, apply: bool) -> Orphans:
-        """Count the orphans; delete them only when `apply`."""
+        """Count the orphans; delete them only when `apply` and the store is bound here."""
         if not isinstance(self._objects, WriteTimes):
             raise ConfigError("the object store cannot tell when bytes were written")
         tally: Counter[str] = Counter()
+        bound = False
         stopped = None
         cutoff = self._clock.now() - ORPHAN_GRACE
         try:
             self._objects.ready()
+            catalog = self._rows.catalog()
+            bound = catalog is not None and self._bound_to() == catalog
+            if apply and not bound:
+                raise ConfigError(
+                    "the store is not bound to this catalog: run the pass with --bind first"
+                )
             if apply and isinstance(self._objects, ReclamationCheck):
                 self._objects.check_reclamation()
             named = self._rows.named()
+            batch: list[ObjectKey] = []
             for key in self._objects.list(_ARTIFACTS):
                 tally["listed"] += 1
-                if str(key) in named or not _staged(key):
+                if str(key) not in named and staged_key(str(key)):
+                    batch.append(key)
+                if len(batch) == _ORPHAN_BATCH:
+                    self._collect(self._objects, batch, cutoff, tally, apply=apply)
+                    batch = []
+            self._collect(self._objects, batch, cutoff, tally, apply=apply)
+        except (RepositoryError, ValidationError) as e:
+            log.warning("orphan sweep stopped after %d deleted: %s", tally["deleted"], e)
+            stopped = type(e).__name__
+        found = Orphans(**tally, bound=bound, stopped=stopped)
+        if found.orphaned or found.young:
+            log.info(
+                "orphan sweep listed=%d orphaned=%d deleted=%d young=%d",
+                found.listed,
+                found.orphaned,
+                found.deleted,
+                found.young,
+            )
+        return found
+
+    def _collect(
+        self,
+        objects: WriteTimes,
+        batch: list[ObjectKey],
+        cutoff: datetime,
+        tally: Counter[str],
+        *,
+        apply: bool,
+    ) -> None:
+        if not batch:
+            return
+        with self._rows.bytes_exclusive() as named:
+            # Under the lock no new row can be admitted: those committed since the pass read
+            # every uri are seen here, and a writer that comes after finds its bytes gone.
+            taken = named([str(key) for key in batch])
+            for key in batch:
+                if str(key) in taken:
                     continue
-                # Bytes a row came to name since `named` was read were staged for it just now
-                # (an identical document's bytes are rewritten), so they are inside the grace.
                 try:
-                    written = self._objects.written_at(key)
+                    # a re-staged identical document rewrites its bytes: read just before deleting
+                    written = objects.written_at(key)
                     if written is None:
                         continue
                     if written > cutoff:
@@ -279,22 +336,13 @@ class OrphanedObjects:
                         tally["deleted"] += 1
                 except ValidationError:
                     continue  # a key that resolves outside the store is never touched
-        except RepositoryError as e:
-            log.warning("orphan sweep stopped after %d deleted: %s", tally["deleted"], e)
-            stopped = type(e).__name__
-        found = Orphans(**tally, stopped=stopped)
-        if found.orphaned or found.young:
-            log.info(
-                "orphan sweep listed=%d orphaned=%d deleted=%d young=%d",
-                found.listed,
-                found.orphaned,
-                found.deleted,
-                found.young,
-            )
-        return found
 
-
-def _staged(key: ObjectKey) -> bool:
-    """`artifacts/<schema>/<digest>.json`, or a recorded companion beside it."""
-    parts = str(key).split("/")
-    return len(parts) == 3 and _STAGED.fullmatch(parts[2]) is not None
+    def _bound_to(self) -> UUID | None:
+        try:
+            raw = self._objects.get(self._objects.stat(ObjectKey.parse(_CATALOG)))
+        except NotFoundError:
+            return None
+        try:
+            return UUID(json.loads(raw)["artifact_id"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise RepositoryError("the store's catalog binding is unreadable") from e

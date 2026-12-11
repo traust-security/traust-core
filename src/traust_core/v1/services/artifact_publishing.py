@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import perf_counter
@@ -82,8 +83,13 @@ class JsonInput:
 
 
 # Producer companions `record_companion` gives a row of their own, under
-# `artifacts/<schema>/<digest>-<kind>`; rendered companions have none.
+# `artifacts/<schema>/<digest>-<kind>`; rendered companions have none, so never use these kinds.
 RECORDED_COMPANIONS = frozenset({ResultKind.REMEDIATION_PATCH})
+_STAGED = re.compile(
+    r"[0-9a-f]{64}(\.json|-("
+    + "|".join(sorted(re.escape(k.value) for k in RECORDED_COMPANIONS))
+    + "))"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +118,13 @@ class PublishSpecs:
     def register(self, spec: PublishSpec[Any]) -> None:
         if spec.name in self._specs:
             raise ConfigError(f"artifact spec {spec.name!r} registered twice")
+        if recorded := {c.kind.value for c in spec.companions} & {
+            k.value for k in RECORDED_COMPANIONS
+        }:
+            raise ConfigError(
+                f"artifact spec {spec.name!r}: {', '.join(sorted(recorded))} is a recorded "
+                "companion (record_companion), never a rendered one"
+            )
         for known in self._specs.values():
             if (
                 known.artifact.schema == spec.artifact.schema
@@ -134,10 +147,15 @@ class PublishSpecs:
         return sorted(self._specs)
 
 
-def record_artifact(uow: AssessmentsUnitOfWork, artifact: Artifact) -> Artifact:
-    """One writer for artifact metadata; the aggregate's caller commits."""
+def record_artifact(
+    uow: AssessmentsUnitOfWork, artifact: Artifact, objects: ObjectStore | None = None
+) -> Artifact:
+    """One writer for artifact metadata; the aggregate's caller commits. Pass the store the
+    caller just wrote the bytes to: a new row is admitted only while they are still there."""
     if artifact.assessment_id is None:
-        return _record_imported_with_status(uow, artifact)[0]
+        return _record_imported_with_status(uow, artifact, objects=objects)[0]
+    if objects is not None:
+        return _record_artifact_with_status(uow, artifact, objects)[0]
     known = uow.artifacts.get_or_add(artifact)
     if known.kind != artifact.kind:
         raise IntegrityError(f"artifact {known.id}: digest already recorded as {known.kind}")
@@ -145,12 +163,25 @@ def record_artifact(uow: AssessmentsUnitOfWork, artifact: Artifact) -> Artifact:
 
 
 def _record_artifact_with_status(
-    uow: AssessmentsUnitOfWork, artifact: Artifact
+    uow: AssessmentsUnitOfWork, artifact: Artifact, objects: ObjectStore | None = None
 ) -> tuple[Artifact, bool]:
+    guarded = objects is not None and staged_key(artifact.uri)
+    if guarded:
+        uow.artifacts.lock_bytes(exclusive=False)
     known, created = uow.artifacts.get_or_add_with_status(artifact)
     if known.kind != artifact.kind:
         raise IntegrityError(f"artifact {known.id}: digest already recorded as {known.kind}")
+    if guarded and created and not objects.exists(ObjectKey.parse(known.uri)):  # type: ignore[union-attr]
+        # the orphan pass reclaimed the bytes between staging and this row: stage them again
+        raise IntegrityError(f"artifact {artifact.kind} {artifact.digest}: its bytes are gone")
     return known, created
+
+
+def staged_key(uri: str) -> bool:
+    """`artifacts/<schema>/<digest>.json` or a recorded companion beside it: the keys staging
+    writes before a transaction names them."""
+    parts = uri.split("/")
+    return len(parts) == 3 and parts[0] == "artifacts" and _STAGED.fullmatch(parts[2]) is not None
 
 
 def _live_head(objects: ObjectStore, row: Artifact | None) -> Artifact | None:
@@ -171,6 +202,8 @@ def _record_imported_with_status(
     artifact: Artifact,
     successor: _Successor | None = None,
     head: Callable[[Artifact | None], Artifact | None] | None = None,
+    *,
+    objects: ObjectStore | None = None,
 ) -> tuple[Artifact, bool]:
     """Serialize a kind's prior check and time-gated insert; the caller commits."""
     with uow.write():
@@ -178,7 +211,7 @@ def _record_imported_with_status(
         latest = uow.artifacts.latest_imported(artifact.kind)
         if successor is not None:
             successor.require_latest(artifact.kind, latest if head is None else head(latest))
-        row, created = _record_artifact_with_status(uow, artifact)
+        row, created = _record_artifact_with_status(uow, artifact, objects)
         if successor is not None:
             successor.require_newest(artifact.kind, row, latest, created)
         return row, created
@@ -219,6 +252,18 @@ class ArtifactLane:
         """Every uri some row names."""
         with self._uow as uow:
             return uow.artifacts.uris()
+
+    def catalog(self) -> UUID | None:
+        """The catalog's fingerprint: its first artifact row."""
+        with self._uow as uow:
+            return uow.artifacts.oldest_id()
+
+    @contextmanager
+    def bytes_exclusive(self) -> Iterator[Callable[[Collection[str]], set[str]]]:
+        """Hold the bytes lock exclusively for one batch; yields which of some uris rows name."""
+        with self._uow.write() as uow:
+            uow.artifacts.lock_bytes(exclusive=True)
+            yield uow.artifacts.uris_among
 
 
 class AssessmentLog:
@@ -698,7 +743,7 @@ class ArtifactPublisher:
         return StagedCompanion(kind, stored, started, self)
 
     def record_companion(self, staged: StagedCompanion) -> ArtifactRef:
-        """Index a staged companion in the caller's transaction, without object I/O."""
+        """Index a staged companion in the caller's transaction; a new row checks its bytes."""
         if staged._publisher is not self:
             raise ValidationError("staged companion belongs to a different publisher")
         with self._uow as uow:
@@ -709,6 +754,7 @@ class ArtifactPublisher:
                     kind=staged.kind.value,
                     uri=str(staged.primary.key),
                 ),
+                self._objects,
             )
             uow.commit()
         assert row.id is not None
@@ -741,6 +787,7 @@ class ArtifactPublisher:
                 ),
                 successor,
                 None if successor is None else lambda row: _live_head(self._objects, row),
+                objects=self._objects,
             )
             uow.commit()
         assert row.id is not None

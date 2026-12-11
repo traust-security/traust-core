@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import sqlalchemy as sa
+from sqlalchemy.engine import Engine
+
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import Seed, apart
 from traust_core.v1.models.assessment import Artifact
@@ -102,3 +105,41 @@ def test_uris_is_every_rows_uri(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
 
     assert {imported.uri, held.uri} <= uris
     assert "artifacts/repo-liveness/unnamed.json" not in uris
+
+
+def test_uris_among_narrows_to_the_uris_rows_name(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
+    named = _imported(seed, "artifacts/repo-liveness/named.json")
+
+    assert uow.artifacts.uris_among([named.uri, "artifacts/repo-liveness/unnamed.json"]) == {
+        named.uri
+    }
+    assert uow.artifacts.uris_among([]) == set()
+
+
+def test_oldest_id_is_the_first_row_written(uow: SqlTraustUnitOfWork, seed: Seed) -> None:
+    assert uow.artifacts.oldest_id() is None
+    first = _imported(seed, "artifacts/repo-liveness/first.json")
+    apart()
+    _held(seed, "artifacts/repo-liveness/second.json")
+
+    assert uow.artifacts.oldest_id() == first.id
+
+
+def test_the_bytes_lock_excludes_writers_while_the_orphan_pass_holds_it(engine: Engine) -> None:
+    with SqlTraustUnitOfWork(engine) as sweeper, sweeper.write():
+        sweeper.artifacts.lock_bytes(exclusive=True)
+        if engine.dialect.name != "postgresql":
+            return  # SQLite: the write intent is the lock, and only one writer holds it
+        with engine.connect() as writer:
+            taken = writer.execute(
+                sa.select(
+                    sa.func.pg_try_advisory_xact_lock_shared(
+                        sa.func.hashtext("traust.artifact.bytes"), 0
+                    )
+                )
+            ).scalar_one()
+    assert taken is False
+    with SqlTraustUnitOfWork(engine) as one, one.write():
+        one.artifacts.lock_bytes(exclusive=False)
+        with SqlTraustUnitOfWork(engine) as two, two.write():
+            two.artifacts.lock_bytes(exclusive=False)  # writers share it

@@ -483,7 +483,9 @@ class ExposureService:
         ref = self._objects.put(key, result.data)
         with self._uow as uow:
             artifact = record_artifact(
-                uow, Artifact(digest=ref.sha256, kind=FEED_ARTIFACT_KIND, uri=str(ref.key))
+                uow,
+                Artifact(digest=ref.sha256, kind=FEED_ARTIFACT_KIND, uri=str(ref.key)),
+                self._objects,
             )
             latest = uow.feed_snapshots.latest(feed)
             retried = (
@@ -562,7 +564,9 @@ class ExposureService:
             ObjectKey.parse(f"sboms/{sha256_hex(raw)}.json.gz"), gzip.compress(raw, mtime=0)
         )
         artifact = record_artifact(
-            uow, Artifact(digest=stored.sha256, kind=SBOM_ARTIFACT_KIND, uri=str(stored.key))
+            uow,
+            Artifact(digest=stored.sha256, kind=SBOM_ARTIFACT_KIND, uri=str(stored.key)),
+            self._objects,
         )
         sbom = uow.sboms.get_or_add(Sbom(digest=contents.digest, artifact_id=artifact.id))
         assert sbom.id is not None
@@ -1235,6 +1239,7 @@ class ExposureService:
                 kind=doc.schema,
                 uri=str(stored.key),
             ),
+            self._objects,
         )
 
     def packages_affected(self, advisory_id: UUID) -> list[AdvisoryPackage]:
@@ -3273,7 +3278,9 @@ class ExposureService:
         ref = self._objects.put(key, raw)
         with self._uow as uow:
             artifact = record_artifact(
-                uow, Artifact(digest=ref.sha256, kind=FEED_ARTIFACT_KIND, uri=str(ref.key))
+                uow,
+                Artifact(digest=ref.sha256, kind=FEED_ARTIFACT_KIND, uri=str(ref.key)),
+                self._objects,
             )
             assert artifact.id is not None
             latest = uow.feed_snapshots.latest(feed)

@@ -246,12 +246,24 @@ class LocalObjectStore:
             scope = None
         root = self._rooted(missing_ok=True)
         start = root if scope is None else self._path(root, scope)
-        for path in sorted(start.rglob("*")) if start.is_dir() else ():
-            if path.is_file() and not path.is_symlink():
-                try:
-                    yield ObjectKey.parse(path.relative_to(root).as_posix())
-                except ValidationError:
-                    continue
+        if not start.is_dir():
+            return
+
+        def refused(error: OSError) -> None:
+            # a directory the walk cannot read is not an empty one: say so, never skip it
+            raise RepositoryError(f"LocalObjectStore: list {prefix!r} failed") from error
+
+        found = []
+        for directory, _, names in os.walk(start, onerror=refused):
+            for name in names:
+                path = Path(directory) / name
+                if path.is_file() and not path.is_symlink():
+                    found.append(path)
+        for path in sorted(found):
+            try:
+                yield ObjectKey.parse(path.relative_to(root).as_posix())
+            except ValidationError:
+                continue
 
 
 class InMemoryObjectStore:

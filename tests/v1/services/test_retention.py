@@ -3,20 +3,32 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import boto3
 import pytest
 from moto import mock_aws
+from sqlalchemy.engine import Engine
 
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import Seed, apart
 from tests.v1.services import test_artifact_publishing as publishing
-from traust_core.v1.errors import ConfigError, NotFoundError, RepositoryError, ValidationError
-from traust_core.v1.models.artifacts import TriageArtifact
+from tests.v1.services.test_remediation import REPORT as REMEDIATION
+from traust_core.v1.errors import (
+    ConfigError,
+    IntegrityError,
+    NotFoundError,
+    RepositoryError,
+    ValidationError,
+)
+from traust_core.v1.models.analysis_results import ResultKind
+from traust_core.v1.models.artifacts import RemediationArtifact, TriageArtifact
 from traust_core.v1.models.assessment import Artifact
+from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories import InMemoryObjectStore, LocalObjectStore
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
@@ -24,6 +36,7 @@ from traust_core.v1.repositories.objects.s3 import S3ObjectStore
 from traust_core.v1.repositories.objects.store import ObjectKey, ObjectStore
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
+    Companion,
     PublishSpec,
     PublishSpecs,
 )
@@ -546,17 +559,23 @@ def test_a_cursor_the_store_refuses_costs_a_full_walk_and_never_a_failure(
 
 DAY = timedelta(days=1)
 NOW = datetime(2026, 12, 10, 12, tzinfo=UTC)
+OLD = ORPHAN_GRACE + DAY
+PATCH = b"+bounded\n"
 
 
 def _hex(n: int) -> str:
     return f"{n:064x}"
 
 
+def _age(root: Path, key: ObjectKey, age: timedelta) -> None:
+    when = (NOW - age).timestamp()
+    os.utime(root / str(key), (when, when))
+
+
 def _aged(store: LocalObjectStore, root: Path, key: str, age: timedelta) -> ObjectKey:
     stored = ObjectKey.parse(key)
     store.put(stored, key.encode())
-    when = (NOW - age).timestamp()
-    os.utime(root / key, (when, when))
+    _age(root, stored, age)
     return stored
 
 
@@ -564,26 +583,33 @@ def _orphans(uow: SqlTraustUnitOfWork, store: ObjectStore) -> OrphanedObjects:
     return OrphanedObjects(store, uow, FixedClock(NOW))
 
 
+def _bound(uow: SqlTraustUnitOfWork, seed: Seed, store: ObjectStore) -> OrphanedObjects:
+    """An orphan pass over a store bound to this catalog (which needs a first row)."""
+    seed.artifact(kind="verification", digest=_hex(999), uri="artifacts/verification/anchor.json")
+    orphans = _orphans(uow, store)
+    orphans.bind()
+    return orphans
+
+
 @pytest.mark.parametrize("apply", [False, True])
 def test_staged_bytes_no_row_names_go_once_past_the_grace_period(
     uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, apply: bool
 ) -> None:
     store = LocalObjectStore(tmp_path)
-    old = ORPHAN_GRACE + DAY
-    orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", old)
-    patch = _aged(store, tmp_path, f"artifacts/remediation/{_hex(2)}-remediation-patch.diff", old)
+    orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    patch = _aged(store, tmp_path, f"artifacts/remediation/{_hex(2)}-remediation-patch.diff", OLD)
     young = _aged(store, tmp_path, f"artifacts/verification/{_hex(3)}.json", ORPHAN_GRACE - DAY)
-    named = _aged(store, tmp_path, f"artifacts/verification/{_hex(4)}.json", old)
+    named = _aged(store, tmp_path, f"artifacts/verification/{_hex(4)}.json", OLD)
     seed.artifact(kind="verification", digest=_hex(4), uri=str(named))
     kept = [
-        _aged(store, tmp_path, f"artifacts/triage/{_hex(5)}-triage.md", old),
-        _aged(store, tmp_path, f"artifacts/triage/nested/{_hex(6)}.json", old),
-        _aged(store, tmp_path, "artifacts/triage/hand-placed.json", old),
-        _aged(store, tmp_path, f"feeds/osv/{_hex(7)}.json", old),
-        _aged(store, tmp_path, "state/retention/repo-liveness.json", old),
+        _aged(store, tmp_path, f"artifacts/triage/{_hex(5)}-triage.md", OLD),
+        _aged(store, tmp_path, f"artifacts/triage/nested/{_hex(6)}.json", OLD),
+        _aged(store, tmp_path, "artifacts/triage/hand-placed.json", OLD),
+        _aged(store, tmp_path, f"feeds/osv/{_hex(7)}.json", OLD),
+        _aged(store, tmp_path, "state/retention/repo-liveness.json", OLD),
     ]
 
-    found = _orphans(uow, store).sweep(apply=apply)
+    found = _bound(uow, seed, store).sweep(apply=apply)
 
     assert (found.listed, found.orphaned, found.young, found.complete) == (7, 2, 1, True)
     assert found.deleted == (2 if apply else 0)
@@ -591,37 +617,157 @@ def test_staged_bytes_no_row_names_go_once_past_the_grace_period(
     assert all(store.exists(key) for key in (young, named, *kept))
 
 
-def test_bytes_rewritten_since_they_were_listed_are_spared(
-    uow: SqlTraustUnitOfWork, tmp_path: Path
+def test_an_unbound_store_is_counted_but_never_swept(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
 ) -> None:
     store = LocalObjectStore(tmp_path)
-    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", ORPHAN_GRACE + DAY)
+    orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    seed.artifact(kind="verification", digest=_hex(2), uri="artifacts/verification/x.json")
+    orphans = _orphans(uow, store)
+
+    counted = orphans.sweep(apply=False)
+    with pytest.raises(ConfigError, match="not bound to this catalog"):
+        orphans.sweep(apply=True)
+
+    assert (counted.orphaned, counted.bound) == (1, False)
+    assert store.exists(orphan)
+
+
+def test_a_store_bound_to_another_catalog_is_never_swept_or_rebound(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    """A new catalog opened over an existing store (a SQLite-to-Postgres move keeping the
+    artifact directory) names none of the old bytes: they must not read as orphans."""
+    store = LocalObjectStore(tmp_path)
+    store.put(
+        ObjectKey.parse("state/orphans/catalog.json"),
+        b'{"artifact_id": "%s"}' % (str(uuid4()).encode()),
+    )
+    orphan = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    seed.artifact(kind="verification", digest=_hex(2), uri="artifacts/verification/x.json")
+    orphans = _orphans(uow, store)
+
+    with pytest.raises(ConfigError, match="bound to catalog"):
+        orphans.bind()
+    with pytest.raises(ConfigError, match="not bound to this catalog"):
+        orphans.sweep(apply=True)
+    assert store.exists(orphan)
+
+
+def test_an_empty_catalog_cannot_claim_a_store(uow: SqlTraustUnitOfWork, tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="no artifact rows"):
+        _orphans(uow, LocalObjectStore(tmp_path)).bind()
+
+
+def test_a_row_committed_after_the_pass_read_every_uri_keeps_its_bytes(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A staged value published long after staging lands between the pass's read of every uri
+    and its batch: the batch rereads under the bytes lock and spares it."""
+    store = LocalObjectStore(tmp_path)
+    late = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    orphans = _bound(uow, seed, store)
+    named = orphans._rows.named
+
+    def then_published() -> set[str]:
+        seen = named()
+        seed.artifact(kind="verification", digest=_hex(1), uri=str(late))
+        return seen
+
+    monkeypatch.setattr(orphans._rows, "named", then_published)
+
+    found = orphans.sweep(apply=True)
+
+    assert (found.orphaned, found.deleted) == (0, 0)
+    assert store.exists(late)
+
+
+def test_bytes_rewritten_since_they_were_listed_are_spared(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
 
     class Restaged(LocalObjectStore):
         def written_at(self, key: ObjectKey) -> datetime | None:
             return NOW  # the identical document was staged again after the listing
 
-    found = _orphans(uow, Restaged(tmp_path)).sweep(apply=True)
+    found = _bound(uow, seed, Restaged(tmp_path)).sweep(apply=True)
 
     assert (found.orphaned, found.young, found.deleted) == (0, 1, 0)
     assert store.exists(key)
 
 
+def _triage_publisher(uow: SqlTraustUnitOfWork, store: ObjectStore) -> ArtifactPublisher:
+    return ArtifactPublisher(PublishSpecs(PublishSpec(TriageArtifact)), store, uow)
+
+
 def test_a_rolled_back_publication_is_what_the_orphan_pass_reclaims(
-    uow: SqlTraustUnitOfWork, tmp_path: Path
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
 ) -> None:
     store = LocalObjectStore(tmp_path)
-    publisher = ArtifactPublisher(PublishSpecs(PublishSpec(TriageArtifact)), store, uow)
-    doc = TriageArtifact.parse(publishing.triage_with(publishing.FINDING))
-    staged = publisher.stage(doc)
+    staged = _triage_publisher(uow, store).stage(
+        TriageArtifact.parse(publishing.triage_with(publishing.FINDING))
+    )
     (written,) = staged.objects
-    stamp = (NOW - ORPHAN_GRACE - DAY).timestamp()
-    os.utime(tmp_path / str(written.key), (stamp, stamp))
+    _age(tmp_path, written.key, OLD)
     assert store.exists(written.key)  # the transaction that would name it never committed
 
-    found = _orphans(uow, store).sweep(apply=True)
+    found = _bound(uow, seed, store).sweep(apply=True)
 
     assert found.deleted == 1 and not store.exists(written.key)
+
+
+def test_a_staged_value_published_after_its_bytes_were_reclaimed_is_refused(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """A writer that comes after the pass finds its bytes gone and admits no row for them."""
+    store = LocalObjectStore(tmp_path)
+    with SqlTraustUnitOfWork(engine) as setup:
+        _bound(setup, Seed(setup), store)
+        setup.commit()
+    publisher = _triage_publisher(SqlTraustUnitOfWork(engine), store)
+    staged = publisher.stage(TriageArtifact.parse(publishing.triage_with(publishing.FINDING)))
+    (written,) = staged.objects
+    _age(tmp_path, written.key, OLD)
+    with SqlTraustUnitOfWork(engine) as unit:
+        assert _orphans(unit, store).sweep(apply=True).deleted == 1
+
+    with pytest.raises(IntegrityError, match="its bytes are gone"):
+        publisher.publish_staged(staged)
+
+    with SqlTraustUnitOfWork(engine) as unit:
+        assert unit.artifacts.uris_among([str(written.key)]) == set()
+    assert publisher.publish_staged(publisher.stage(staged.artifact)).artifact_id is not None
+
+
+def test_a_recorded_companion_whose_bytes_were_reclaimed_is_refused(
+    engine: Engine, tmp_path: Path
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    publisher = ArtifactPublisher(
+        PublishSpecs(PublishSpec(RemediationArtifact)), store, SqlTraustUnitOfWork(engine)
+    )
+    raw = json.loads(json.dumps(REMEDIATION))
+    raw["patch"]["diff_sha256"] = sha256_hex(PATCH)
+    doc = RemediationArtifact.parse(json.dumps(raw).encode())
+    staged = publisher.stage_companion(doc, ResultKind.REMEDIATION_PATCH, PATCH)
+    store.delete(staged.primary.key)
+
+    with pytest.raises(IntegrityError, match="its bytes are gone"):
+        publisher.record_companion(staged)
+
+    with SqlTraustUnitOfWork(engine) as unit:
+        assert unit.artifacts.uris_among([str(staged.primary.key)]) == set()
+
+
+def test_a_renderer_never_writes_a_recorded_companions_kind() -> None:
+    with pytest.raises(ConfigError, match="recorded companion"):
+        PublishSpecs(
+            PublishSpec(
+                TriageArtifact, companions=(Companion(ResultKind.REMEDIATION_PATCH, bytes),)
+            )
+        )
 
 
 def test_a_store_that_cannot_tell_write_times_is_refused(uow: SqlTraustUnitOfWork) -> None:
@@ -629,18 +775,55 @@ def test_a_store_that_cannot_tell_write_times_is_refused(uow: SqlTraustUnitOfWor
         _orphans(uow, InMemoryObjectStore()).sweep(apply=True)
 
 
-def test_a_store_failure_stops_the_orphan_pass(uow: SqlTraustUnitOfWork, tmp_path: Path) -> None:
+def test_a_store_failure_stops_the_orphan_pass(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
     store = LocalObjectStore(tmp_path)
-    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", ORPHAN_GRACE + DAY)
+    key = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
 
     class Refusing(LocalObjectStore):
         def delete(self, key: ObjectKey) -> None:
             raise RepositoryError("store unavailable")
 
-    found = _orphans(uow, Refusing(tmp_path)).sweep(apply=True)
+    found = _bound(uow, seed, Refusing(tmp_path)).sweep(apply=True)
 
     assert (found.stopped, found.orphaned, found.deleted) == ("RepositoryError", 1, 0)
     assert store.exists(key)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every directory")
+def test_a_directory_the_pass_cannot_read_stops_it(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    hidden = _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    locked = tmp_path / "artifacts" / "verification"
+    orphans = _bound(uow, seed, store)
+    locked.chmod(0)
+    try:
+        found = orphans.sweep(apply=False)
+    finally:
+        locked.chmod(0o755)
+
+    assert found.stopped == "RepositoryError"
+    assert store.exists(hidden)
+
+
+def test_an_artifacts_prefix_outside_the_store_stops_the_pass(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path
+) -> None:
+    root, outside = tmp_path / "store", tmp_path / "outside"
+    root.mkdir()
+    (outside / "verification").mkdir(parents=True)
+    (outside / "verification" / f"{_hex(1)}.json").write_bytes(b"{}")
+    store = LocalObjectStore(root)
+    orphans = _bound(uow, seed, store)
+    (root / "artifacts").symlink_to(outside, target_is_directory=True)
+
+    found = orphans.sweep(apply=False)
+
+    assert found.stopped == "ValidationError"
+    assert (outside / "verification" / f"{_hex(1)}.json").exists()
 
 
 def test_local_write_times_follow_the_last_write_and_a_missing_key_has_none(
@@ -671,6 +854,7 @@ def test_s3_orphan_pass_reads_write_times_and_deletes_only_unnamed_staged_bytes(
         assert written is not None and written.tzinfo is not None
         assert store.written_at(ObjectKey.parse("artifacts/verification/gone.json")) is None
         later = OrphanedObjects(store, uow, FixedClock(written + ORPHAN_GRACE + DAY))
+        later.bind()
 
         found = later.sweep(apply=True)
 

@@ -71,6 +71,19 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         """Every row's `uri`: the bytes some row names (one read of the whole table)."""
         ...
 
+    def uris_among(self, uris: Collection[str]) -> set[str]:
+        """Those of `uris` some row names."""
+        ...
+
+    def oldest_id(self) -> UUID | None:
+        """The first row ever written: the catalog's fingerprint (the table is append-only)."""
+        ...
+
+    def lock_bytes(self, *, exclusive: bool) -> None:
+        """Writers of new rows hold it shared, the orphan pass exclusive, until the transaction
+        ends; on SQLite the caller's write intent is the lock (needs uow.write())."""
+        ...
+
     def list_for_assessment(
         self,
         assessment_id: UUID,
@@ -200,6 +213,26 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
     def uris(self) -> set[str]:
         # No DISTINCT, as for uris_kept: the caller builds a set.
         return set(self._execute("every uri", sa.select(self.table.c.uri)).scalars())
+
+    def uris_among(self, uris: Collection[str]) -> set[str]:
+        if not uris:
+            return set()
+        c = self.table.c
+        stmt = sa.select(c.uri).where(c.uri.in_(uris))
+        return set(self._execute(f"uris among {len(uris)}", stmt).scalars())
+
+    def oldest_id(self) -> UUID | None:
+        c = self.table.c
+        stmt = sa.select(c.id).order_by(c.created_at, c.id).limit(1)
+        return self._execute("oldest artifact", stmt).scalar_one_or_none()
+
+    def lock_bytes(self, *, exclusive: bool) -> None:
+        if self._connection.dialect.name == "postgresql":
+            take = (
+                sa.func.pg_advisory_xact_lock if exclusive else sa.func.pg_advisory_xact_lock_shared
+            )
+            lock = take(sa.func.hashtext("traust.artifact.bytes"), 0)
+            self._execute("lock artifact bytes", sa.select(lock))
 
     def latest_for_assessment(self, assessment_id: UUID, kind: str) -> Artifact | None:
         """The assessment's newest document of `kind`; None when it holds none."""
