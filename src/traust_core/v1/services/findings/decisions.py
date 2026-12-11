@@ -291,11 +291,14 @@ class FindingDecisions:
             for row in history
         ]
 
-    def _line(self, decision: Decision) -> str | None:
+    def _line(self, decision: Decision) -> str | UUID | None:
         ref_id = decision.repository_ref_id
         if decision.assessment_id is not None:
-            ref_id = self._log.get(decision.assessment_id).repository_ref_id
-        return None if ref_id is None else self._inventory.get_ref(ref_id).name
+            judged = self._log.get(decision.assessment_id)
+            if judged.baseline_assessment_id is not None:
+                judged = self._log.get(judged.baseline_assessment_id)
+            ref_id = judged.repository_ref_id
+        return None if ref_id is None else self._inventory.get_ref(ref_id).name or ref_id
 
     def get(self, decision_id: UUID) -> Decision:
         with self._uow as uow:

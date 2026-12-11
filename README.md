@@ -157,10 +157,17 @@ The remaining correctness changes are:
 - Executive language grouping respects the requested historical cutoff. Historical PQC
   remains explicitly unavailable; no current readiness is substituted.
 - Verification baselines require the original commit and affirmative line identity:
-  the same recorded ref, or a matching non-null ref name. Null names alone do not
+  the line of the work item whose fix the report verified (the leased order's own, when it
+  names one; opened by the verification on the original commit and on the report's original
+  `ref` when stated; its recorded fix branch and commit the report's patched ref and commit;
+  covering every verified finding), else the patched ref's own line: the same recorded ref,
+  or a matching non-null ref name. A fix verified on
+  an unmerged fix branch therefore resolves the audited line, with `fixed_repository_ref_id`
+  naming the fix branch, and never a sibling line. Null names alone do not
   establish ancestry. Without a matching audit, the baseline remains unset; assessed
   resolutions stay bound to their recorded refs, including unnamed refs, rather than
   becoming line-free decisions that can close main. Exact replay retains its baseline.
+  A person's resolution is admitted against the verdicts on the line reads place them on.
 - Container image provenance is escaped as literal text inside authored report bodies.
   Stored provenance is unchanged, and container selection retains the existing
   `assessment_id` / `report_stem` contract.
