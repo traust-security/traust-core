@@ -121,6 +121,17 @@ def test_an_answers_open_work_reads_its_repositories_open_orders_by_index(
     fast(read, "idx_ops_run_order_asset_state", 20)
 
 
+def test_a_series_first_requesters_read_each_batchs_first_order_by_index(
+    explained: Profile,
+) -> None:
+    (read,) = explained(
+        lambda uow: uow.run_batches.first_requesters("impact_resolve", RESOLVE_SERIES)
+    )
+    assert read.uses_index("idx_ops_run_order_batch"), read.plan
+    assert not [scan for scan in read.seq_scans() if "run_order" in scan], read.plan
+    assert read.execution_ms < 5, read.plan
+
+
 def _any_batch(uow: SqlTraustUnitOfWork) -> UUID:
     batches = uow.run_batches.table
     found = uow.connection.scalar(

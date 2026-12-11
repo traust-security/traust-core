@@ -124,6 +124,20 @@ def test_a_series_batches_highest_number_first(seed: Seed) -> None:
     assert seed.uow.run_batches.list_series("impact_resolve", "a_1") == [tenth, second]
 
 
+def test_a_series_first_requesters_name_each_batchs_first_order(seed: Seed) -> None:
+    asked = seed.run_batch(kind="impact_resolve", period="a/1")
+    seed.run_order(run_batch_id=asked.id, requested_by="human:a")
+    apart()
+    seed.run_order(run_batch_id=asked.id, requested_by="machine:later")
+    automated = seed.run_batch(kind="impact_resolve", period="a/2")
+    seed.run_order(run_batch_id=automated.id, requested_by="machine:bot")
+    seed.run_batch(kind="impact_resolve", period="a/3")  # no order yet: names no one
+    other = seed.run_batch(kind="drain_tranche", period="a/4")
+    seed.run_order(run_batch_id=other.id, requested_by="human:b")
+    found = seed.uow.run_batches.first_requesters("impact_resolve", "a")
+    assert sorted(found) == ["human:a", "machine:bot"]
+
+
 def test_spend_by_order_and_half_open_window(seed: Seed) -> None:
     spend = seed.uow.spend_events
     order = seed.run_order()

@@ -1954,13 +1954,24 @@ class ExposureService:
         client derives its views; `group_by` is reserved. `repository_ids` limits the read to
         those repositories (the caller's scope, served by the authority). Branches sort by
         branch name, repositories by URL, releases newest first."""
-        answer = self._answer(self._impact_record(advisory), repository_ids)
-        return answer.model_copy(update={"repositories": self._with_pending(answer.repositories)})
+        record = self._impact_record(advisory)
+        answer = self._answer(record, repository_ids)
+        # the count is fleet-wide: a scoped caller learns nothing beyond its repositories
+        manual = None
+        if self._ops is not None and repository_ids is None:
+            manual = self._ops.batches_by_people(IMPACT_RESOLVE, str(record.advisory_id))
+        return answer.model_copy(
+            update={
+                "repositories": self._with_pending(answer.repositories),
+                "manual_resolves": manual,
+            }
+        )
 
     def _answer(
         self, record: AdvisoryRecord, repository_ids: Collection[UUID] | None
     ) -> ImpactAnswer:
-        """The answer without the order reads (open work) a planner has no use for."""
+        """The answer without the order reads (open work, manual resolves) a planner has no
+        use for."""
         portfolio = self._require_portfolio()
         ecosystems = tuple(dict.fromkeys(p.ecosystem for p in record.affected))
         tracked = portfolio.tracked_refs()

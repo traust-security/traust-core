@@ -493,3 +493,32 @@ def test_the_answer_shows_each_repositorys_open_work_whoever_queued_it(engine: E
     assert groups[idle.id].pending == ()
     # without the ops door the answer still reads, naming no work
     assert all(g.pending == () for g in exposure(engine, tool, objects).impact(CVE).repositories)
+
+
+def test_the_answer_counts_the_resolves_people_asked_for(engine: Engine) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        uow.commit()
+        default_ref(uow, seed, repository=repo)
+    service = filled(engine, tool, objects)
+    assert service.impact(CVE).manual_resolves == 0
+
+    first = service.resolve(CVE, OPERATOR).batch
+    assert first is not None and first.id is not None
+    service.resolve(CVE, OPERATOR)  # joins the running batch: no new record, not counted
+    assert service.impact(CVE).manual_resolves == 1
+    with SqlTraustUnitOfWork(engine) as uow:
+        for order in uow.run_orders.list_for_batch(first.id):
+            uow.run_orders.update(order.model_copy(update={"state": OrderState.SUCCEEDED}))
+        # a machine's resolve batch is automation, not a person's ask
+        seed = Seed(uow)
+        machine = seed.run_batch(kind=IMPACT_RESOLVE, period=f"{first.period.rpartition('/')[0]}/9")
+        seed.run_order(run_batch_id=machine.id, requested_by="machine:bot", state="succeeded")
+        uow.commit()
+    service.resolve(CVE, OPERATOR)
+    assert service.impact(CVE).manual_resolves == 2
+    assert exposure(engine, tool, objects).impact(CVE).manual_resolves is None  # no ops door
+    # fleet-wide, so never told to a scoped caller
+    assert service.impact(CVE, repository_ids=[repo.id]).manual_resolves is None
