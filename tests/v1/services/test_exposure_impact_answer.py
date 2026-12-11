@@ -486,6 +486,19 @@ def test_a_fixed_version_behind_an_unresolved_manifest_is_not_proven(
     assert answer.complete is False
 
 
+def test_an_unresolved_manifest_is_the_repositorys_gap(engine: Engine, tmp_path: Path) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        unlocked = default_ref(uow, Seed(uow))
+    ingest(engine, tool, objects, unlocked, OTHER_NPM, tmp_path / "a", locked=False)
+
+    answer = exposure(engine, tool, objects).impact(CVE)
+    [group] = answer.repositories
+    [row] = group.branches
+    assert (row.state, row.gap) == (ImpactState.UNRESOLVED_MANIFEST, ImpactGap.REPOSITORY)
+    assert answer.gaps == {ImpactGap.REPOSITORY: 1}
+
+
 def test_fill_refuses_an_advisory_naming_nothing_modelled(engine: Engine) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:

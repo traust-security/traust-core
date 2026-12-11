@@ -296,7 +296,6 @@ SHARED_FIX = "fix commits not mined: the advisory names several packages they ca
 UNKNOWN_COVERAGE = "not in the SBOM, whose coverage is unknown for this ecosystem"
 _UNORDERABLE = "a held version can't be ordered against the advisory's spans"
 _ABSENCE_UNPROVEN = "absence unproven: no manifest coverage rule for "
-_RECORDED = "recorded "  # a recorded verdict the read can't map to a judged state
 # The skill's ceiling contract: manifest evidence caps at likely_affected; only a reachability
 # tier (govulncheck, joern) recorded at this head says affected.
 _CAVEAT_SURFACES = (
@@ -1988,7 +1987,6 @@ class ExposureService:
                         sorted({m.slug for m in membership.get(r.repository_ref_id, ())})
                     ),
                     "repository_url": urls.get(r.repository_id),
-                    "gap": _gap(r.state, r.reason),
                 }
             )
             for r in rows
@@ -2070,8 +2068,6 @@ class ExposureService:
             ):
                 if answer.row is not None:
                     update: dict[str, object] = {}
-                    if (gap := _gap(answer.row.state, answer.row.reason)) != answer.row.gap:
-                        update["gap"] = gap
                     if answer.row.repository_url is None and repository_id in urls:
                         update["repository_url"] = urls[repository_id]
                     if not answer.row.product_slugs:
@@ -2088,7 +2084,7 @@ class ExposureService:
                             sha=tracked[answer.ref_id].sha,
                             state=answer.state,
                             reason=answer.reason,
-                            gap=_gap(answer.state, answer.reason),
+                            gap=answer.gap,
                             repository_url=urls.get(repository_id),
                             product_slugs=tuple(
                                 sorted({m.slug for m in membership.get(answer.ref_id, ())})
@@ -2716,9 +2712,15 @@ class ExposureService:
                 # the line has moved past was never scanned, so it is a gap to fill
                 line = (ref.repository_id, ref.name or "")
                 stale = line in scanned and ref.id in heads
-                answers.append(_Answer(ref.id, ImpactState.STALE if stale else ImpactState.NO_SBOM))
+                state = ImpactState.STALE if stale else ImpactState.NO_SBOM
+                answers.append(_Answer(ref.id, state, gap=ImpactGap.SCAN))
             elif ref.manifest_sbom_assessment_id is None:
-                answers.append(_Answer(ref.id, ImpactState.COVERAGE_UNKNOWN, reason=_DOCUMENT))
+                # an SBOM given as a document is never replaced by a scan: no order closes it
+                answers.append(
+                    _Answer(
+                        ref.id, ImpactState.COVERAGE_UNKNOWN, reason=_DOCUMENT, gap=ImpactGap.TOOL
+                    )
+                )
             elif ref.manifest_sbom_id in eco_sboms or ref.id in carried:
                 row = self._classified_row(
                     ref,
@@ -2732,7 +2734,7 @@ class ExposureService:
                 if row.state in _SAFE:
                     unproven[ref.id] = row  # proven only once its coverage resolves
                 else:
-                    answers.append(_Answer(ref.id, row.state, row))
+                    answers.append(_Answer.of(row))
             else:
                 unclassified[ref.id] = ref
         by_id = {r.id: r for r in refs if r.id is not None}
@@ -2744,7 +2746,14 @@ class ExposureService:
                 # the rest of a safe answer) proves nothing until a current probe rescans it
                 base = unproven.get(ref_id)
                 if base is None:
-                    answers.append(_Answer(ref_id, ImpactState.COVERAGE_UNKNOWN, reason=_UNCHECKED))
+                    answers.append(
+                        _Answer(
+                            ref_id,
+                            ImpactState.COVERAGE_UNKNOWN,
+                            reason=_UNCHECKED,
+                            gap=ImpactGap.SCAN,
+                        )
+                    )
                 else:
                     answers.append(
                         _Answer.of(
@@ -2753,6 +2762,7 @@ class ExposureService:
                                     "state": ImpactState.COVERAGE_UNKNOWN,
                                     "reason": _UNCHECKED,
                                     "evidence": None,
+                                    "gap": ImpactGap.SCAN,
                                 }
                             )
                         )
@@ -2763,7 +2773,11 @@ class ExposureService:
                 answers.append(
                     _Answer.of(
                         base.model_copy(
-                            update={"state": ImpactState.UNRESOLVED_MANIFEST, "reason": reason}
+                            update={
+                                "state": ImpactState.UNRESOLVED_MANIFEST,
+                                "reason": reason,
+                                "gap": ImpactGap.REPOSITORY,
+                            }
                         )
                         if base is not None
                         else RefImpact(
@@ -2773,6 +2787,7 @@ class ExposureService:
                             sha=ref.sha,
                             state=ImpactState.UNRESOLVED_MANIFEST,
                             reason=reason,
+                            gap=ImpactGap.REPOSITORY,
                         )
                     )
                 )
@@ -2782,7 +2797,12 @@ class ExposureService:
                 # syft's silence proves nothing where no coverage rule protects the ecosystem.
                 named = ", ".join(sorted(str(e) for e in unprotected))
                 answers.append(
-                    _Answer(ref_id, ImpactState.UNDETERMINED, reason=_ABSENCE_UNPROVEN + named)
+                    _Answer(
+                        ref_id,
+                        ImpactState.UNDETERMINED,
+                        reason=_ABSENCE_UNPROVEN + named,
+                        gap=ImpactGap.TOOL,
+                    )
                 )
             else:
                 answers.append(_Answer(ref_id, ImpactState.NOT_IN_ECOSYSTEM))
@@ -2968,11 +2988,13 @@ class ExposureService:
         ]
         verdicts = [named[d.package_id].affects(Version(d.version)) for d, _ in held]
         evidence: DependencyEvidenceLevel | None = None
+        gap: ImpactGap | None = None
         if not held:
             if unprotected:
-                state, reason = (
+                state, reason, gap = (
                     ImpactState.UNDETERMINED,
                     _ABSENCE_UNPROVEN + ", ".join(sorted(str(e) for e in unprotected)),
+                    ImpactGap.TOOL,
                 )
             else:
                 state, reason = ImpactState.NOT_IMPORTED, None
@@ -2990,16 +3012,21 @@ class ExposureService:
                 for (d, _), in_range in zip(held, verdicts, strict=True)
             ]
             state, reason, evidence = max(outcomes, key=lambda o: _ROW_RANK[o[0]])
+            # a pin the read can't judge (an unusable verdict, an unorderable version) is
+            # decided by reading the code
+            if state is ImpactState.UNDETERMINED:
+                gap = ImpactGap.ANALYSIS
             unheld = _unproven(
                 unprotected, {Ecosystem(packages[d.package_id].ecosystem) for d, _ in held}
             )
             if state in _SAFE and unheld:
                 # the held pins are safe, but another of the advisory's ecosystems has no
                 # coverage rule: its absence is unproven, so the answer isn't safe either
-                state, reason, evidence = (
+                state, reason, evidence, gap = (
                     ImpactState.UNDETERMINED,
                     _ABSENCE_UNPROVEN + ", ".join(unheld),
                     None,
+                    ImpactGap.TOOL,
                 )
         return RefImpact(
             repository_ref_id=ref.id,
@@ -3008,6 +3035,7 @@ class ExposureService:
             sha=ref.sha,
             state=state,
             reason=reason,
+            gap=gap,
             evidence=evidence,
             dependencies=tuple(
                 AdvisoryDependency(
@@ -3051,7 +3079,7 @@ class ExposureService:
         if state is None:
             return (
                 ImpactState.UNDETERMINED,
-                f"{_RECORDED}{found.analysis.classification.value}",
+                f"recorded {found.analysis.classification.value}",
                 None,
             )
         return state, None, _recorded_evidence(found, state)
@@ -3721,37 +3749,11 @@ class _Answer:
     state: ImpactState
     row: RefImpact | None = None
     reason: str | None = None  # why a gap with no detail row can't be judged
+    gap: ImpactGap | None = None
 
     @classmethod
     def of(cls, row: RefImpact) -> _Answer:
-        return cls(row.repository_ref_id, row.state, row, row.reason)
-
-    @property
-    def gap(self) -> ImpactGap | None:
-        """What closes this answer's gap, from its row's reason when it has a row."""
-        return _gap(self.state, self.row.reason if self.row is not None else self.reason)
-
-
-def _gap(state: ImpactState, reason: str | None) -> ImpactGap | None:
-    """What closes a branch's gap, read off its state and the reason the read gave: a scan
-    for a missing, moved or older-probe SBOM; the repository for a manifest it must resolve;
-    an analysis for a recorded verdict the read can't use or a version it can't order; else
-    the tooling (no coverage rule, a document SBOM), which no order closes. A judged state
-    has no gap."""
-    if state in (ImpactState.STALE, ImpactState.NO_SBOM):
-        return ImpactGap.SCAN
-    if state is ImpactState.COVERAGE_UNKNOWN:
-        # an older probe's scan is refreshed by the next one; an SBOM given as a document is
-        # never replaced by a scan, so no order closes it
-        return ImpactGap.SCAN if reason == _UNCHECKED else ImpactGap.TOOL
-    if state is ImpactState.UNRESOLVED_MANIFEST:
-        return ImpactGap.REPOSITORY
-    if state is ImpactState.UNDETERMINED:
-        # a recorded verdict the read can't use, or a version it can't order, is decided by
-        # reading the code (a reachability verdict); a missing coverage rule is the tooling's
-        analysis = (reason or "").startswith(_RECORDED) or reason == _UNORDERABLE
-        return ImpactGap.ANALYSIS if analysis else ImpactGap.TOOL
-    return None
+        return cls(row.repository_ref_id, row.state, row, row.reason, row.gap)
 
 
 def _verdict(answers: Sequence[_Answer]) -> ImpactVerdict:
