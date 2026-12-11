@@ -297,7 +297,7 @@ def test_sweep_refuses_flags_of_the_other_pass(
     assert error in capsys.readouterr().err
 
 
-def test_sweep_orphans_reports_a_store_that_fails_to_open_without_its_cause(
+def test_sweep_orphans_reports_a_store_that_fails_to_open_by_its_reason_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def unreachable(self: Context, uow: object) -> OrphanedObjects:
@@ -314,7 +314,7 @@ def test_sweep_orphans_reports_a_store_that_fails_to_open_without_its_cause(
     assert raised.value.code == (
         "orphan sweep refused: S3ObjectStore: bucket 'artifacts' is not reachable"
     )
-    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+    assert isinstance(raised.value.__cause__, ConfigError)
     assert "backend detail" not in capsys.readouterr().err
 
 

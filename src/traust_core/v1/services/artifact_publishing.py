@@ -253,6 +253,11 @@ class ArtifactLane:
         with self._uow as uow:
             return uow.artifacts.names()
 
+    def named_among(self, names: Collection[str]) -> set[str]:
+        """Which of `names` some row names."""
+        with self._uow as uow:
+            return uow.artifacts.names_among(names)
+
     def catalog(self) -> UUID | None:
         """The catalog's fingerprint: its first artifact row."""
         with self._uow as uow:

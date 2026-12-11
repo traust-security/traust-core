@@ -7,6 +7,7 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import boto3
@@ -667,6 +668,35 @@ def test_a_store_bound_to_another_catalog_is_never_swept_or_rebound(
     with pytest.raises(ConfigError, match="not bound to this catalog"):
         orphans.sweep(apply=True)
     assert store.exists(orphan)
+
+
+@pytest.mark.parametrize("marker", [b'{"artifact_id": 1}', b"not json", b'{"other": "x"}'])
+def test_an_unreadable_binding_stops_the_pass_and_refuses_a_bind(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, marker: bytes
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    store.put(ObjectKey.parse("state/orphans/catalog.json"), marker)
+    seed.artifact(kind="verification", digest=_hex(2), uri="artifacts/verification/x.json")
+    orphans = _orphans(uow, store)
+
+    found = orphans.sweep(apply=False)
+    with pytest.raises(RepositoryError, match="binding is unreadable"):
+        orphans.bind()
+
+    assert (found.stopped, found.bound) == ("RepositoryError", False)
+
+
+def test_counting_orphans_never_takes_the_bytes_lock(
+    uow: SqlTraustUnitOfWork, seed: Seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = LocalObjectStore(tmp_path)
+    _aged(store, tmp_path, f"artifacts/verification/{_hex(1)}.json", OLD)
+    orphans = _bound(uow, seed, store)
+    monkeypatch.setattr(
+        orphans._rows, "bytes_exclusive", Mock(side_effect=AssertionError("lock taken"))
+    )
+
+    assert orphans.sweep(apply=False).orphaned == 1
 
 
 def test_an_empty_catalog_cannot_claim_a_store(uow: SqlTraustUnitOfWork, tmp_path: Path) -> None:

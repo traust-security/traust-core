@@ -173,7 +173,8 @@ def _sweep_orphans(config: Config, *, apply: bool, bind: bool) -> None:
             print(f"the store is bound to catalog {orphans.bind()}")
         found = orphans.sweep(apply=apply)
     except (ConfigError, RepositoryError, ValidationError) as e:
-        raise SystemExit(f"orphan sweep refused: {e}") from None
+        # a string SystemExit prints only its message; the cause stays for whoever catches it
+        raise SystemExit(f"orphan sweep refused: {e}") from e
     print(
         f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past "
         f"{ORPHAN_GRACE}, {found.deleted} deleted, {found.young} still inside it"

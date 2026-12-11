@@ -16,6 +16,7 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -315,7 +316,9 @@ class OrphanedObjects:
     ) -> None:
         if not batch:
             return
-        with self._rows.bytes_exclusive() as named:
+        # Counting deletes nothing, so it never holds writers back with the lock.
+        guard = self._rows.bytes_exclusive() if apply else nullcontext(self._rows.named_among)
+        with guard as named:
             # Under the lock no new row can be admitted: those committed since the pass read
             # every uri are seen here, and a writer that comes after finds its bytes gone.
             taken = named([name for key in batch for name in _names(key)])
@@ -343,7 +346,10 @@ class OrphanedObjects:
         except NotFoundError:
             return None
         try:
-            return UUID(json.loads(raw)["artifact_id"])
+            artifact_id = json.loads(raw)["artifact_id"]
+            if not isinstance(artifact_id, str):
+                raise TypeError("artifact_id is not a string")
+            return UUID(artifact_id)
         except (ValueError, KeyError, TypeError) as e:
             raise RepositoryError("the store's catalog binding is unreadable") from e
 
