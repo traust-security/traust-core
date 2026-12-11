@@ -450,8 +450,8 @@ class FindingIntake:
                 return tied[n]
 
             # the rows as a Core settling no ecosystem from a purl filed them (its ecosystem stated,
-            # or its advisory's one link, one stored in the audit's own instant included), read
-            # only for a row that falls back
+            # or its advisory's one link stored strictly before the audit), read only for a row
+            # that falls back
             unpurled: list[FindingCandidate] = []
 
             def without_purl(n: int) -> FindingCandidate:
@@ -464,10 +464,9 @@ class FindingIntake:
                         else c
                         for c in reported
                     ]
-                    # a link stored in the audit's own instant counts: a writer before the
-                    # clock barrier could resolve through it
-                    after = assessment.created_at + timedelta(microseconds=1)
-                    unpurled.extend(exposures.with_exposures(doc, bare, advisories, as_of=after))
+                    unpurled.extend(
+                        exposures.with_exposures(doc, bare, advisories, as_of=assessment.created_at)
+                    )
                 return unpurled[n]
 
             named: list[
@@ -475,11 +474,11 @@ class FindingIntake:
             ] = []
             for n, (plain, candidate) in enumerate(zip(reported, filed, strict=True)):
                 found: frozenset[UUID] | None = None
-                # a row its own identity names no finding for falls back, in order, to its
-                # exposure's legacy key as read strictly (the row's, whoever else names it),
-                # the exposure a link dated its own instant names (or that one's legacy key),
-                # then its path's legacy key, these two preferring a finding no other row
-                # names (`fallen`); never a row a pending review holds
+                # a row its own identity names no finding for falls back to its exposure's
+                # legacy key as read strictly (the row's, whoever else names it); else, in
+                # order, to the exposure only its purl settles or a link dated its own instant
+                # names, then its path's legacy key, as the report's coverage decides
+                # (`assigned`); never a row a pending review holds
                 strict: list[set[UUID]] = []  # an exposure's legacy key as the store held it
                 by_exposure: list[set[UUID]] = []
                 by_path: list[set[UUID]] = []
@@ -515,7 +514,8 @@ class FindingIntake:
                         f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
                 if not found and any(strict) and without_purl(n).exposure is None:
-                    # an exposure only a purl settles: a Core before it never filed the row so
+                    # an exposure only a purl settles: a Core before it may never have filed the
+                    # row so
                     by_exposure = strict + by_exposure
                     strict = []
                 named.append((found, strict, by_exposure + by_path, row))
@@ -524,26 +524,29 @@ class FindingIntake:
         # a row a pending rebaseline review holds binds nothing until its review settles,
         # never by a fallback; read only when a row needs one
         held_rows = self.held_rows(assessment) if self.held_rows is not None else set()
-        # else the first fallback naming a finding no other row names by its own identity;
-        # one another row names only when nothing else matches (two rows admitted to one
-        # finding, as a Core keying no distribution did)
+        # else each row falls back so that every finding the report admitted is some row's:
+        # a certain exposure (its links as the store held them) binds outright; rows with fewer
+        # candidates choose first, each taking the first of its fallbacks, in order, naming a
+        # finding no other row accounts for, and the first that names any when none is left
+        # (two rows admitted to one finding)
         owned = {f for found, _, _, _ in named for f in found}
-
-        def fallen(fallbacks: list[set[UUID]]) -> frozenset[UUID]:
-            free = next((f - owned for f in fallbacks if f - owned), None)
-            return frozenset(free if free is not None else next((f for f in fallbacks if f), ()))
-
-        def fallback(strict: list[set[UUID]], fallbacks: list[set[UUID]]) -> frozenset[UUID]:
-            # an exposure the store's links already named when the report was filed (its
-            # ecosystem stated or its advisory's one link) is the row's, whoever else names it;
-            # one only a purl settles, a tied link's or a path's is only preferred unowned
-            first = next((f for f in strict if f), None)
-            return frozenset(first) if first is not None else fallen(fallbacks)
-
-        return [
-            found or (frozenset() if row in held_rows else fallback(strict, fallbacks))
-            for found, strict, fallbacks, row in named
-        ]
+        chosen: dict[int, frozenset[UUID]] = {}
+        open_rows: list[tuple[int, list[set[UUID]]]] = []
+        for n, (found, strict, fallbacks, row) in enumerate(named):
+            if found or row in held_rows:
+                continue
+            certain = next((f for f in strict if f), None)
+            if certain is not None:
+                chosen[n] = frozenset(certain)
+            elif any(fallbacks):
+                open_rows.append((n, fallbacks))
+        needed = set(admitted) - owned - {f for c in chosen.values() for f in c}
+        for n, fallbacks in sorted(open_rows, key=lambda r: len(set().union(*r[1]))):
+            free = next((f & needed for f in fallbacks if f & needed), None)
+            pick = free if free is not None else next(f for f in fallbacks if f)
+            chosen[n] = frozenset(pick)
+            needed -= pick
+        return [found or chosen.get(n, frozenset()) for n, (found, _, _, _) in enumerate(named)]
 
     def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
         """The candidate's identity under one URL, and for a distro package as keyed before its
