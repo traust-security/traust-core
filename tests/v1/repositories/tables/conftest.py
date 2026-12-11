@@ -43,6 +43,7 @@ from traust_core.v1.models.findings import (
     LocationHash,
     Occurrence,
     ReviewItem,
+    ReviewItemRow,
 )
 from traust_core.v1.models.inventory import (
     Component,
@@ -415,6 +416,17 @@ class Seed:
 
     def review_item(self, finding: Finding | None = None, **kw: Any) -> ReviewItem:
         return self._add("review_item", self.new_review_item(finding, **kw))
+
+    def new_review_item_row(self, item: ReviewItem | None = None, **kw: Any) -> ReviewItemRow:
+        values = {
+            "review_item_id": saved_id(item or self.review_item()),
+            "artifact_id": saved_id(self.artifact()),
+            "ordinal": self._next(),
+        }
+        return ReviewItemRow(**{**values, **kw})
+
+    def review_item_row(self, item: ReviewItem | None = None, **kw: Any) -> ReviewItemRow:
+        return self._add("review_item_row", self.new_review_item_row(item, **kw))
 
     # 4 · Operations
     def new_run_batch(self, **kw: Any) -> RunBatch:

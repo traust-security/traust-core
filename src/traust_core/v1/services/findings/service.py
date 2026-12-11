@@ -31,8 +31,6 @@ from traust_core.v1.models.artifacts import (
     VulnFindingsArtifact,
 )
 from traust_core.v1.models.assessment import (
-    REBASELINED_KINDS,
-    RECORDED_SCHEMAS,
     REPORTED_FINDINGS,
     Assessment,
     AssessmentKind,
@@ -70,6 +68,7 @@ from traust_core.v1.models.findings import (
     OccurrenceClaim,
     OccurrenceClaimReport,
     ReviewItem,
+    ReviewItemRow,
     SortDirection,
     SurfaceCoverage,
     VerifiedFixMtta,
@@ -81,6 +80,7 @@ from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import FingerprintInput
 from traust_core.v1.models.inventory import default_line, ref_line
 from traust_core.v1.models.vocabulary import (
+    AliasMatchedBy,
     DecisionReason,
     DispositionResolution,
     ReviewItemStatus,
@@ -107,7 +107,7 @@ from traust_core.v1.services.findings.claims import FindingClaims, retained_clai
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import hold_links, with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
-from traust_core.v1.services.findings.identity import MoveKey, moved, primary_cwe
+from traust_core.v1.services.findings.identity import primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
     CWE_IDENTIFIER,
@@ -602,82 +602,82 @@ class FindingService:
             uow.commit()
         return IntakeResult(findings=findings, created=tuple(dict.fromkeys(created)))
 
-    def _held_rows(self, assessment: Assessment) -> set[MoveKey]:
-        """The rows of an assessment a pending rebaseline review holds (`move_key`: label and
-        identity), as settling would read them (`_held`, over that one audit's document): only
-        a review opened at or before the audit can hold its rows."""
-        assert assessment.created_at is not None and assessment.id is not None
-        repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
+    def hold_rows(self, artifact_id: UUID, held: Sequence[tuple[UUID, int]]) -> None:
+        """In the caller's transaction, record each report row a re-audit holds (its review,
+        its position in the report artifact's `findings`; contracts `review_item_row`): a row
+        is held exactly when one is recorded."""
         with self._uow as uow:
-            ids = [f.id for f in uow.findings.list_for_repository(repository_id) if f.id]
-            pending = [
-                i
-                for i in uow.review_items.pending_for_findings(ids)
-                if i.reason == REBASELINE_MAPPING
-                and i.created_at is not None
-                and i.created_at <= assessment.created_at
-            ]
-        if not pending:
-            return set()
-        previous = self.all(FindingFilter(repository_id=repository_id))  # folded once
-        return {
-            moved(move) for item in pending for _, _, move in self._held(item, assessment, previous)
-        }
+            for review_item_id, ordinal in held:
+                uow.review_item_rows.hold(
+                    ReviewItemRow(
+                        review_item_id=review_item_id, artifact_id=artifact_id, ordinal=ordinal
+                    )
+                )
 
-    def _held(
-        self,
-        item: ReviewItem,
-        only: Assessment | None = None,
-        previous: Sequence[FindingView] | None = None,
-    ) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
-        """Every row still held under this review, oldest audit first, in row order, with the
-        move it proposes. Holding opens the review before it records its audit, so only audits
-        recorded since the review opened can hold under it; an audit that already reports the
-        finding holds nothing. A row is identified as it was held: by the store as of its audit,
-        never by links a feed added since (`with_exposures(as_of=...)`)."""
-        repository_id = self.intake.get(item.finding_id).repository_id
-        assert item.created_at is not None
+    def _held_rows(self, assessment: Assessment) -> set[int]:
+        """The rows of an assessment held for a rebaseline review still pending (their positions
+        in its report's `findings`): a row is held exactly when its hold is recorded, never one
+        an older Core admitted while a review was open."""
+        assert assessment.id is not None
+        artifacts = [a.id for a in self._log.list_artifacts(assessment.id) if a.id]
         with self._uow as uow:
+            holds = uow.review_item_rows.list_for_artifacts(artifacts) if artifacts else []
+            pending = {
+                r
+                for r in {h.review_item_id for h in holds}
+                if uow.review_items.get(r).status == ReviewItemStatus.PENDING
+            }
+        return {h.ordinal for h in holds if h.review_item_id in pending}
+
+    def _held(self, item: ReviewItem) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
+        """Every row held under this review (its recorded holds), oldest audit first, in row
+        order, with the move it proposes: the row's own identity, read by the store as of its
+        audit (`with_exposures(as_of=...)`), never by links a feed added since. An audit that
+        already reports the finding holds nothing, and a row its audit admitted since (settled:
+        its identity names a finding there) is held no more."""
+        repository_id = self.intake.get(item.finding_id).repository_id
+        assert item.id is not None
+        with self._uow as uow:
+            holds = uow.review_item_rows.list_for_review(item.id)
             reported = {o.assessment_id for o in uow.occurrences.list_for_finding(item.finding_id)}
-        refs = [r.id for r in self._inventory.list_refs(repository_id) if r.id]
-        # `only`: the one audit a read asks about (`_held_rows`), never every audit's documents
-        listed = [only] if only is not None else self._log.list_of(None, refs)
-        audits = [
-            a
-            for a in listed
-            if a.kind in REBASELINED_KINDS
-            and a.created_at is not None
-            and a.created_at >= item.created_at
-            and a.id not in reported
-        ]
-        if not audits:
-            return []
-        schemas = {RECORDED_SCHEMAS[AssessmentKind(a.kind)] for a in audits}
-        if previous is None:
-            previous = self.all(FindingFilter(repository_id=repository_id))
+        ordinals: dict[UUID, set[int]] = {}
+        for hold in holds:
+            ordinals.setdefault(hold.artifact_id, set()).add(hold.ordinal)
+        documents = []
+        for artifact in self._log.list_artifacts_by_ids(list(ordinals)):
+            assert artifact.id is not None
+            assessment = self._log.get(artifact.assessment_id)
+            if assessment.id not in reported:
+                documents.append((assessment, artifact))
         held: list[tuple[UUID, FindingCandidate, IdentityMove]] = []
-        for assessment, artifact in sorted(
-            self._log.documents(audits, schemas),
-            # assessment order, as the moves are read back (contracts 0013: created_at, id)
-            key=lambda pair: (pair[0].created_at, pair[0].id),
-        ):
-            assert assessment.id is not None
+        # assessment order, as the moves are read back (contracts 0013: created_at, id)
+        for assessment, artifact in sorted(documents, key=lambda d: (d[0].created_at, d[0].id)):
+            assert assessment.id is not None and artifact.id is not None
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
             stated = REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id)
-            # as the row was held: the store as of its audit (links added since never count)
             candidates = with_exposures(doc, stated, self._advisories, as_of=assessment.created_at)
-            proposed = {
-                moved(m): m
-                for m in self.intake.moves(previous, candidates)
-                if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
-            }
-            # the exact row a move is for: rows sharing a label are each their own
             keys = self.intake.identities(candidates)
-            held += [
-                (assessment.id, c, proposed[k])
-                for c, k in zip(candidates, keys, strict=True)
-                if k in proposed
-            ]
+            with self._uow as uow:  # what its audit already admitted (a settled row)
+                admitted = {
+                    (f.fingerprint_algo, f.fingerprint)
+                    for f in uow.findings.list_by_ids(
+                        [o.finding_id for o in uow.occurrences.list_for_assessment(assessment.id)]
+                    )
+                }
+            for n in sorted(ordinals[artifact.id]):
+                candidate, (_, algo, fingerprint) = candidates[n], keys[n]
+                if (algo, fingerprint) in admitted:
+                    continue  # settled already: its identity names a finding its audit admitted
+                exposure = candidate.exposure
+                move = IdentityMove(
+                    finding_id=item.finding_id,
+                    label=candidate.label,
+                    fingerprint_algo=algo,
+                    fingerprint=fingerprint,
+                    matched_by=AliasMatchedBy("path_set"),
+                    advisory_id=exposure.advisory_id if exposure is not None else None,
+                )
+                held.append((assessment.id, candidate, move))
         return held
 
     def moves(

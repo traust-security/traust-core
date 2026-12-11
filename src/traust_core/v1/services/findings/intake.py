@@ -121,7 +121,9 @@ class FindingIntake:
         self._inventory = Inventory(uow)
         self._log = AssessmentLog(uow)
         # the rows of an assessment a pending rebaseline review holds (FindingService sets it)
-        self.held_rows: Callable[[Assessment], set[MoveKey]] | None = None
+        # the positions of an assessment's report rows held for a pending rebaseline review
+        # (their recorded holds; FindingService sets it)
+        self.held_rows: Callable[[Assessment], set[int]] | None = None
         self._identity = identity
         self._taxonomy = taxonomy
         self._objects = objects
@@ -533,8 +535,8 @@ class FindingIntake:
         owned = {f for found, _, _, _ in named for f in found}
         chosen: dict[int, frozenset[UUID]] = {}
         open_rows: dict[int, list[set[UUID]]] = {}
-        for n, (found, strict, fallbacks, row) in enumerate(named):
-            if found or row in held_rows:
+        for n, (found, strict, fallbacks, _) in enumerate(named):
+            if found or n in held_rows:
                 continue
             certain = next((f for f in strict if f), None)
             if certain is not None:

@@ -1475,3 +1475,42 @@ def test_an_old_audit_keeps_its_canonical_row_on_the_exposure_when_it_comes_firs
     assert set(rows) == set(admitted)  # every admitted finding is some row's
     assert rows[0] not in paths  # the kept id's row, first, keeps the exposure
     assert rows[1] in paths and rows[2] in paths  # each path row its own path finding
+
+
+def test_a_row_an_older_core_admitted_during_a_pending_review_is_never_held(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-audit holds a path finding's move for its review (its hold recorded). While the
+    review is pending, a Core that recorded no holds admits a report whose distro row and bare
+    sibling at the re-audit's paths are one finding. The distro row has no hold record, so it
+    is never read as held: it binds the finding it was admitted to, as its sibling does."""
+    from tests.v1.services.test_report_row_bindings import _review_of, _rows
+    from traust_core.v1.services.findings import intake
+    from traust_core.v1.services.findings.service import FindingService
+
+    one = "usr/lib/libexample.so"
+    both = [{"path": one}, {"path": "usr/lib64/libexample.so"}]
+    (found,) = _filed(context, ref, _distro("R-0", one))
+    held = record(
+        context, report(_distro("R-0", one) | {"locations": both}), ref, AssessmentKind.CONTAINER
+    )
+    item = _review_of(context, found.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        [hold] = uow.review_item_rows.list_for_review(item)
+        report_artifacts = {a.id for a in uow.artifacts.list_for_assessment(held.id)}
+    assert hold.ordinal == 0 and hold.artifact_id in report_artifacts  # recorded as held
+    stated = _distro("R-A", one, purl="pkg:rpm/vendor-a/example-lib") | {"locations": both}
+    sibling = _distro("R-B", one) | {"locations": both, "title": "no package URL"}
+    with monkeypatch.context() as older:  # a Core keying no distribution and holding nothing
+        older.setattr(intake, "_path_distribution", lambda candidate: None)
+        older.setattr(FindingService, "hold_moves", lambda self, repository_id, c: [])
+        admitted = record(context, report(stated, sibling), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        (shared,) = {o.finding_id for o in uow.occurrences.list_for_assessment(admitted.id)}
+        assert (
+            uow.review_item_rows.list_for_artifacts(
+                [a.id for a in uow.artifacts.list_for_assessment(admitted.id)]
+            )
+            == []
+        )
+    assert _rows(context, admitted) == [shared, shared]

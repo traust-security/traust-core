@@ -51,6 +51,11 @@ from traust_core.v1.repositories.traust.findings.review_item import (
     ReviewItemRepository,
     SqlReviewItemRepository,
 )
+from traust_core.v1.repositories.traust.findings.review_item_row import (
+    REVIEW_ITEM_ROW,
+    ReviewItemRowRepository,
+    SqlReviewItemRowRepository,
+)
 from traust_core.v1.repositories.unit_of_work import UnitOfWork
 
 if TYPE_CHECKING:
@@ -66,6 +71,7 @@ TABLES = (
     DECISION_APPROVER,
     DECISION_DIVERGENCE,
     REVIEW_ITEM,
+    REVIEW_ITEM_ROW,
     LOCATION_HASH,
 )
 
@@ -83,6 +89,7 @@ class FindingsUnitOfWork(UnitOfWork, Protocol):
     decision_approvers: DecisionApproverRepository
     decision_divergences: DecisionDivergenceRepository
     review_items: ReviewItemRepository
+    review_item_rows: ReviewItemRowRepository
     location_hashes: LocationHashRepository
 
 
@@ -99,6 +106,7 @@ __all__ = [
     "FindingsUnitOfWork",
     "LocationHashRepository",
     "ReviewItemRepository",
+    "ReviewItemRowRepository",
     "SqlCweRepository",
     "SqlDecisionApproverRepository",
     "SqlDecisionDivergenceRepository",
@@ -109,4 +117,5 @@ __all__ = [
     "SqlFindingRepository",
     "SqlLocationHashRepository",
     "SqlReviewItemRepository",
+    "SqlReviewItemRowRepository",
 ]

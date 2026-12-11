@@ -307,9 +307,15 @@ def lift_append_only_guards(connection: Any, *tables: str) -> None:
             connection.exec_driver_sql(f"ALTER TABLE traust.{table} DISABLE TRIGGER USER")
 
 
+def drop_since_review_item_row(connection: Any) -> None:
+    """A SQLite store back to its shape before contracts 0014 (the review item's held rows)."""
+    connection.exec_driver_sql("DROP TABLE review_item_row")  # its guards go with it
+
+
 def drop_since_rebaseline_move(connection: Any) -> None:
-    """A SQLite store back to its shape before contracts 0013 (the rebaseline move): its
-    decision guards go first, then the move columns, and 0007's guard comes back."""
+    """A SQLite store back to its shape before contracts 0013 (the rebaseline move): 0014's
+    held rows first, then its decision guards, the move columns, and 0007's guard comes back."""
+    drop_since_review_item_row(connection)
     for statement in (
         "DROP TRIGGER decision_reject_replace",
         "DROP TRIGGER decision_reject_rowid_replace",

@@ -573,3 +573,23 @@ def test_a_store_without_0013s_move_audit_column_is_refused(backend: str, tmp_pa
             conn.exec_driver_sql(f"ALTER TABLE {table} RENAME COLUMN move_assessment_id TO audit")
         with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
             data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_carrying_0014s_table_without_one_of_its_guards_is_refused(
+    backend: str, tmp_path: Path
+) -> None:
+    # 0014 is proved by its table and every guard it adds; with the table there it can't run
+    # again, so a store missing one guard is refused, never stamped nor replayed
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        with engine.begin() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("DROP TRIGGER review_item_row_reject_delete")
+            else:
+                conn.exec_driver_sql(
+                    "DROP TRIGGER review_item_row_reject_truncate ON traust.review_item_row"
+                )
+        with pytest.raises(StoreRefused, match="carries part of 0014_review_item_row"):
+            data_migrations.plan_channel(engine)

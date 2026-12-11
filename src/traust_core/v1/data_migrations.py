@@ -541,6 +541,22 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
             ),
         ),
     ),
+    (
+        "0014_review_item_row",
+        _every(
+            _column("review_item_row", "ordinal"),
+            _triggers(
+                [
+                    ("review_item_row", "review_item_row_reject_mutation"),
+                    ("review_item_row", "review_item_row_reject_truncate"),
+                ],
+                [
+                    ("review_item_row", f"review_item_row_reject_{guard}")
+                    for guard in ("conflict", "replace", "update", "delete")
+                ],
+            ),
+        ),
+    ),
 )
 
 

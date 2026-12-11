@@ -846,19 +846,27 @@ class AssessmentService:
             hold_links(uow, self._advisories)
             candidates = with_exposures(doc, candidates, self._advisories)
             self._intake.check(repository_id, candidates)
+            holds: list[tuple[UUID, int]] = []
             if hold_moves and replayed is None:
                 # Before the audit row: its review then predates it, which is how settling
                 # finds the audits it holds (`FindingService._held`).
                 assert self._findings is not None
                 reviews = {
-                    moved(m) for m, _ in self._findings.hold_moves(repository_id, candidates)
+                    moved(m): item
+                    for m, item in self._findings.hold_moves(repository_id, candidates)
                 }
                 if reviews:  # the exact rows held: another row sharing a label is still admitted
                     keys = self._intake.identities(candidates)
+                    holds = [(reviews[k], n) for n, k in enumerate(keys) if k in reviews]
                     candidates = [
                         c for c, k in zip(candidates, keys, strict=True) if k not in reviews
                     ]
             recorded, report = replayed or self._write(doc, assessment, artifact)
+            if holds:
+                # each held row's hold, in this recording's transaction (contracts
+                # `review_item_row`): a row is held exactly when one is recorded
+                assert self._findings is not None and report.id is not None
+                self._findings.hold_rows(report.id, holds)
             assert recorded.id is not None and recorded.created_at is not None
             linked_since = self._advisories is not None and self._advisories.any_since(
                 recorded.created_at

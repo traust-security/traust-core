@@ -812,6 +812,16 @@ class Location(AppendOnly):
     symbol: str | None = None
 
 
+class ReviewItemRow(AppendOnly):
+    """A report row a re-audit held for its finding's `rebaseline_mapping` review (contracts
+    `review_item_row`): the report artifact and the row's position in its `findings`, written
+    in the transaction that holds it. A row is held exactly when one is recorded."""
+
+    review_item_id: UUID
+    artifact_id: UUID
+    ordinal: int = Field(ge=0)
+
+
 class LocationHash(AppendOnly):
     location_id: UUID
     algorithm: str

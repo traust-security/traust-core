@@ -519,9 +519,12 @@ instant, whose order a tie can't tell, or the path's legacy key) the report's co
 rows are matched to the findings no row accounts for, as many as can be (each row takes a free
 candidate first, else an augmenting path searched breadth-first; a row with fewer such
 candidates, then one whose first candidate is such a finding, first), and a row left over takes
-its first candidate naming any. No fallback ever binds a row a
-pending rebaseline review holds (as settling reads it), so a held row never
-borrows its sibling's. The child, else the base. `advisory` and
+its first candidate naming any. No fallback ever binds a held row, so a held
+row never borrows its sibling's. A row is held exactly when its hold is recorded (contracts
+`0014` `review_item_row`: the review, the report artifact and the row's position in its
+`findings`), written in the transaction that holds it, and while its review is pending; a row
+an older Core admitted while a review was open has no record and is never read as held.
+Settling reads the held rows from those records. The child, else the base. `advisory` and
 `advisory_package` are append-only (contracts `0012`), and feed link writes and recordings take
 one transaction-scoped lock on PostgreSQL (`AdvisoryRepository.lock_links`); on SQLite a
 recording takes write intent before it reads. Either waits (a bounded time, else it is refused
