@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -49,6 +50,10 @@ class AdvisoryRepository(RecordRepository[Advisory], Protocol):
         millisecond-grained, and either may be set back."""
         ...
 
+    def any_link_since(self, at: datetime) -> bool:
+        """Whether any advisory or link is dated at or after `at`."""
+        ...
+
 
 class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
     spec = ADVISORY
@@ -91,6 +96,19 @@ class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
             "UNION ALL SELECT max(created_at) FROM advisory_package)"
         )
         return _clock_past(self, newest)
+
+    def any_link_since(self, at: datetime) -> bool:
+        from traust_core.v1.repositories.tables import TableFactory
+        from traust_core.v1.repositories.traust.dependencies.advisory_package import (
+            ADVISORY_PACKAGE,
+        )
+
+        links = TableFactory.for_bind(self._connection).table(ADVISORY_PACKAGE)
+        for table in (self.table, links):
+            stmt = sa.select(sa.literal(1)).where(table.c.created_at >= at).limit(1)
+            if self._execute("link since", stmt).first() is not None:
+                return True
+        return False
 
 
 def _clock_past(repository: SqlTableRepository[Any], newest: str) -> bool:

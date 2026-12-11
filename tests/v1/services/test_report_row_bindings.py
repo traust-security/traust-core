@@ -1353,3 +1353,28 @@ def test_a_clock_set_back_past_a_move_after_the_check_refuses_the_recording(
     again = web | {"title": "reported at its new identity"}
     with pytest.raises(ConflictError, match="clock is behind"):
         record(context, report(again), ref, container)
+
+
+def test_a_clock_set_back_past_a_link_after_the_check_refuses_the_recording(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recording checked the clock, then it was set back past a link: the audit would be
+    dated before a link it read, which a read as of the audit wouldn't see, so the recording
+    is refused, to retry, and stores nothing."""
+    from datetime import UTC, datetime, timedelta
+
+    from traust_core.v1.errors import ConflictError
+    from traust_core.v1.services import assessment as recording
+
+    advisory_id = _store_advisory(context, ADVISORY)
+    with SqlTraustUnitOfWork(context.database) as uow:  # the link, ahead of the clock now
+        table = uow.advisories.table
+        later = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.insert().values(identifier=ALIAS, alias_of_id=advisory_id, created_at=later)
+        )
+        uow.commit()
+    # the check passed before the clock went back
+    monkeypatch.setattr(recording, "hold_links", lambda uow: uow.advisories.lock_links())
+    with pytest.raises(ConflictError, match="behind an advisory link"):
+        record(context, report(_widget("A-1", "package.json", advisory=ALIAS)), ref, CODE)

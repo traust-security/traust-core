@@ -857,7 +857,14 @@ class AssessmentService:
                         c for c, k in zip(candidates, keys, strict=True) if k not in reviews
                     ]
             recorded, report = replayed or self._write(doc, assessment, artifact)
-            assert recorded.id is not None
+            assert recorded.id is not None and recorded.created_at is not None
+            if replayed is None and uow.advisories.any_link_since(recorded.created_at):
+                # the clock went back after the check: a link this recording read would be
+                # dated at or after its audit, so a read as of the audit wouldn't see it
+                raise ConflictError(
+                    f"assessment {recorded.id}: the database clock is behind an advisory link "
+                    "this recording read; retry once it has passed it"
+                )
             taken = self._intake.accept(recorded.id, candidates)
             uow.commit()
         return recorded, report, taken

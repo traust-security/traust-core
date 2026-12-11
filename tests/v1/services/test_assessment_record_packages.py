@@ -1165,3 +1165,43 @@ def test_a_report_from_before_distributions_prefers_its_exposure_over_a_path_sib
     (claimed,) = _filed(context, ref, stated | {"title": "claimed by vendor-a"})
     assert claimed.id == by_algo["exposure-v1"] and claimed.distribution == "vendor-a"
     assert _rows(context, first) == [by_algo["exposure-v1"], by_algo["v3"]]
+
+
+def test_a_report_from_before_0013_prefers_a_tied_exposure_over_a_path_sibling(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-upgrade audit saw an advisory alias dated its own instant and admitted a distro row
+    as that advisory's bare exposure, beside a code finding at the same path and weakness. Read
+    back, the distro row names its exposure (the tied link's, an exposure before a path)."""
+    from tests.v1.conftest import lift_append_only_guards
+    from tests.v1.services.test_report_row_bindings import _rows
+    from traust_core.v1.services.findings import exposures, intake
+
+    advisory_id = _store_advisory(context, ADVISORY, "GHSA-2099-wdgt-0101")
+    _link_packages(context, advisory_id, ("rpm", "example-lib"))
+    path = "usr/lib/libexample.so"
+    stated = _distro(
+        "R-A", path, purl="pkg:rpm/vendor-a/example-lib@1.0-1", advisory="GHSA-2099-wdgt-0101"
+    )
+    code = finding("C-1", path, cwes=["CWE-1395"])
+    with monkeypatch.context() as before:  # the Core before keyed no distribution
+        before.setattr(intake, "_path_distribution", lambda candidate: None)
+        before.setattr(exposures, "stated_distribution", lambda candidate, ecosystem: None)
+        first = record(context, report(stated, code), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        by_algo = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(first.id)
+        }
+        audit_at = uow.assessments.get(first.id).created_at
+        lift_append_only_guards(uow.connection, "advisory")  # the alias, dated its instant
+        table = uow.advisories.table
+        uow.connection.execute(
+            table.update()
+            .where(table.c.identifier == "GHSA-2099-wdgt-0101")
+            .values(created_at=audit_at)
+        )
+        upgraded_to_0013_since_now(uow.connection)
+        uow.commit()
+    assert set(by_algo) == {"exposure-v1", "v3"}
+    assert _rows(context, first) == [by_algo["exposure-v1"], by_algo["v3"]]

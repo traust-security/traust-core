@@ -454,7 +454,11 @@ class FindingIntake:
             named: list[tuple[frozenset[UUID], set[UUID]]] = []
             for n, (plain, candidate) in enumerate(zip(reported, filed, strict=True)):
                 found: frozenset[UUID] | None = None
-                legacy: set[UUID] = set()
+                # a report from before 0013 falls back, in order, to its exposure's legacy key
+                # (as read strictly), the exposure a link dated its own instant names (or that
+                # one's legacy key), then its path's legacy key: an exposure before a path
+                by_exposure: list[set[UUID]] = []
+                by_path: list[set[UUID]] = []
                 refused: ValidationError | None = None
                 tries = [candidate] if candidate is not plain else []
                 tries.append(plain)
@@ -464,7 +468,7 @@ class FindingIntake:
                     except ValidationError as error:
                         refused = error
                         continue
-                    legacy = legacy or older  # the exposure's, before the path's
+                    (by_path if tried.exposure is None else by_exposure).append(older)
                     if bound or found is None:
                         found = bound
                     if bound:
@@ -474,7 +478,9 @@ class FindingIntake:
                     if tie != candidate and tie != plain:
                         try:
                             bound, older = admitted_by(tie)
-                            legacy = legacy or (set(bound) | older)  # a fallback too
+                            (by_path if tie.exposure is None else by_exposure).append(
+                                set(bound) or older
+                            )
                             found = found if found is not None else frozenset()
                         except ValidationError as error:
                             refused = error
@@ -482,7 +488,7 @@ class FindingIntake:
                     raise UnboundRowError(
                         f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
-                named.append((found, legacy))
+                named.append((found, next((f for f in by_exposure + by_path if f), set())))
         return [found or (frozenset(legacy) if earlier else frozenset()) for found, legacy in named]
 
     def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
