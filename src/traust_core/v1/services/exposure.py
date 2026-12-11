@@ -157,6 +157,10 @@ from traust_core.v1.models.operations import (
     FeedSnapshot,
     OrderRequest,
     PreflightRequest,
+    RepositoryPlan,
+    ResolveAction,
+    ResolvePlan,
+    ResolveReason,
     RunBatch,
     WorkerId,
 )
@@ -281,14 +285,13 @@ _IMPACT_RANK = {
     ImpactClassification.NOT_IMPORTED: 0,
 }
 MAX_FIX_COMMITS = 4  # backports repeat the same change; more commits only add API calls
-IMPACT_FILL = "impact_fill"
-# The security pack's priorities for the fill's assets (traust/packs/security/assets.yaml):
-# a person's ask keeps the pack's own ranking.
-FILL_ASSETS = ((AssetName("repo_state"), 20), (AssetName("manifest_sbom"), 25))
-IMPACT_ANALYZE = "impact_analyze"
-# the deterministic evidence asset: one order per repository; its work asks core which
-# advisories each tracked head still needs a verdict for (orders carry no advisory)
-ANALYZE_ASSETS = ((AssetName("impact_evidence"), 30),)
+IMPACT_RESOLVE = "impact_resolve"
+# The security pack's priorities (traust/packs/security/assets.yaml); a person's ask keeps
+# them. impact_evidence orders carry no advisory: core says what each head needs.
+_RESOLVE_ASSETS = {
+    ResolveAction.SCAN: ((AssetName("repo_state"), 20), (AssetName("manifest_sbom"), 25)),
+    ResolveAction.ANALYSIS: ((AssetName("impact_evidence"), 30),),
+}
 REACHED_THROUGH = "reached through a base image or an internal library; not listed itself"
 SURFACE = "{} surface: manifest-level, no reachability"
 UNRESOLVED = "not in the SBOM, but these manifests could not be resolved: {}"
@@ -2818,56 +2821,53 @@ class ExposureService:
             raise NotFoundError(f"advisory {advisory}: its source doesn't know it")
         return record
 
-    def fill(
+    def resolve(
         self,
         advisory: AdvisoryIdentifier | UUID,
         principal: Principal,
-        repository_id: UUID | None = None,
-    ) -> RunBatch | None:
-        """Queue what completes this advisory's answer: `repo_state` then `manifest_sbom`, one
-        order pair per repository with a tracked line lacking an SBOM, in one batch a poll can
-        watch (an order's work walks every tracked line of its repository). `repository_id`
-        limits the orders to one repository: a per-repo request stays per-repo. A fill already
-        running returns its batch, queueing only what it lacks; nothing to fill — or nothing
-        this caller may fill — returns None, learning no batch."""
+        repository_ids: Collection[UUID] | None = None,
+    ) -> ResolvePlan:
+        """Queue what closes this advisory's gaps, core picking per repository: a scan when one
+        is due, else the analysis when evidence is due, else nothing (the plan says why).
+        Without `repository_ids`, every repository in the answer with a gap or evidence due;
+        ids outside the answer are ignored. Orders join the advisory's running batch, else a
+        new one, started on the first order to submit; work already open anywhere is not
+        queued again."""
         record = self._impact_record(advisory)
         assert record.advisory_id is not None
-        if not record.affected:  # nothing modelled: no answer to complete
-            return None
         ops = self._require_ops()
-        tracked = self._require_portfolio().tracked_refs()
-        due = self.manifest_scan_due(tracked)
-        gap_repos = {r.repository_id for r in tracked if r.id in due}
-        if repository_id is not None:
-            gap_repos = gap_repos & {repository_id}
-        return self._queue(IMPACT_FILL, FILL_ASSETS, record, gap_repos, principal, ops)
+        answer = self.impact(record.advisory_id, repository_ids=repository_ids)
+        groups = [
+            g
+            for g in answer.repositories
+            if repository_ids is not None
+            or any(b.gap or _deepens(b.state, b.evidence, b.gap) for b in g.branches)
+        ]
+        plans = self._plans(groups)
+        return ResolvePlan(batch=self._queue(record, plans, principal, ops), repositories=plans)
 
-    def analyze(
-        self,
-        advisory: AdvisoryIdentifier | UUID,
-        principal: Principal,
-        repository_id: UUID | None = None,
-    ) -> RunBatch | None:
-        """Queue the analysis that can close this advisory's analysis gaps: one
-        `impact_evidence` order per repository holding a branch whose gap is an analysis (a
-        recorded verdict the read can't use), in one batch a poll can watch. Same shape as the
-        fill: `repository_id` keeps a per-repo request per-repo, a running batch is returned,
-        and nothing to analyze — or nothing this caller may analyze — returns None."""
-        record = self._impact_record(advisory)
-        assert record.advisory_id is not None
-        if not record.affected:
-            return None
-        ops = self._require_ops()
-        answer = self.impact(record.advisory_id)
-        gap_repos = {
-            branch.repository_id
-            for group in answer.repositories
-            for branch in group.branches
-            if branch.gap is ImpactGap.ANALYSIS
-        }
-        if repository_id is not None:
-            gap_repos = gap_repos & {repository_id}
-        return self._queue(IMPACT_ANALYZE, ANALYZE_ASSETS, record, gap_repos, principal, ops)
+    def _plans(self, groups: Sequence[RepositoryImpactGroup]) -> tuple[RepositoryPlan, ...]:
+        wanted = {g.repository_id for g in groups}
+        tracked = [r for r in self._require_portfolio().tracked_refs() if r.repository_id in wanted]
+        due = self.manifest_scan_due(tracked)
+        scan_due = {r.repository_id for r in tracked if r.id in due}
+        plans = []
+        for group in groups:
+            gaps = {b.gap for b in group.branches}
+            if group.repository_id in scan_due:
+                action, reason = ResolveAction.SCAN, ResolveReason.SCAN_DUE
+            elif any(_deepens(b.state, b.evidence, b.gap) for b in group.branches):
+                action, reason = ResolveAction.ANALYSIS, ResolveReason.EVIDENCE_DUE
+            elif ImpactGap.TOOL in gaps:
+                action, reason = ResolveAction.NONE, ResolveReason.TOOL_GAP
+            elif ImpactGap.REPOSITORY in gaps:
+                action, reason = ResolveAction.NONE, ResolveReason.REPOSITORY_GAP
+            else:
+                action, reason = ResolveAction.NONE, ResolveReason.UP_TO_DATE
+            plans.append(
+                RepositoryPlan(repository_id=group.repository_id, action=action, reason=reason)
+            )
+        return tuple(plans)
 
     def evidence_due(self, repository_ref_id: UUID) -> tuple[AdvisoryIdentifier, ...]:
         """The advisories this commit still needs an analysis verdict for — what the
@@ -2895,32 +2895,26 @@ class ExposureService:
             if not ecosystems:
                 continue
             answers, _ = self._answers(record, ecosystems, [ref])
-            if any(
-                (a.state is ImpactState.LIKELY_AFFECTED and a.row is not None
-                 and a.row.evidence in (None, DependencyEvidenceLevel.MANIFEST))
-                or a.gap is ImpactGap.ANALYSIS
-                for a in answers
-            ):  # fmt: skip
+            if any(_deepens(a.state, a.row and a.row.evidence, a.gap) for a in answers):
                 due.append(record.identifier)
         return tuple(due)
 
     def _queue(
         self,
-        kind: str,
-        assets: Sequence[tuple[AssetName, int]],
         record: AdvisoryRecord,
-        repositories: Collection[UUID],
+        plans: Sequence[RepositoryPlan],
         principal: Principal,
         ops: OpsService,
     ) -> RunBatch | None:
-        if not repositories:
-            return None
+        work = {
+            p.repository_id: _RESOLVE_ASSETS[p.action] for p in plans if p.action in _RESOLVE_ASSETS
+        }
         # Who may ask, per repository, before anything is written: a repository this caller
         # may not take is dropped (a machine's grant is repository-scoped), and a caller
         # denied everywhere learns no batch and leaves none behind.
         allowed = {
             repository_id
-            for repository_id in repositories
+            for repository_id, assets in work.items()
             if all(
                 ops.preflight(
                     PreflightRequest(asset=asset, repository_id=repository_id), principal
@@ -2930,15 +2924,15 @@ class ExposureService:
         }
         if not allowed:
             return None
-        batch = ops.find_batch(kind, str(record.advisory_id)) or ops.add_batch(
-            kind, str(record.advisory_id)
-        )
-        assert batch.id is not None
-        open_pairs = {(o.asset, o.repository_id) for o in ops.open_orders(batch.id)}
+        series = str(record.advisory_id)
+        batch = ops.running_batch(IMPACT_RESOLVE, series)
         for repository_id in sorted(allowed, key=str):
-            for asset, priority in assets:
-                if (asset, repository_id) in open_pairs:
+            for asset, priority in work[repository_id]:
+                # an open order anywhere (another batch, the scheduler) already does this work
+                if ops.find_open(asset, repository_id) is not None:
                     continue
+                # started on the first order to submit
+                batch = batch or ops.start_batch(IMPACT_RESOLVE, series)
                 try:
                     ops.submit(
                         OrderRequest(
@@ -2953,18 +2947,14 @@ class ExposureService:
                     # A repository the policy won't take (never onboarded, outside a machine's
                     # grant) is skipped: its gap stays in the answer, never blocking the rest.
                     log.warning(
-                        "%s of %s skips repository %s: %s",
-                        kind,
-                        record.identifier,
-                        repository_id,
-                        e,
+                        "resolve of %s skips repository %s: %s", record.identifier, repository_id, e
                     )
                     break
         return batch
 
     def _require_ops(self) -> OpsService:
         if self._ops is None:
-            raise ConfigError("fill needs the ops service (Context wires one)")
+            raise ConfigError("resolve needs the ops service (Context wires one)")
         return self._ops
 
     def _classified_row(
@@ -3754,6 +3744,15 @@ class _Answer:
     @classmethod
     def of(cls, row: RefImpact) -> _Answer:
         return cls(row.repository_ref_id, row.state, row, row.reason, row.gap)
+
+
+def _deepens(
+    state: ImpactState, evidence: DependencyEvidenceLevel | None, gap: ImpactGap | None
+) -> bool:
+    """Whether an analysis at the head would deepen this branch's answer: it rests on the
+    manifest alone (`likely_affected`), or on a recorded verdict the read can't use."""
+    manifest_only = evidence in (None, DependencyEvidenceLevel.MANIFEST)
+    return (state is ImpactState.LIKELY_AFFECTED and manifest_only) or gap is ImpactGap.ANALYSIS
 
 
 def _verdict(answers: Sequence[_Answer]) -> ImpactVerdict:

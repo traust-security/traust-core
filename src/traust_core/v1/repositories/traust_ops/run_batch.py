@@ -15,23 +15,25 @@ RUN_BATCH = TableSpec(TRAUST_OPS, "run_batch", lambda: (text_column("kind"), tex
 
 
 class RunBatchRepository(MutableRecordRepository[RunBatch], Protocol):
-    def find(self, kind: str, period: str) -> RunBatch | None: ...
+    def list_series(self, kind: str, series: str) -> list[RunBatch]:
+        """The batches of `kind` whose period is `<series>/<n>`, highest n first; (kind, period)
+        is unique, so each n is one batch."""
+        ...
 
 
 class SqlRunBatchRepository(SqlMutableRepository[RunBatch]):
     spec = RUN_BATCH
     record = RunBatch
 
-    def find(self, kind: str, period: str) -> RunBatch | None:
-        """The batch for (kind, period), oldest first: (kind, period) carries no unique index,
-        so a concurrent create can leave a second, empty one — the oldest is the one holding
-        the orders."""
+    def list_series(self, kind: str, series: str) -> list[RunBatch]:
         c = self.table.c
-        stmt = (
-            self._select()
-            .where(c.kind == kind, c.period == period)
-            .order_by(c.created_at, c.id)
-            .limit(1)
+        found = self._many(
+            f"list {kind}/{series}",
+            c.kind == kind,
+            c.period.startswith(f"{series}/", autoescape=True),
         )
-        row = self._execute(f"find {kind}/{period}", stmt).mappings().first()
-        return None if row is None else self._to_record(row)
+        return sorted(found, key=series_number, reverse=True)
+
+
+def series_number(batch: RunBatch) -> int:
+    return int(batch.period.rpartition("/")[2])

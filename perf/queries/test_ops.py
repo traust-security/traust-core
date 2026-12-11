@@ -9,7 +9,7 @@ import pytest
 import sqlalchemy as sa
 
 from perf.harness import Explained, Profile
-from perf.seed import RUN_ORDERS, TYPICAL_REPOSITORY
+from perf.seed import RESOLVE_SERIES, RUN_ORDERS, TYPICAL_REPOSITORY
 from traust_core.v1.models.common import TimeWindow
 from traust_core.v1.models.operations import (
     FEED_ORDER_STATES,
@@ -97,10 +97,19 @@ def test_a_repositorys_open_orders_by_index(explained: Profile) -> None:
     fast(listed, "idx_ops_run_order_repository_state", 1)
 
 
+def test_a_batch_series_is_a_bounded_read_of_the_small_batch_table(explained: Profile) -> None:
+    # one row per tranche or resolve: at the seeded size the planner scans run_batch
+    (listed,) = explained(lambda uow: uow.run_batches.list_series("impact_resolve", RESOLVE_SERIES))
+    assert listed.execution_ms < 5, listed.plan
+
+
 def _any_batch(uow: SqlTraustUnitOfWork) -> UUID:
-    batch = uow.run_batches.find("drain_tranche", "2026-W01")
-    assert batch is not None and batch.id is not None
-    return batch.id
+    batches = uow.run_batches.table
+    found = uow.connection.scalar(
+        sa.select(batches.c.id).where(batches.c.kind == "drain_tranche").limit(1)
+    )
+    assert found is not None
+    return found  # type: ignore[no-any-return]
 
 
 MONTH = TimeWindow.month_of(NOW)

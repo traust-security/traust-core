@@ -115,10 +115,13 @@ def test_orders_by_batch_and_by_repository_state(seed: Seed) -> None:
     assert orders.list_for_repository(repo.id, "planned") == [urgent, planned]
 
 
-def test_one_batch_per_kind_and_period(seed: Seed) -> None:
-    batch = seed.run_batch(kind="drain_tranche", period="2026-W31")
-    assert seed.uow.run_batches.find("drain_tranche", "2026-W31") == batch
-    assert seed.uow.run_batches.find("router_run", "2026-W31") is None
+def test_a_series_batches_highest_number_first(seed: Seed) -> None:
+    tenth = seed.run_batch(kind="impact_resolve", period="a_1/10")
+    second = seed.run_batch(kind="impact_resolve", period="a_1/2")
+    seed.run_batch(kind="impact_resolve", period="a_1")
+    seed.run_batch(kind="impact_resolve", period="ab1/1")  # `_` is no wildcard
+    seed.run_batch(kind="drain_tranche", period="a_1/3")
+    assert seed.uow.run_batches.list_series("impact_resolve", "a_1") == [tenth, second]
 
 
 def test_spend_by_order_and_half_open_window(seed: Seed) -> None:

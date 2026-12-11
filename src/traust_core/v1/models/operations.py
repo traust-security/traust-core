@@ -722,6 +722,45 @@ class RunBatch(Entity):
     period: str
 
 
+class ResolveAction(StrEnum):
+    """What a Resolve queues for one repository: a scan (`repo_state` + `manifest_sbom`), an
+    analysis (`impact_evidence`), or nothing."""
+
+    SCAN = "scan"
+    ANALYSIS = "analysis"
+    NONE = "none"
+
+
+class ResolveReason(StrEnum):
+    """Why a Resolve chose its action: a scan or analysis is due, or nothing an order closes
+    remains (up to date, or a gap only the tooling or the repository closes)."""
+
+    SCAN_DUE = "scan_due"
+    EVIDENCE_DUE = "evidence_due"
+    UP_TO_DATE = "up_to_date"
+    TOOL_GAP = "tool_gap"
+    REPOSITORY_GAP = "repository_gap"
+
+
+class ResolveRequest(Model):
+    # None: every repository in the answer with a gap or evidence due
+    repository_ids: tuple[UUID, ...] | None = Field(default=None, max_length=MAX_ORDER_QUERY_IDS)
+
+
+class RepositoryPlan(Model):
+    repository_id: UUID
+    action: ResolveAction
+    reason: ResolveReason
+
+
+class ResolvePlan(Model):
+    """What a Resolve queued, per repository, and the batch a poll watches (None: nothing
+    queued)."""
+
+    batch: RunBatch | None
+    repositories: tuple[RepositoryPlan, ...] = ()
+
+
 class RunOrder(Entity):
     """4a · one unit of work; queued, leased by a worker, finished with an outcome."""
 

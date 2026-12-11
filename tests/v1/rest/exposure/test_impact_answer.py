@@ -1,4 +1,4 @@
-"""The impact answer and its fill door over REST: the HTTP answer is the in-process answer."""
+"""The impact answer and its resolve door over REST: the HTTP answer is the in-process answer."""
 
 from __future__ import annotations
 
@@ -84,13 +84,16 @@ def test_impact_by_recorded_id_unknown_and_malformed(context: Context, client: T
     assert client.get(f"/v1/advisories/{CVE}/impact").status_code == 401
 
 
-def test_the_fill_door_queues_one_batch(context: Context, client: TestClient) -> None:
+def test_the_resolve_door_queues_one_batch(context: Context, client: TestClient) -> None:
     context.advisories = Lookup(LODASH)  # type: ignore[assignment]
     seeded(context, with_sbom=False, count=2)
+    url = f"/v1/advisories/{CVE}/impact/resolve"
 
-    filled = client.post(f"/v1/advisories/{CVE}/impact/fill", headers=bearer(context))
-    assert filled.status_code == 200
-    batch = filled.json()
+    resolved = client.post(url, json={}, headers=bearer(context))
+    assert resolved.status_code == 200
+    plan = resolved.json()
+    assert {(p["action"], p["reason"]) for p in plan["repositories"]} == {("scan", "scan_due")}
+    batch = plan["batch"]
     orders = client.get("/v1/orders", params={"run_batch_id": batch["id"]}, headers=bearer(context))
     assert orders.status_code == 200
     # planned until the engine's admission queues them (c129551d)
@@ -100,20 +103,35 @@ def test_the_fill_door_queues_one_batch(context: Context, client: TestClient) ->
         ("repo_state", "planned"),
         ("repo_state", "planned"),
     ]
-    again = client.post(f"/v1/advisories/{CVE}/impact/fill", headers=bearer(context))
-    assert again.json()["id"] == batch["id"]
-    assert client.post(f"/v1/advisories/{CVE}/impact/fill").status_code == 401
+    again = client.post(url, json={}, headers=bearer(context))
+    assert again.json()["batch"]["id"] == batch["id"]
+    assert client.post(url, json={}).status_code == 401
 
 
-def test_the_fill_door_returns_null_with_nothing_to_fill(
+def test_the_resolve_door_returns_no_batch_with_nothing_to_resolve(
     context: Context, client: TestClient
 ) -> None:
     context.advisories = Lookup(LODASH)  # type: ignore[assignment]
-    seeded(context, with_sbom=True)
+    [ref_id] = seeded(context, with_sbom=True)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository_id = uow.repository_refs.get(ref_id).repository_id
 
-    filled = client.post(f"/v1/advisories/{CVE}/impact/fill", headers=bearer(context))
-    assert filled.status_code == 200
-    assert filled.json() is None
+    resolved = client.post(
+        f"/v1/advisories/{CVE}/impact/resolve",
+        json={"repository_ids": [str(repository_id)]},
+        headers=bearer(context),
+    )
+    assert resolved.status_code == 200
+    assert resolved.json()["batch"] is None
+    # no body: the advisory-wide resolve, with nothing an order closes
+    unscoped = client.post(f"/v1/advisories/{CVE}/impact/resolve", headers=bearer(context))
+    assert unscoped.status_code == 200
+    assert unscoped.json() == {
+        "batch": None,
+        "repositories": [
+            {"repository_id": str(repository_id), "action": "none", "reason": "tool_gap"}
+        ],
+    }
 
 
 def test_attaching_a_branch_needs_a_known_repository_and_a_token(

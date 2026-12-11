@@ -134,6 +134,9 @@ _CHALLENGE = ", ".join(
     for v in (CVSS_VECTORS[0], CHALLENGE_PROPOSAL, CHALLENGE_REAPPLIED)
 )
 
+RESOLVE_SERIES = "00000000-0000-4000-8000-000000000001"
+RESOLVE_BATCHES = 20
+RESOLVE_REPOSITORIES = 30
 ROUTED = ("full-audit", "diff-scan", "diff-scan-quarterly", "threat-model-review", "deps-lane")
 UNROUTED = ("feeds_cache", "repo_state", "dashboards")
 
@@ -178,6 +181,19 @@ SEED = (
         ON r.n = 1 + mod(o.g, {REPOSITORIES})
     LEFT JOIN (SELECT row_number() OVER (ORDER BY id) AS n, id FROM traust_ops.run_batch) b
         ON mod(o.g, 10) = 0 AND b.n = 1 + mod(o.g / 10, {RUN_BATCHES})""",
+    # one advisory's resolve series: its batches' orders over a slice of the fleet, the last open
+    f"""INSERT INTO traust_ops.run_batch (kind, period)
+    SELECT 'impact_resolve', '{RESOLVE_SERIES}/' || g
+    FROM generate_series(1, {RESOLVE_BATCHES}) g""",
+    f"""INSERT INTO traust_ops.run_order (run_batch_id, repository_id, asset, state, priority,
+        requested_by)
+    SELECT b.id, r.id, a.asset, CASE WHEN b.period = '{RESOLVE_SERIES}/{RESOLVE_BATCHES}'
+            THEN 'planned' ELSE 'succeeded' END, 25,
+        CASE WHEN mod(r.n, 2) = 0 THEN 'human:prodsec@example.com' ELSE 'machine:engine' END
+    FROM traust_ops.run_batch b
+    CROSS JOIN (SELECT row_number() OVER (ORDER BY id) AS n, id FROM traust.repository) r
+    CROSS JOIN (VALUES ('repo_state'), ('manifest_sbom'), ('impact_evidence')) a(asset)
+    WHERE b.kind = 'impact_resolve' AND r.n <= {RESOLVE_REPOSITORIES}""",
     f"""INSERT INTO traust.finding (repository_id, fingerprint_algo, fingerprint, title)
     SELECT r.id, 'v2', 'fp-' || f.g, 'finding ' || f.g
     FROM (

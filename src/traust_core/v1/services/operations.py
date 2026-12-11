@@ -103,6 +103,7 @@ from traust_core.v1.providers.model_catalog import ModelCatalog, ModelSpec
 from traust_core.v1.providers.sources import CheckoutRequest, Checkouts
 from traust_core.v1.providers.tools import DatabaseStatus
 from traust_core.v1.repositories.traust_ops import OpsUnitOfWork
+from traust_core.v1.repositories.traust_ops.run_batch import series_number
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
@@ -1703,22 +1704,38 @@ class OpsService:
             )
         return orders
 
-    def find_batch(self, kind: str, period: str) -> RunBatch | None:
+    def running_batch(self, kind: str, series: str) -> RunBatch | None:
+        """The series' highest-numbered batch while it holds open orders; a finished batch's
+        totals never absorb a later request."""
         with self._uow as uow:
-            return uow.run_batches.find(kind, period)
+            batches = uow.run_batches.list_series(kind, series)
+            latest = batches[0] if batches else None
+            if (
+                latest
+                and latest.id
+                and uow.run_orders.search(run_batch_id=latest.id, states=_OPEN, limit=1)
+            ):
+                return latest
+        return None
 
-    def add_batch(self, kind: str, period: str) -> RunBatch:
-        """Open a run batch; callers compose its orders through submit or schedule."""
-        with self._uow as uow:
-            batch = uow.run_batches.add(RunBatch(kind=kind, period=period))
-            uow.commit()
-        return batch
+    def start_batch(self, kind: str, series: str) -> RunBatch:
+        """A new batch numbered after the series' highest (`<series>/<n>`); a concurrent start
+        holding that number wins, and its batch is returned."""
+        try:
+            with self._uow.write() as uow:
+                batches = uow.run_batches.list_series(kind, series)
+                n = series_number(batches[0]) + 1 if batches else 1
+                batch = uow.run_batches.add(RunBatch(kind=kind, period=f"{series}/{n}"))
+                uow.commit()
+            return batch
+        except ConflictError:
+            with self._uow as uow:
+                return uow.run_batches.list_series(kind, series)[0]
 
-    def open_orders(self, run_batch_id: UUID) -> list[RunOrder]:
-        """The batch's orders that have not finished (planned, awaiting approval, queued or
-        leased): what a poll still owes."""
+    def find_open(self, asset: AssetName, repository_id: UUID) -> RunOrder | None:
+        """The open order of `asset` on the repository, whoever queued it, if any."""
         with self._uow as uow:
-            return [o for o in uow.run_orders.list_for_batch(run_batch_id) if o.state in _OPEN]
+            return uow.run_orders.find_open(asset, repository_id)
 
     def latest_with_input(
         self, asset: AssetName, input_artifact_id: UUID, states: Collection[OrderState] = ()

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Body, Query
 
 from traust_core.v1.errors import NotFoundError
 from traust_core.v1.models.dependencies import (
@@ -18,7 +18,7 @@ from traust_core.v1.models.dependencies import (
     ImpactInput,
     parse_advisory_identifier,
 )
-from traust_core.v1.models.operations import RunBatch
+from traust_core.v1.models.operations import ResolvePlan, ResolveRequest
 from traust_core.v1.rest.common.deps import Caller
 from traust_core.v1.rest.common.problems import PROBLEMS
 from traust_core.v1.rest.exposure.service import Exposure
@@ -75,31 +75,18 @@ def advisory_impact(
     return exposure.impact(_advisory(identifier), group_by=group_by, repository_ids=repository_ids)
 
 
-@router.post("/v1/advisories/{identifier}/impact/fill", responses=PROBLEMS(401, 403, 404, 422))
-def fill_advisory_impact(
+@router.post("/v1/advisories/{identifier}/impact/resolve", responses=PROBLEMS(401, 403, 404, 422))
+def resolve_advisory_impact(
     identifier: str,
     exposure: Exposure,
     caller: Caller,
-    repository_id: UUID | None = None,
-) -> RunBatch | None:
-    """Queue the orders that complete the advisory's answer, in one batch; the running fill's
-    batch when one is already going; null when there is nothing to fill. `repository_id`
-    limits the orders to one repository: a per-repo request stays per-repo."""
-    return exposure.fill(_advisory(identifier), caller, repository_id=repository_id)
-
-
-@router.post("/v1/advisories/{identifier}/impact/analyze", responses=PROBLEMS(401, 403, 404, 422))
-def analyze_advisory_impact(
-    identifier: str,
-    exposure: Exposure,
-    caller: Caller,
-    repository_id: UUID | None = None,
-) -> RunBatch | None:
-    """Queue the analysis that can close the advisory's analysis gaps (`impact_evidence`, one
-    order per repository, no advisory on the order), in one batch; the running batch when one
-    is already going; null when there is nothing to analyze. `repository_id` limits the
-    orders to one repository. Progress is the batch's orders (`ListOrders(run_batch_id)`)."""
-    return exposure.analyze(_advisory(identifier), caller, repository_id=repository_id)
+    request: Annotated[ResolveRequest, Body(default_factory=ResolveRequest)],
+) -> ResolvePlan:
+    """The one request door: core plans each repository (a scan when one is due, else the
+    analysis when evidence is due, else nothing, saying why) and queues the orders in one
+    batch a poll watches (`ListOrders(run_batch_id)`). Without `repository_ids` (or a body),
+    every repository in the answer with a gap or evidence due; ids outside it are ignored."""
+    return exposure.resolve(_advisory(identifier), caller, request.repository_ids)
 
 
 def _advisory(identifier: str) -> AdvisoryIdentifier | UUID:

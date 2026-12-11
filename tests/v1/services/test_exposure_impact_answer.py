@@ -14,7 +14,7 @@ from sqlalchemy.engine import Engine
 from tests.v1.repositories.tables.conftest import Seed, apart
 from tests.v1.services.findings.test_reads import service as finding_service
 from tests.v1.services.test_exposure_impact import AT, Lookup, engine
-from traust_core.v1.errors import ConfigError, NotFoundError
+from traust_core.v1.errors import NotFoundError
 from traust_core.v1.models.artifacts import ManifestCoverageArtifact, RunManifestArtifact
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.common import Provenance
@@ -32,7 +32,6 @@ from traust_core.v1.models.dependencies import (
     Version,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
-from traust_core.v1.models.operations import OrderState
 from traust_core.v1.models.vocabulary import ActorKind, Ecosystem, ImpactGovulncheck, SourceType
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.clock import FixedClock
@@ -333,37 +332,6 @@ def test_no_tracked_refs_answer_empty(engine: Engine) -> None:
     assert answer.complete is True
 
 
-def batch_orders(engine: Engine, batch_id: UUID) -> list[tuple[str, UUID | None, str]]:
-    with SqlTraustUnitOfWork(engine) as uow:
-        orders = uow.run_orders.list_for_batch(batch_id)
-        return [(o.asset, o.repository_id, str(o.state)) for o in orders]
-
-
-def test_fill_queues_the_gap_orders_in_one_batch(engine: Engine, tmp_path: Path) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        seed = Seed(uow)
-        scanned = default_ref(uow, seed)
-        gap_repo, other_gap = seed.repository(), seed.repository()
-        uow.commit()
-        default_ref(uow, seed, repository=gap_repo)
-        default_ref(uow, seed, repository=other_gap)
-    ingest(engine, tool, objects, scanned, OTHER_NPM, tmp_path / "a", locked=True)
-
-    service = filled(engine, tool, objects)
-    answer = service.impact(CVE)
-    assert answer.fixable == 2
-    batch = service.fill(CVE, OPERATOR)
-    assert batch is not None and batch.id is not None
-    # a submitted order is planned until the engine's admission queues it (c129551d)
-    expected = sorted(
-        (asset, repo.id, "planned")
-        for repo in (gap_repo, other_gap)
-        for asset in ("repo_state", "manifest_sbom")
-    )
-    assert sorted(batch_orders(engine, batch.id)) == expected
-
-
 def test_a_repository_scoped_read_answers_only_those_repositories(
     engine: Engine, tmp_path: Path
 ) -> None:
@@ -384,86 +352,6 @@ def test_a_repository_scoped_read_answers_only_those_repositories(
     assert [b.branch for b in answer.branches] == ["main"]
     # counts recount the slice: the other repo's gap is not the caller's to learn
     assert answer.counts == {ImpactState.LIKELY_AFFECTED: 1}
-
-
-def test_a_repository_scoped_fill_queues_only_that_repository(
-    engine: Engine, tmp_path: Path
-) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        seed = Seed(uow)
-        scanned = default_ref(uow, seed)
-        gap_repo, other_gap = seed.repository(), seed.repository()
-        uow.commit()
-        default_ref(uow, seed, repository=gap_repo)
-        default_ref(uow, seed, repository=other_gap)
-    ingest(engine, tool, objects, scanned, OTHER_NPM, tmp_path / "a", locked=True)
-
-    service = filled(engine, tool, objects)
-    batch = service.fill(CVE, OPERATOR, repository_id=gap_repo.id)
-    assert batch is not None and batch.id is not None
-    expected = sorted((asset, gap_repo.id, "planned") for asset in ("repo_state", "manifest_sbom"))
-    assert sorted(batch_orders(engine, batch.id)) == expected
-
-
-def test_a_running_fill_returns_its_batch_without_more_orders(
-    engine: Engine, tmp_path: Path
-) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        seed = Seed(uow)
-        gap_repo = seed.repository()
-        uow.commit()
-        default_ref(uow, seed, repository=gap_repo)
-
-    service = filled(engine, tool, objects)
-    first = service.fill(CVE, OPERATOR)
-    assert first is not None and first.id is not None
-    again = service.fill(CVE, OPERATOR)
-    assert again is not None and again.id == first.id
-    assert len(batch_orders(engine, first.id)) == 2  # one repo_state and one manifest_sbom
-
-
-def test_a_finished_fill_with_gaps_left_retries_into_its_batch(
-    engine: Engine, tmp_path: Path
-) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        seed = Seed(uow)
-        gap_repo = seed.repository()
-        uow.commit()
-        default_ref(uow, seed, repository=gap_repo)
-
-    service = filled(engine, tool, objects)
-    first = service.fill(CVE, OPERATOR)
-    assert first is not None and first.id is not None
-    with SqlTraustUnitOfWork(engine) as uow:
-        for order in uow.run_orders.list_for_batch(first.id):
-            uow.run_orders.update(order.model_copy(update={"state": OrderState.FAILED}))
-        uow.commit()
-    again = service.fill(CVE, OPERATOR)
-    assert again is not None and again.id == first.id
-    assert len(batch_orders(engine, first.id)) == 4  # the failed pair retried, not replaced
-
-
-def test_fill_returns_none_when_the_answer_is_complete(engine: Engine, tmp_path: Path) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        seed = Seed(uow)
-        scanned = default_ref(uow, seed)
-        uow.commit()
-    ingest(engine, tool, objects, scanned, AFFECTED, tmp_path / "a", locked=True)
-
-    service = filled(engine, tool, objects)
-    assert service.impact(CVE).complete is True
-    assert service.fill(CVE, OPERATOR) is None
-
-
-def test_fill_needs_the_ops_door(engine: Engine) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    service = exposure(engine, tool, objects)
-    with pytest.raises(ConfigError):
-        service.fill(CVE, OPERATOR)
 
 
 def test_a_fixed_version_behind_an_unresolved_manifest_is_not_proven(
@@ -497,57 +385,6 @@ def test_an_unresolved_manifest_is_the_repositorys_gap(engine: Engine, tmp_path:
     [row] = group.branches
     assert (row.state, row.gap) == (ImpactState.UNRESOLVED_MANIFEST, ImpactGap.REPOSITORY)
     assert answer.gaps == {ImpactGap.REPOSITORY: 1}
-
-
-def test_fill_refuses_an_advisory_naming_nothing_modelled(engine: Engine) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        seed = Seed(uow)
-        default_ref(uow, seed)  # a gap exists, but nothing the advisory names can complete it
-        uow.commit()
-
-    service = filled(engine, tool, objects, NOTHING)
-    assert service.fill(NOTHING.identifier, OPERATOR) is None
-    with SqlTraustUnitOfWork(engine) as uow:
-        assert uow.run_batches.find("impact_fill", str(NOTHING.identifier)) is None  # type: ignore[arg-type]
-
-
-def test_a_repository_the_policy_wont_take_is_skipped_not_fatal(
-    engine: Engine, tmp_path: Path
-) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        seed = Seed(uow)
-        good = seed.repository()
-        uow.commit()
-        default_ref(uow, seed, repository=good)
-        never_onboarded = seed.repository()  # a branch line, but no imported default line
-        uow.commit()
-        seed.repository_ref(repository=never_onboarded, name="release-4.16")
-
-    service = filled(engine, tool, objects)
-    batch = service.fill(CVE, OPERATOR)
-    assert batch is not None and batch.id is not None
-    assert sorted(batch_orders(engine, batch.id)) == [
-        ("manifest_sbom", good.id, "planned"),
-        ("repo_state", good.id, "planned"),
-    ]  # the never-onboarded repository's gap stays, never blocking the fill
-
-
-def test_a_fill_denied_everywhere_returns_no_batch(engine: Engine, tmp_path: Path) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        seed = Seed(uow)
-        never_onboarded = seed.repository()  # a branch line, but no imported default line
-        uow.commit()
-        seed.repository_ref(repository=never_onboarded, name="release-4.16")
-
-    service = filled(engine, tool, objects)
-    assert service.fill(CVE, OPERATOR) is None
-    answer = service.impact(CVE)
-    assert answer.advisory_id is not None
-    with SqlTraustUnitOfWork(engine) as uow:
-        assert uow.run_batches.find("impact_fill", str(answer.advisory_id)) is None
 
 
 def test_an_advisory_stating_one_package_twice_keeps_every_span(
@@ -1261,33 +1098,6 @@ def recorded_inconclusive(service: ExposureService, head: UUID) -> None:
         update={"evidence": prepared.evidence.model_copy(update={"manifest_scan": None})}
     ).document("4.17.20")
     service.record(head, doc, provenance())
-
-
-def test_analyze_queues_impact_evidence_for_the_analysis_gaps_only(
-    engine: Engine, tmp_path: Path
-) -> None:
-    tool, objects = Tool(), InMemoryObjectStore()
-    with SqlTraustUnitOfWork(engine) as uow:
-        seed = Seed(uow)
-        analysis_repo, scan_repo = seed.repository(), seed.repository()
-        uow.commit()
-        head = default_ref(uow, seed, repository=analysis_repo)
-        default_ref(uow, seed, repository=scan_repo)  # never scanned: a scan's gap, not ours
-    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
-    recorded_inconclusive(exposure(engine, tool, objects, findings=True), head)
-
-    service = filled(engine, tool, objects)
-    rows = {b.repository_ref_id: b for g in service.impact(CVE).repositories for b in g.branches}
-    assert (rows[head].state, rows[head].gap) == (ImpactState.UNDETERMINED, ImpactGap.ANALYSIS)
-    batch = service.analyze(CVE, OPERATOR)
-    assert batch is not None and batch.id is not None
-    assert batch_orders(engine, batch.id) == [("impact_evidence", analysis_repo.id, "planned")]
-    # a second request while it runs returns the same batch and queues nothing more
-    again = service.analyze(CVE, OPERATOR)
-    assert again is not None and again.id == batch.id
-    assert len(batch_orders(engine, batch.id)) == 1
-    # scoped to a repository with no analysis gap: nothing to analyze, no batch learned
-    assert service.analyze(CVE, OPERATOR, repository_id=scan_repo.id) is None
 
 
 def test_evidence_due_names_the_advisories_a_head_still_needs_a_verdict_for(

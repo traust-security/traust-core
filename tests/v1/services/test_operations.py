@@ -57,6 +57,7 @@ from traust_core.v1.models.vocabulary import ActorKind, BudgetEnforcement
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects.store import InMemoryObjectStore
+from traust_core.v1.repositories.traust_ops.run_batch import SqlRunBatchRepository
 from traust_core.v1.services.artifact_publishing import ArtifactPublisher, PublishSpec, PublishSpecs
 from traust_core.v1.services.operations import OpsService, PolicyDenied, SpendService
 from traust_core.v1.services.portfolio import Inventory
@@ -565,6 +566,34 @@ def test_complete_finishes_the_order_with_its_outcome(engine: Engine, outcome: O
     assert (done.lease_holder, done.lease_expires_at) == (None, None)
     assert (done.completed_by, done.lease_generation) == (W1, order.lease_generation)
     assert (done.started_at, done.finished_at) == (T0, T0 + timedelta(minutes=2))
+
+
+def test_a_batch_start_racing_another_returns_the_winners_batch(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        winner = Seed(uow).run_batch(kind="impact_resolve", period="a/1")
+        uow.commit()
+    real, stale = SqlRunBatchRepository.list_series, [[]]
+    monkeypatch.setattr(
+        SqlRunBatchRepository,
+        "list_series",
+        lambda self, kind, series: stale.pop() if stale else real(self, kind, series),
+    )
+    assert ops(engine).start_batch("impact_resolve", "a") == winner
+
+
+def test_a_running_batch_is_the_highest_numbered_with_open_orders(engine: Engine) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        older = seed.run_batch(kind="impact_resolve", period="a/9")
+        seed.run_order(run_batch_id=older.id, state="queued")
+        newest = seed.run_batch(kind="impact_resolve", period="a/10")
+        seed.run_order(run_batch_id=newest.id, state="succeeded")
+        uow.commit()
+    service = ops(engine)
+    assert service.running_batch("impact_resolve", "a") is None  # a/10 is finished
+    assert service.start_batch("impact_resolve", "a").period == "a/11"
 
 
 def test_complete_retried_with_the_same_outcome_changes_nothing(engine: Engine) -> None:
