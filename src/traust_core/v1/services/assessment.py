@@ -118,7 +118,7 @@ from traust_core.v1.services.artifact_publishing import (
 )
 from traust_core.v1.services.cloud_config import CloudConfigCitations
 from traust_core.v1.services.findings.decisions import FindingDecisions
-from traust_core.v1.services.findings.exposures import with_exposures
+from traust_core.v1.services.findings.exposures import hold_links, with_exposures
 from traust_core.v1.services.findings.identity import moved
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.rating import RatingPolicy
@@ -834,7 +834,7 @@ class AssessmentService:
             # no feed writes a link while this records (SQLite: write intent before any read;
             # PostgreSQL: the link lock): one it wrote is committed before the audit row, so a
             # read as of the audit sees exactly what this recording saw
-            uow.advisories.lock_links()
+            hold_links(uow)
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
             # the one lookup of this recording: a replay is told apart before any feed is read
             replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))

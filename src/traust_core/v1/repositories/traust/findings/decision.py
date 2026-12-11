@@ -98,6 +98,11 @@ class DecisionRepository(RecordRepository[Decision], Protocol):
         first, in bounded batches."""
         ...
 
+    def clock_past_moves(self) -> bool:
+        """Whether the database clock has passed the newest recorded move (always, on
+        PostgreSQL: statement times order them): SQLite's is millisecond-grained."""
+        ...
+
     def list_finding_ids_with_validity(self, validity: Validity) -> list[UUID]:
         """Findings any decision ever judged `validity`: the candidates for that folded answer."""
         ...
@@ -276,6 +281,14 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
             .distinct()
         )
         return list(self._execute("findings with retained claims", stmt).scalars())
+
+    def clock_past_moves(self) -> bool:
+        if self._connection.dialect.name != "sqlite":
+            return True
+        newest = "SELECT max(created_at) FROM decision WHERE from_fingerprint IS NOT NULL"
+        latest = self._execute("newest move", newest).scalar()
+        now = self._execute("now", "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").scalar()
+        return latest is None or str(latest) < str(now)
 
     def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
         c = self.table.c

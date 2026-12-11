@@ -104,7 +104,7 @@ from traust_core.v1.services.findings.census import (
 )
 from traust_core.v1.services.findings.claims import FindingClaims, retained_claim_artifact
 from traust_core.v1.services.findings.decisions import FindingDecisions
-from traust_core.v1.services.findings.exposures import with_exposures
+from traust_core.v1.services.findings.exposures import hold_links, with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
 from traust_core.v1.services.findings.identity import moved, primary_cwe
 from traust_core.v1.services.findings.intake import (
@@ -533,6 +533,12 @@ class FindingService:
             reviews = [request(uow, move.finding_id, REBASELINE_MAPPING) for move in held]
         return [(move, item.id) for move, item in zip(held, reviews, strict=True) if item.id]
 
+    def hold_settlement(self) -> None:
+        """In the caller's transaction, settlement's lock (`hold_links`), taken before an
+        answer to a held move locks its finding, as recordings take it before theirs."""
+        with self._uow.write() as uow:
+            hold_links(uow)
+
     def settle_move(self, review_item_id: UUID) -> IntakeResult:
         """After a person answers a held move's `rebaseline_mapping` review, in one transaction
         (the caller's, when it answered the review in it): accepted, the recorded finding takes
@@ -542,7 +548,7 @@ class FindingService:
         with self._uow.write() as uow:
             # no recording admits the finding at its old identity between what this reads of
             # the audits and its moves (recordings take the same lock; SQLite has one writer)
-            uow.advisories.lock_links()
+            hold_links(uow)
             item = uow.review_items.get(review_item_id)
             if item.reason != REBASELINE_MAPPING:
                 raise ValidationError(f"review item {review_item_id} is not a rebaseline review")
@@ -555,23 +561,27 @@ class FindingService:
                 raise ConflictError(f"review item {review_item_id} is still pending")
             held = self._held(item)
             accepted = item.status == ReviewItemStatus.ACCEPTED
-            if accepted:
-                # through each held audit's identity in turn, in assessment order (`_held`),
-                # back onto one it left too: the finding ends on the newest, and each move is
-                # settled from its audit (a step onto the identity it holds moves none)
-                for assessment_id, _, move in held:
-                    self.intake.rebaseline([move], review_item_id, assessment_id=assessment_id)
             # each audit's held rows settle in one intake, in row order, as recording admits
             # rows: candidates of one finding share what each row states (its score)
-            by_audit: dict[UUID, list[FindingCandidate]] = {}
-            for assessment_id, candidate, _ in held:
+            by_audit: dict[UUID, list[tuple[FindingCandidate, IdentityMove]]] = {}
+            for assessment_id, candidate, move in held:
                 if accepted:
                     candidate = candidate.model_copy(update={"finding_id": item.finding_id})
-                by_audit.setdefault(assessment_id, []).append(candidate)
+                by_audit.setdefault(assessment_id, []).append((candidate, move))
             findings: dict[Label, UUID] = {}
             created: list[UUID] = []
-            for assessment_id, candidates in by_audit.items():
-                taken = self.intake.accept(assessment_id, candidates)
+            # audit by audit in assessment order (`_held`): accepted, the finding takes each
+            # audit's identity (back onto one it left too; a step onto the one it holds moves
+            # none), then that audit's rows are admitted, after its move and before the next
+            # (on SQLite, past the move's millisecond): a move applies to a report that admitted
+            # the finding after it, so each audit reads its own step and the finding ends on
+            # the newest
+            for assessment_id, rows in by_audit.items():
+                if accepted:
+                    for move in dict.fromkeys(m for _, m in rows):
+                        self.intake.rebaseline([move], review_item_id, assessment_id=assessment_id)
+                    hold_links(uow)
+                taken = self.intake.accept(assessment_id, [c for c, _ in rows])
                 findings |= taken.findings
                 created += taken.created
             uow.commit()

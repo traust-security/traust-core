@@ -1041,3 +1041,48 @@ def test_a_report_from_before_distributions_still_binds_its_finding(
         advisories=services.findings._advisories,
     )
     assert strict == [found.id]
+
+
+def test_a_report_from_before_distributions_binds_after_its_finding_is_re_filed_or_moved(
+    context: Any, ref: UUID
+) -> None:
+    """A pre-upgrade report's distro path row (its finding filed under the bare key) still
+    names its finding after a later filing records the package without a URL, and after the
+    finding is rebaselined to vendor-a's identity at a second path."""
+    from tests.v1.services.test_report_row_bindings import _answer, _review_of, _rows
+    from traust_core.v1.models.attestation import AttestationDecision
+    from traust_core.v1.models.integrity import FingerprintInput, FingerprintLocation
+
+    path = "usr/lib/libexample.so"
+    purl = "pkg:rpm/vendor-a/example-lib@1.0-1"
+    entry = _distro("R-A", path, purl=purl)
+    first = record(context, report(entry), ref, AssessmentKind.CONTAINER)
+    (found,) = _filed(context, ref, entry)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
+    bare = IdentityPolicy().match_key(
+        FingerprintInput(
+            repo=repository.url, cwes=("CWE-1395",), locations=(FingerprintLocation(path=path),)
+        )
+    )
+    with SqlTraustUnitOfWork(context.database) as uow:  # as the store held it then
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update()
+            .where(table.c.id == found.id)
+            .values(fingerprint=bare.value, package_id=None, distribution=None)
+        )
+        uow.commit()
+    (refiled,) = _filed(context, ref, _distro("R-0", path) | {"title": "no package URL"})
+    assert refiled.id == found.id and refiled.package_id is not None
+    assert _rows(context, first) == [found.id]
+    both = [{"path": path}, {"path": "usr/lib64/libexample.so"}]
+    moved = record(
+        context,
+        report(_distro("R-B", path, purl=purl) | {"locations": both}),
+        ref,
+        AssessmentKind.CONTAINER,
+    )
+    _answer(context, _review_of(context, found.id), found.id, AttestationDecision.CONFIRM)
+    assert _rows(context, moved) == [found.id]
+    assert _rows(context, first) == [found.id]

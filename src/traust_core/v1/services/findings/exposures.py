@@ -4,16 +4,19 @@ repository is one finding, whichever records first."""
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from traust_core.v1.errors import ConflictError
 from traust_core.v1.models.artifacts import AssessmentArtifact, ReportArtifact, VulnFindingsArtifact
 from traust_core.v1.models.dependencies import Advisory, Ecosystem, package_name
 from traust_core.v1.models.findings import ExposureKey, FindingCandidate
 from traust_core.v1.models.purl import Purl
 
 if TYPE_CHECKING:
+    from traust_core.v1.repositories.contract import TraustUnitOfWork
     from traust_core.v1.services.exposure import KeptAdvisory, StoredAdvisories
 
 
@@ -131,3 +134,25 @@ def with_exposures(
         )
         out.append(candidate.model_copy(update={"exposure": key}))
     return out
+
+
+# how long a SQLite recording or settlement waits for its millisecond clock to pass the newest
+# link and recorded move
+_CLOCK_WAIT_S = 0.25
+
+
+def hold_links(uow: TraustUnitOfWork) -> None:
+    """Until the transaction ends, no feed writes a link and no other recording or settlement
+    runs (PostgreSQL's link lock; SQLite has one writer), and on SQLite, whose clock is
+    millisecond-grained, its clock has passed the newest link and recorded move: what this
+    transaction writes next is dated strictly after every link it reads and every move settled
+    before it. A clock set back is refused to retry, never holding the writer slot."""
+    uow.advisories.lock_links()
+    deadline = time.monotonic() + _CLOCK_WAIT_S
+    while not (uow.advisories.clock_past_links() and uow.decisions.clock_past_moves()):
+        if time.monotonic() > deadline:
+            raise ConflictError(
+                "the database clock is behind the newest advisory link or recorded move; "
+                "retry once it has passed it"
+            )
+        time.sleep(0.001)

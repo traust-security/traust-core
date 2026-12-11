@@ -371,22 +371,22 @@ class FindingIntake:
         row with no identity the rules can compute raises `UnboundRowError`. Identities are
         read once for the whole document."""
         assert assessment.id is not None
-        admitted = set(self._admitted(assessment))
+        admitted_at = self._admitted_at(assessment)
+        admitted = set(admitted_at)
         with self._uow as uow:
             _, repository = self._inventory.resolve(assessment.repository_ref_id)
             assert repository.id is not None
             repository_id = repository.id
             identities, _ = self._claimed_identities(uow, repository_id)
-            held, steps, bare = self._identities_at(uow, assessment, admitted)
+            held = self._identities_at(uow, assessment, admitted_at)
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
 
             def admitted_by(candidate: FindingCandidate) -> tuple[frozenset[UUID], set[UUID]]:
                 """The findings the row names by its own identity (under each URL the
-                repository had), and those it may name as keyed before a distro package's
-                distribution was part of its identity: a finding a recorded claim moved from
-                that key onto the row's own, or one never re-filed since (no package
-                recorded), as a report admitted before then names it."""
+                repository had), and those it names as keyed before a distro package's
+                distribution was part of its identity, as a report admitted before then
+                names it."""
                 checked = self._validate(candidate)
                 key = self._fingerprint(repository, checked, "intake binding", prior=prior)
                 variants = [self._variants(url, checked) for url in urls]
@@ -394,11 +394,7 @@ class FindingIntake:
                 claimed = {identities[k].id for k in own if k in identities} & admitted
                 found = frozenset({f for k in own for f in held.get(k, ())} | claimed)
                 legacy = {
-                    f
-                    for v in variants
-                    for k in ((x.algo, x.value) for x in v[1:])
-                    for f in held.get(k, ())
-                    if f in bare or any((k, o) in steps.get(f, ()) for o in own)
+                    f for v in variants for x in v[1:] for f in held.get((x.algo, x.value), ())
                 }
                 return found, legacy
 
@@ -443,8 +439,8 @@ class FindingIntake:
                     if tie != candidate and tie != plain:
                         try:
                             bound, older = admitted_by(tie)
-                            legacy |= older
-                            found = bound if bound or found is None else found
+                            legacy |= bound | older  # a fallback, as a legacy key is
+                            found = found if found is not None else frozenset()
                         except ValidationError as error:
                             refused = error
                 if found is None:
@@ -452,7 +448,8 @@ class FindingIntake:
                         f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
                 named.append((found, legacy))
-        # a legacy key never names a finding another row names by its own identity
+        # a fallback (a legacy key, a tied link) never names a finding another row names by its
+        # own identity: a held row never borrows its sibling's
         owned = {f for found, _ in named for f in found}
         return [found or frozenset(legacy - owned) for found, legacy in named]
 
@@ -471,23 +468,18 @@ class FindingIntake:
         return (own,)
 
     def _identities_at(
-        self, uow: TraustUnitOfWork, assessment: Assessment, finding_ids: Collection[UUID]
-    ) -> tuple[
-        dict[tuple[str, str], set[UUID]],
-        dict[UUID, set[tuple[tuple[str, str], tuple[str, str]]]],
-        set[UUID],
-    ]:
+        self, uow: TraustUnitOfWork, assessment: Assessment, admitted_at: Mapping[UUID, datetime]
+    ) -> dict[tuple[str, str], set[UUID]]:
         """The identity each finding held when the assessment was admitted (contracts 0013, as
         traust-contracts#221 settled it): a recorded move applies to its own audit's report
-        (`move_assessment_id`) and to reports recorded after the move's decision, its
-        settlement; any other report reads the move's `from`, so one admitted while the review
-        was pending reads the identity the finding held then. A finding never moved holds its
-        own. Also each finding's recorded steps (from, to), and the findings with no package
-        recorded."""
+        (`move_assessment_id`) and to a report that admitted the finding after the move's
+        decision, its settlement (the occurrence's `created_at`; a tie reads the `from` side);
+        any other report reads the move's `from`, so one admitted while the review was pending
+        reads the identity the finding held then. A finding never moved holds its own."""
         assert assessment.created_at is not None and assessment.id is not None
-        findings = uow.findings.list_by_ids(finding_ids)
+        findings = uow.findings.list_by_ids(list(admitted_at))
         moves: dict[UUID, list[Decision]] = {}
-        for move in uow.decisions.list_moves(finding_ids):
+        for move in uow.decisions.list_moves(list(admitted_at)):
             moves.setdefault(move.finding_id, []).append(move)
         audits = {
             a.id: a
@@ -503,10 +495,9 @@ class FindingIntake:
             return audit.created_at, audit.id
 
         def applies(move: Decision) -> bool:
-            assert move.created_at is not None and assessment.created_at is not None
-            return (
-                move.move_assessment_id == assessment.id or assessment.created_at > move.created_at
-            )
+            assert move.created_at is not None
+            own = move.move_assessment_id == assessment.id
+            return own or admitted_at[move.finding_id] > move.created_at
 
         held: dict[tuple[str, str], set[UUID]] = {}
         for finding in findings:
@@ -526,18 +517,17 @@ class FindingIntake:
             else:
                 identity = (finding.fingerprint_algo, finding.fingerprint)
             held.setdefault(identity, set()).add(finding.id)
-        steps_of = {
-            finding_id: {
-                (
-                    (m.from_fingerprint_algo or "", m.from_fingerprint or ""),
-                    (m.to_fingerprint_algo or "", m.to_fingerprint or ""),
-                )
-                for m in ms
-            }
-            for finding_id, ms in moves.items()
-        }
-        bare = {f.id for f in findings if f.id is not None and f.package_id is None}
-        return held, steps_of, bare
+        return held
+
+    def _admitted_at(self, assessment: Assessment) -> dict[UUID, datetime]:
+        """Each finding the assessment admitted, with when it was admitted (its occurrence)."""
+        assert assessment.id is not None
+        at: dict[UUID, datetime] = {}
+        with self._uow as uow:
+            for o in uow.occurrences.list_for_assessment(assessment.id):
+                assert o.created_at is not None
+                at[o.finding_id] = min(at.get(o.finding_id, o.created_at), o.created_at)
+        return at
 
     def _admitted(self, assessment: Assessment) -> list[UUID]:
         assert assessment.id is not None

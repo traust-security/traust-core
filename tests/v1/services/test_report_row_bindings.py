@@ -1031,7 +1031,9 @@ def test_a_report_recorded_while_a_move_is_settling_keeps_its_row(
     recording take one lock, so the audit records after the move and its rows bind on the
     strict door, never naming the finding at an identity it had left."""
     import threading
+    from collections.abc import Sequence
 
+    from traust_core.v1.models.findings import FindingCandidate, IntakeResult
     from traust_core.v1.services.findings.intake import FindingIntake
 
     if context.database.dialect.name != "postgresql":
@@ -1047,11 +1049,13 @@ def test_a_report_recorded_while_a_move_is_settling_keeps_its_row(
     read, go = threading.Event(), threading.Event()
     real = FindingIntake.accept
 
-    def paused(self: FindingIntake, *args: Any, **kwargs: Any) -> Any:
+    def paused(
+        self: FindingIntake, assessment_id: UUID, candidates: Sequence[FindingCandidate]
+    ) -> IntakeResult:
         if threading.current_thread().name == "settling":  # its moves written, not committed
             read.set()
             go.wait(10)
-        return real(self, *args, **kwargs)
+        return real(self, assessment_id, candidates)
 
     monkeypatch.setattr(FindingIntake, "accept", paused)
     recorded: list[Assessment] = []
@@ -1150,12 +1154,131 @@ def test_a_report_admitted_in_the_moves_own_millisecond_reads_its_from(
     _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
     with SqlTraustUnitOfWork(context.database) as uow:  # admitted in the move's millisecond
         [move] = uow.decisions.list_moves([old])
-        lift_append_only_guards(uow.connection, "assessment")
-        table = uow.assessments.table
-        uow.connection.execute(
-            table.update().where(table.c.id == tied.id).values(created_at=move.created_at)
-        )
+        lift_append_only_guards(uow.connection, "assessment", "occurrence")
+        for table, key in ((uow.assessments.table, "id"), (uow.occurrences.table, "assessment_id")):
+            uow.connection.execute(
+                table.update().where(table.c[key] == tied.id).values(created_at=move.created_at)
+            )
         uow.commit()
         tied = uow.assessments.get(tied.id)
-    assert tied.created_at == move.created_at
+        [occurrence] = uow.occurrences.list_for_assessment(tied.id)
+    assert tied.created_at == occurrence.created_at == move.created_at
     assert _rows(context, tied) == [old]
+
+
+def test_answering_a_held_move_never_deadlocks_with_a_re_audit_of_its_finding(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PostgreSQL: a person answers a held move's review while a re-audit proposes another move
+    for the same finding. Both take the link lock before they lock the finding, so one waits
+    for the other and neither is aborted."""
+    import threading
+
+    from traust_core.v1.models.findings import ReviewItem
+    from traust_core.v1.models.identity import Principal
+    from traust_core.v1.models.vocabulary import ReviewItemStatus
+    from traust_core.v1.services.findings.review import FindingReview
+
+    if context.database.dialect.name != "postgresql":
+        pytest.skip("SQLite has one writer")
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(web), ref, container)
+    item = _review_of(context, old)
+    locked, go = threading.Event(), threading.Event()
+    real = FindingReview.resolve
+
+    def paused(
+        self: FindingReview,
+        review_item_id: UUID,
+        statement: RecordDecision,
+        principal: Principal,
+        *,
+        status: ReviewItemStatus = ReviewItemStatus.ACCEPTED,
+    ) -> ReviewItem:
+        resolved = real(self, review_item_id, statement, principal, status=status)
+        if threading.current_thread().name == "answering":  # the finding locked, not committed
+            locked.set()
+            go.wait(10)
+        return resolved
+
+    monkeypatch.setattr(FindingReview, "resolve", paused)
+    failures: list[BaseException] = []
+
+    def answering() -> None:
+        try:
+            _answer(context, item, old, AttestationDecision.CONFIRM)
+        except BaseException as error:
+            failures.append(error)
+            locked.set()
+
+    def recording() -> None:
+        try:
+            locked.wait(10)
+            api = held | {"locations": [{"path": "package.json"}, {"path": "api/package.json"}]}
+            record(context, report(api | {"title": "another re-audit"}), ref, container)
+        except BaseException as error:
+            failures.append(error)
+
+    threads = [
+        threading.Thread(target=answering, name="answering"),
+        threading.Thread(target=recording, name="recording"),
+    ]
+    for thread in threads:
+        thread.start()
+    threads[1].join(2)
+    go.set()
+    for thread in threads:
+        thread.join(30)
+    assert failures == []
+
+
+def test_two_held_audits_proposing_one_identity_both_keep_their_rows(
+    context: Context, ref: UUID
+) -> None:
+    """Two re-audits hold one finding at the same new identity. Confirming moves it once (the
+    second step moves nothing), and both audits, admitted after the move, bind it."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    one = record(context, report(web), ref, container)
+    two = record(context, report(web | {"title": "the same, re-audited again"}), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert len(uow.decisions.list_moves([old])) == 1
+    assert _rows(context, first) == _rows(context, one) == _rows(context, two) == [old]
+
+
+def test_a_tied_alias_never_lets_a_held_row_borrow_its_siblings_finding(
+    context: Context, ref: UUID
+) -> None:
+    """A re-audit holds A (a path row, its advisory id not kept) as a finding's move and admits
+    B as the kept advisory's exposure. A feed keeps A's id as the advisory's alias, dated the
+    audit's own instant. Read back, the held A binds nothing: a tied link is a fallback, and
+    never names a finding another row names by its own identity."""
+    container = AssessmentKind.CONTAINER
+    row_a = _widget("A-1", "package.json", advisory=ALIAS)
+    first = record(context, report(row_a), ref, container)
+    (old,) = _occurrences(context, first.id)
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+    wider = row_a | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    row_b = _widget("B-1", "tools/package.json") | {"title": "another manifest's widget"}
+    again = record(context, report(wider, row_b), ref, container)
+    (exposure,) = _occurrences(context, again.id)
+    assert exposure != old
+    with SqlTraustUnitOfWork(context.database) as uow:
+        audit_at = uow.assessments.get(again.id).created_at
+        table = uow.advisories.table
+        uow.connection.execute(
+            table.insert().values(identifier=ALIAS, alias_of_id=advisory_id, created_at=audit_at)
+        )
+        uow.commit()
+    assert _rows(context, again) == [None, exposure]

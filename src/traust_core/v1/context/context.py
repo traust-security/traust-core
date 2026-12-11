@@ -1518,6 +1518,7 @@ class Context:
                 comment_sources(self.forge_api, clock=self.clock),
                 StatementPolicy(),
                 settle_move=findings.settle_move,
+                hold_settlement=findings.hold_settlement,
             ),
             exposure=exposure,
             checkouts=self.checkouts,

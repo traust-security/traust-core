@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import time
 from collections.abc import Collection
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 import sqlalchemy as sa
 
-from traust_core.v1.errors import ConflictError
 from traust_core.v1.models.dependencies import Advisory
 from traust_core.v1.repositories.tables import (
     TRAUST,
@@ -18,9 +16,6 @@ from traust_core.v1.repositories.tables import (
     timestamp_column,
     uuid_column,
 )
-
-# how long a SQLite recording waits for the millisecond clock to pass the newest link
-_CLOCK_WAIT_S = 0.25
 
 ADVISORY = TableSpec(
     TRAUST,
@@ -45,10 +40,13 @@ class AdvisoryRepository(RecordRepository[Advisory], Protocol):
 
     def get_or_add(self, record: Advisory) -> Advisory: ...
     def lock_links(self) -> None:
-        """Until the transaction ends, the one writer of advisory links or recorder reading
-        them (PostgreSQL's lock; SQLite has one writer, and this waits for its clock to pass the
-        newest link): a link is visible to a recording exactly when its `created_at` precedes
-        the recording's audit."""
+        """Until the transaction ends, the one writer of advisory links, recorder reading them
+        or settlement (PostgreSQL's transaction lock; SQLite has one writer)."""
+        ...
+
+    def clock_past_links(self) -> bool:
+        """Whether the database clock has passed the newest advisory and link (always, on
+        PostgreSQL: its lock orders them): SQLite's is millisecond-grained."""
         ...
 
 
@@ -79,25 +77,19 @@ class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
                 sa.func.hashtext("traust.advisory"), sa.func.hashtext("links")
             )
             self._execute("lock advisory links", sa.select(lock))
-            return
-        # SQLite has one writer, and its clock is millisecond-grained: wait for the clock to
-        # pass the newest advisory, link or recorded move, so what this transaction writes next
-        # is dated strictly after every link it can read and every move settled before it
+
+    def clock_past_links(self) -> bool:
+        if self._connection.dialect.name != "sqlite":
+            return True
         newest = (
             "SELECT max(at) FROM (SELECT max(created_at) AS at FROM advisory "
-            "UNION ALL SELECT max(created_at) FROM advisory_package "
-            "UNION ALL SELECT max(created_at) FROM decision WHERE from_fingerprint IS NOT NULL)"
+            "UNION ALL SELECT max(created_at) FROM advisory_package)"
         )
-        now = "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')"
-        # a clock set back past the newest link never holds SQLite's one writer slot for long
-        deadline = time.monotonic() + _CLOCK_WAIT_S
-        while True:
-            latest = self._execute("newest advisory link", newest).scalar()
-            if latest is None or str(latest) < str(self._execute("now", now).scalar()):
-                return
-            if time.monotonic() > deadline:
-                raise ConflictError(
-                    "the database clock is behind the newest advisory link; retry once it "
-                    "has passed it"
-                )
-            time.sleep(0.001)
+        return _clock_past(self, newest)
+
+
+def _clock_past(repository: SqlTableRepository[Any], newest: str) -> bool:
+    """Whether SQLite's millisecond clock has passed the newest row `newest` reads."""
+    latest = repository._execute("newest row", newest).scalar()
+    now = repository._execute("now", "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").scalar()
+    return latest is None or str(latest) < str(now)
