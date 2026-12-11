@@ -110,14 +110,18 @@ def scanner_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead
     return split_candidates(found)
 
 
-def _paths(artifact: Mapping[str, Any]) -> list[str]:
-    """Where grype found the package (`artifact.locations[].path`)."""
+def _paths(artifact: Mapping[str, object]) -> list[str]:
+    """Where grype found the package (`artifact.locations[].path`), each a non-empty string;
+    any other shape grype's JSON might carry there is left out."""
     listed = artifact.get("locations")
-    return [
-        path
-        for where in (listed if isinstance(listed, list) else [])
-        if isinstance(where, Mapping) and (path := text(where.get("path")))
-    ]
+    if not isinstance(listed, list):
+        return []
+    paths: list[str] = []
+    for where in listed:
+        path = where.get("path") if isinstance(where, Mapping) else None
+        if isinstance(path, str) and (stated := path.strip()):
+            paths.append(stated)
+    return paths
 
 
 def scan(

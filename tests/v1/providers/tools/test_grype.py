@@ -219,3 +219,22 @@ def test_a_distro_matchs_distribution_is_its_purls_namespace_in_lower_case() -> 
     assert (distro.distribution, distro.locations) == ("vendor-a", ("/var/lib/rpm/rpmdb.sqlite",))
     assert distro.purl == "pkg:rpm/Vendor-A/libexample@1.0-1?arch=x86_64"
     assert (npm.distribution, npm.fork) == (None, None)
+
+
+def test_a_package_location_is_a_stated_path_and_nothing_else() -> None:
+    """grype's JSON is read as untyped data: a location counts only as a non-empty string path;
+    a number, an object, a blank or a missing path is left out."""
+    from traust_core.v1.providers.tools.grype import _paths
+
+    artifact: dict[str, object] = {
+        "locations": [
+            {"path": " /usr/lib/libexample.so "},
+            {"path": 7},
+            {"path": {"nested": "x"}},
+            {"path": "  "},
+            {},
+            "not-a-location",
+        ]
+    }
+    assert _paths(artifact) == ["/usr/lib/libexample.so"]
+    assert _paths({"locations": "not-a-list"}) == []

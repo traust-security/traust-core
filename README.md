@@ -503,11 +503,12 @@ deterministic; a SQLite recording or settlement waits for its clock to pass the 
 move, so a report admitted after one is dated after it. A report admitted while a review was
 pending reads the identity the finding held then. So two findings swapping identities through a third leave each report one reading, and
 a held row binds nothing until it is settled. A row stating a distro purl in a report admitted
-before the distribution was part of the identity names the finding the report admitted at the
-bare key, whatever it has done since. That fallback, like a tied link's, applies only to a
-report admitted before the store took `0013` (its stamp), by the Core that keyed no
-distribution and never waited out a tied clock; a later report's rows name their findings by
-their own identity or are held, so a held row never borrows its sibling's. The child, else the base. `advisory` and
+before the distribution was part of the identity (or by an older Core redeployed against the
+store since: contracts tolerate a store ahead of its Core) names the finding the report admitted
+at the bare key, whatever it has done since. That fallback, like a tied link's, takes an
+exposure before a path and a finding no other row names before one another row names, and never
+binds a row a pending rebaseline review holds (as settling reads it), so a held row never
+borrows its sibling's. The child, else the base. `advisory` and
 `advisory_package` are append-only (contracts `0012`), and feed link writes and recordings take
 one transaction-scoped lock on PostgreSQL (`AdvisoryRepository.lock_links`); on SQLite a
 recording takes write intent before it reads. Either waits (a bounded time, else it is refused

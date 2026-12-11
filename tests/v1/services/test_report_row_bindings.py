@@ -1017,7 +1017,7 @@ def test_a_link_tied_with_an_older_audit_still_binds_the_exposure_it_admitted(
     """An audit recorded before recordings waited out a tied clock saw a package link dated its
     own instant, and admitted B as that exposure. Read back, B's row still names it: a tied
     link counts when nothing else binds the row."""
-    from tests.v1.conftest import lift_append_only_guards, upgraded_to_0013_since_now
+    from tests.v1.conftest import lift_append_only_guards
 
     advisory_id = _store_advisory(context, ADVISORY)
     _link_packages(context, advisory_id, ("npm", "example-widget"))
@@ -1032,7 +1032,6 @@ def test_a_link_tied_with_an_older_audit_still_binds_the_exposure_it_admitted(
         uow.connection.execute(
             table.update().where(table.c.advisory_id == advisory_id).values(created_at=audit_at)
         )
-        upgraded_to_0013_since_now(uow.connection)  # recorded before recordings waited
         uow.commit()
     assert _rows(context, assessment) == [exposure]
     assert context.services().assessment.intake_bindings(assessment.id).findings == {

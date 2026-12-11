@@ -10,7 +10,6 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from tests.v1.conftest import upgraded_to_0013_since_now
 from tests.v1.services import test_assessment_record as recording
 from tests.v1.services.test_assessment_record import record
 from tests.v1.services.test_assessment_record_findings import (
@@ -994,9 +993,10 @@ def test_a_held_distro_row_never_binds_a_bare_sibling_at_its_path(context: Any, 
 def test_a_report_from_before_distributions_still_binds_its_finding(
     context: Any, ref: UUID, kept: bool
 ) -> None:
-    """A report stating a distro purl, admitted before the distribution was part of the
-    finding's identity (filed under the bare key, no package recorded, never re-filed since):
-    its row still names that finding, on every read and on the strict door."""
+    """A report stating a distro purl, admitted by a Core that keyed no distribution (filed
+    under the bare key, no package recorded), whether before this store's upgrade or after it
+    by an older Core redeployed against it (contracts tolerate a store ahead of its Core): its
+    row still names that finding, on every read and on the strict door."""
     from tests.v1.services.test_report_row_bindings import _rows
     from traust_core.v1.models.integrity import FingerprintInput, FingerprintLocation
 
@@ -1032,7 +1032,6 @@ def test_a_report_from_before_distributions_still_binds_its_finding(
             .where(table.c.id == found.id)
             .values(fingerprint=bare.value, package_id=None, distribution=None)
         )
-        upgraded_to_0013_since_now(uow.connection)
         uow.commit()
     assert _rows(context, assessment) == [found.id]
     services = context.services()
@@ -1074,7 +1073,6 @@ def test_a_report_from_before_distributions_binds_after_its_finding_is_re_filed_
             .where(table.c.id == found.id)
             .values(fingerprint=bare.value, package_id=None, distribution=None)
         )
-        upgraded_to_0013_since_now(uow.connection)
         uow.commit()
     (refiled,) = _filed(context, ref, _distro("R-0", path) | {"title": "no package URL"})
     assert refiled.id == found.id and refiled.package_id is not None
@@ -1108,30 +1106,8 @@ def test_a_report_from_before_distributions_binds_both_rows_it_admitted_to_one_f
         both = record(context, report(stated, bare), ref, AssessmentKind.CONTAINER)
     with SqlTraustUnitOfWork(context.database) as uow:
         (found,) = {o.finding_id for o in uow.occurrences.list_for_assessment(both.id)}
-        upgraded_to_0013_since_now(uow.connection)
         uow.commit()
     assert _rows(context, both) == [found, found]
-
-
-def test_a_reports_stamp_read_failing_is_an_error_never_a_missing_stamp(
-    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Reading when the store took 0013 fails loudly (a lock timeout, a lost connection),
-    never reads as a store with no stamp."""
-    import sqlalchemy as sa
-
-    from traust_core.v1.errors import RepositoryError
-
-    real = sa.engine.Connection.execute
-
-    def failing(self: Any, statement: Any, *args: Any, **kwargs: Any) -> Any:
-        if "SELECT applied_at" in str(statement):
-            raise sa.exc.OperationalError(str(statement), {}, Exception("lock timeout"))
-        return real(self, statement, *args, **kwargs)
-
-    monkeypatch.setattr(sa.engine.Connection, "execute", failing)
-    with SqlTraustUnitOfWork(context.database) as uow, pytest.raises(RepositoryError):
-        uow.decisions.moves_since()
 
 
 def test_a_report_from_before_distributions_prefers_its_exposure_over_a_path_sibling(
@@ -1160,7 +1136,6 @@ def test_a_report_from_before_distributions_prefers_its_exposure_over_a_path_sib
         uow.connection.execute(
             table.update().where(table.c.id == by_algo["exposure-v1"]).values(package_id=None)
         )
-        upgraded_to_0013_since_now(uow.connection)
         uow.commit()
     (claimed,) = _filed(context, ref, stated | {"title": "claimed by vendor-a"})
     assert claimed.id == by_algo["exposure-v1"] and claimed.distribution == "vendor-a"
@@ -1201,7 +1176,46 @@ def test_a_report_from_before_0013_prefers_a_tied_exposure_over_a_path_sibling(
             .where(table.c.identifier == "GHSA-2099-wdgt-0101")
             .values(created_at=audit_at)
         )
-        upgraded_to_0013_since_now(uow.connection)
         uow.commit()
     assert set(by_algo) == {"exposure-v1", "v3"}
     assert _rows(context, first) == [by_algo["exposure-v1"], by_algo["v3"]]
+
+
+def test_a_report_from_before_0013_never_binds_a_tied_exposure_its_sibling_names(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-upgrade audit admitted a distro row stating an advisory id it didn't keep by its
+    bare path, and a sibling stating the kept advisory as its exposure. A feed then keeps the
+    first id as the advisory's alias, dated the audit's own instant. Read back, the distro row
+    keeps its path finding: the tied exposure is the sibling's own."""
+    from tests.v1.conftest import lift_append_only_guards
+    from tests.v1.services.test_report_row_bindings import _rows
+    from traust_core.v1.models.dependencies import Advisory
+    from traust_core.v1.services.findings import exposures, intake
+
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("rpm", "example-lib"))
+    unknown = "GHSA-2099-wdgt-0101"
+    stated = _distro(
+        "R-A", "usr/lib/libexample.so", purl="pkg:rpm/vendor-a/example-lib@1.0-1", advisory=unknown
+    )
+    sibling = _distro("R-B", "usr/lib64/libexample.so") | {"title": "the kept advisory"}
+    with monkeypatch.context() as before:  # the Core before keyed no distribution
+        before.setattr(intake, "_path_distribution", lambda candidate: None)
+        before.setattr(exposures, "stated_distribution", lambda candidate, ecosystem: None)
+        first = record(context, report(stated, sibling), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        by_algo = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(first.id)
+        }
+        audit_at = uow.assessments.get(first.id).created_at
+        alias = uow.advisories.get_or_add(Advisory(identifier=unknown, alias_of_id=advisory_id))
+        lift_append_only_guards(uow.connection, "advisory")  # dated the audit's own instant
+        table = uow.advisories.table
+        uow.connection.execute(
+            table.update().where(table.c.id == alias.id).values(created_at=audit_at)
+        )
+        uow.commit()
+    assert set(by_algo) == {"exposure-v1", "v3"}
+    assert _rows(context, first) == [by_algo["v3"], by_algo["exposure-v1"]]

@@ -119,6 +119,8 @@ class FindingIntake:
         self._cvss = cvss
         self._inventory = Inventory(uow)
         self._log = AssessmentLog(uow)
+        # the rows of an assessment a pending rebaseline review holds (FindingService sets it)
+        self.held_rows: Callable[[Assessment], set[MoveKey]] | None = None
         self._identity = identity
         self._taxonomy = taxonomy
         self._objects = objects
@@ -407,17 +409,13 @@ class FindingIntake:
             repository_id = repository.id
             identities, _ = self._claimed_identities(uow, repository_id)
             held = self._identities_at(uow, assessment, admitted_at)
-            # a report admitted before this store took 0013 (the Core that keys a distro
-            # package by its distribution and waits out a tied clock) may name its findings as
-            # they were keyed then, or by a link dated its own instant; a later one never does:
-            # its rows name theirs by their own identity, or are held
-            since = uow.decisions.moves_since()
             assert assessment.created_at is not None
-            earlier = since is not None and assessment.created_at < since
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
 
-            def admitted_by(candidate: FindingCandidate) -> tuple[frozenset[UUID], set[UUID]]:
+            def admitted_by(
+                candidate: FindingCandidate,
+            ) -> tuple[frozenset[UUID], set[UUID], MoveKey]:
                 """The findings the row names by its own identity (under each URL the
                 repository had), and those it names as keyed before a distro package's
                 distribution was part of its identity, as a report admitted before then
@@ -431,7 +429,7 @@ class FindingIntake:
                 legacy = {
                     f for v in variants for x in v[1:] for f in held.get((x.algo, x.value), ())
                 }
-                return found, legacy
+                return found, legacy, move_key(checked.label, key)
 
             reported = (
                 FindingCandidate.of_scan(doc.findings, repository_id)
@@ -451,33 +449,36 @@ class FindingIntake:
                     tied.extend(exposures.with_exposures(doc, reported, advisories, as_of=after))
                 return tied[n]
 
-            named: list[tuple[frozenset[UUID], set[UUID]]] = []
+            named: list[tuple[frozenset[UUID], list[set[UUID]], MoveKey | None]] = []
             for n, (plain, candidate) in enumerate(zip(reported, filed, strict=True)):
                 found: frozenset[UUID] | None = None
-                # a report from before 0013 falls back, in order, to its exposure's legacy key
-                # (as read strictly), the exposure a link dated its own instant names (or that
-                # one's legacy key), then its path's legacy key: an exposure before a path
+                # a row its own identity names no finding for falls back, in order, to its
+                # exposure's legacy key (as read strictly), the exposure a link dated its own
+                # instant names (or that one's legacy key), then its path's legacy key: an
+                # exposure before a path (`fallen`), unless a pending review holds it
                 by_exposure: list[set[UUID]] = []
                 by_path: list[set[UUID]] = []
                 refused: ValidationError | None = None
+                row: MoveKey | None = None  # as a held move names it: its filed identity
                 tries = [candidate] if candidate is not plain else []
                 tries.append(plain)
                 for tried in tries:
                     try:
-                        bound, older = admitted_by(tried)
+                        bound, older, key = admitted_by(tried)
                     except ValidationError as error:
                         refused = error
                         continue
+                    row = row or key
                     (by_path if tried.exposure is None else by_exposure).append(older)
                     if bound or found is None:
                         found = bound
                     if bound:
                         break
-                if earlier and not found and plain.package is not None:
+                if not found and plain.package is not None:
                     tie = at_tie(n)
                     if tie != candidate and tie != plain:
                         try:
-                            bound, older = admitted_by(tie)
+                            bound, older, _ = admitted_by(tie)
                             (by_path if tie.exposure is None else by_exposure).append(
                                 set(bound) or older
                             )
@@ -488,8 +489,25 @@ class FindingIntake:
                     raise UnboundRowError(
                         f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
-                named.append((found, next((f for f in by_exposure + by_path if f), set())))
-        return [found or (frozenset(legacy) if earlier else frozenset()) for found, legacy in named]
+                named.append((found, by_exposure + by_path, row))
+        if all(found for found, _, _ in named):
+            return [found for found, _, _ in named]
+        # a row a pending rebaseline review holds binds nothing until its review settles,
+        # never by a fallback; read only when a row needs one
+        held_rows = self.held_rows(assessment) if self.held_rows is not None else set()
+        # else the first fallback naming a finding no other row names by its own identity;
+        # one another row names only when nothing else matches (two rows admitted to one
+        # finding, as a Core keying no distribution did)
+        owned = {f for found, _, _ in named for f in found}
+
+        def fallen(fallbacks: list[set[UUID]]) -> frozenset[UUID]:
+            free = next((f - owned for f in fallbacks if f - owned), None)
+            return frozenset(free if free is not None else next((f for f in fallbacks if f), ()))
+
+        return [
+            found or (frozenset() if row in held_rows else fallen(fallbacks))
+            for found, fallbacks, row in named
+        ]
 
     def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
         """The candidate's identity under one URL, and for a distro package as keyed before its

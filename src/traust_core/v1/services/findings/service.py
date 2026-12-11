@@ -34,6 +34,7 @@ from traust_core.v1.models.assessment import (
     REBASELINED_KINDS,
     RECORDED_SCHEMAS,
     REPORTED_FINDINGS,
+    Assessment,
     AssessmentKind,
 )
 from traust_core.v1.models.common import (
@@ -106,7 +107,7 @@ from traust_core.v1.services.findings.claims import FindingClaims, retained_clai
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import hold_links, with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
-from traust_core.v1.services.findings.identity import moved, primary_cwe
+from traust_core.v1.services.findings.identity import MoveKey, moved, primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
     CWE_IDENTIFIER,
@@ -307,6 +308,8 @@ class FindingService:
             PublishSpecs(*(PublishSpec(artifact) for artifact in types)), objects, uow
         )
         self.intake = intake
+        # a report's rows a pending rebaseline review holds bind no finding by a fallback
+        intake.held_rows = self._held_rows
         self.decisions = decisions
         self.review = review
         self.precedents = precedents
@@ -586,6 +589,28 @@ class FindingService:
                 created += taken.created
             uow.commit()
         return IntakeResult(findings=findings, created=tuple(dict.fromkeys(created)))
+
+    def _held_rows(self, assessment: Assessment) -> set[MoveKey]:
+        """The rows of an assessment a pending rebaseline review holds (`move_key`: label and
+        identity), as settling would read them (`_held`): only a review opened at or before
+        the audit can hold its rows."""
+        assert assessment.created_at is not None and assessment.id is not None
+        repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
+        with self._uow as uow:
+            ids = [f.id for f in uow.findings.list_for_repository(repository_id) if f.id]
+            pending = [
+                i
+                for i in uow.review_items.pending_for_findings(ids)
+                if i.reason == REBASELINE_MAPPING
+                and i.created_at is not None
+                and i.created_at <= assessment.created_at
+            ]
+        return {
+            moved(move)
+            for item in pending
+            for audit, _, move in self._held(item)
+            if audit == assessment.id
+        }
 
     def _held(self, item: ReviewItem) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
         """Every row still held under this review, oldest audit first, in row order, with the

@@ -354,14 +354,3 @@ def _guard_as_of(script: str, trigger: str) -> str:
     [upgrade] = [u for u in contracts.shipped_db_upgrades(Dialect.SQLITE) if u.name == script]
     *_, created = [s for s in upgrade.statements if f"CREATE TRIGGER {trigger}" in s]
     return created
-
-
-def upgraded_to_0013_since_now(connection: Any) -> None:
-    """The store took contracts 0013 after every report recorded so far, as a store upgraded
-    from before it did: those reports were admitted by the Core before it."""
-    sqlite = connection.dialect.name == "sqlite"
-    table = "db_upgrade" if sqlite else "traust.db_upgrade"
-    later = "2999-01-01T00:00:00.000Z" if sqlite else "2999-01-01T00:00:00+00:00"
-    connection.exec_driver_sql(
-        f"UPDATE {table} SET applied_at = '{later}' WHERE name = '0013_decision_rebaseline_move'"
-    )
