@@ -934,8 +934,9 @@ def test_a_report_of_the_finding_while_its_move_is_held_keeps_its_row(
 ) -> None:
     """A re-audit holds the finding's move to a second manifest; before anyone answers, a later
     audit reports it at the identity it still holds and is admitted. Confirming moves it to the
-    held audit's identity and back at the later audit's, so it ends on the newest audit's
-    identity and every report's row binds it."""
+    held audit's identity: the later report, admitted while the review was pending, still reads
+    the identity the finding held then (a move applies to its own audit's report and to reports
+    recorded after its settlement, traust-contracts#221), and every report's row binds it."""
     container = AssessmentKind.CONTAINER
     held = _widget("H-1", "package.json")
     held["dependency"].pop("ecosystem")
@@ -950,6 +951,211 @@ def test_a_report_of_the_finding_while_its_move_is_held_keeps_its_row(
     assert _rows(context, later) == [old]
     _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
     with SqlTraustUnitOfWork(context.database) as uow:
-        assert uow.findings.get(old).fingerprint == original
-        assert len(uow.decisions.list_moves([old])) == 2
+        [move] = uow.decisions.list_moves([old])
+        assert uow.findings.get(old).fingerprint == move.to_fingerprint != original
     assert _rows(context, first) == _rows(context, moved) == _rows(context, later) == [old]
+    after = record(context, report(wider | {"title": "after the settlement"}), ref, container)
+    assert _rows(context, after) == [old]
+
+
+def test_a_clock_behind_the_newest_link_refuses_a_recording_promptly(
+    context: Context, ref: UUID
+) -> None:
+    """SQLite: a link dated ahead of the database clock (a clock set back since) never holds
+    the one writer slot. The recording waits a bounded time, then is refused to retry."""
+    import threading
+    from datetime import UTC, datetime, timedelta
+
+    from traust_core.v1.errors import ConflictError
+
+    if context.database.dialect.name != "sqlite":
+        pytest.skip("PostgreSQL serializes on its lock, never on its clock")
+    advisory_id = _store_advisory(context, ADVISORY)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        table = uow.advisories.table
+        ahead = datetime.now(UTC) + timedelta(days=1)
+        uow.connection.execute(
+            table.insert().values(identifier=ALIAS, alias_of_id=advisory_id, created_at=ahead)
+        )
+        uow.commit()
+    outcome: list[BaseException | None] = []
+
+    def recording() -> None:
+        try:
+            record(context, report(_widget("A-1", "package.json")), ref, CODE)
+            outcome.append(None)
+        except BaseException as error:
+            outcome.append(error)
+
+    thread = threading.Thread(target=recording, daemon=True)
+    thread.start()
+    thread.join(10)
+    assert not thread.is_alive()
+    [refused] = outcome
+    assert isinstance(refused, ConflictError) and "clock" in str(refused)
+
+
+def test_a_link_tied_with_an_older_audit_still_binds_the_exposure_it_admitted(
+    context: Context, ref: UUID
+) -> None:
+    """An audit recorded before recordings waited out a tied clock saw a package link dated its
+    own instant, and admitted B as that exposure. Read back, B's row still names it: a tied
+    link counts when nothing else binds the row."""
+    from tests.v1.conftest import lift_append_only_guards
+
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+    row_b = _widget("B-1", "package.json")
+    row_b["dependency"].pop("ecosystem")
+    assessment = record(context, report(row_b), ref, CODE)
+    (exposure,) = _by_algo(context, assessment.id).values()
+    with SqlTraustUnitOfWork(context.database) as uow:  # dated as a tied clock dated it
+        audit_at = uow.assessments.get(assessment.id).created_at
+        lift_append_only_guards(uow.connection, "advisory_package")
+        table = uow.advisory_packages.table
+        uow.connection.execute(
+            table.update().where(table.c.advisory_id == advisory_id).values(created_at=audit_at)
+        )
+        uow.commit()
+    assert _rows(context, assessment) == [exposure]
+    assert context.services().assessment.intake_bindings(assessment.id).findings == {
+        "B-1": exposure
+    }
+
+
+def test_a_report_recorded_while_a_move_is_settling_keeps_its_row(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PostgreSQL: while a confirmed move is settling (its move written, not yet committed), a
+    later audit reports the finding at the identity it still reads. Settlement and
+    recording take one lock, so the audit records after the move and its rows bind on the
+    strict door, never naming the finding at an identity it had left."""
+    import threading
+
+    from traust_core.v1.services.findings.intake import FindingIntake
+
+    if context.database.dialect.name != "postgresql":
+        pytest.skip("SQLite has one writer")
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    wider = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(wider), ref, container)
+    item = _review_of(context, old)
+    read, go = threading.Event(), threading.Event()
+    real = FindingIntake.accept
+
+    def paused(self: FindingIntake, *args: Any, **kwargs: Any) -> Any:
+        if threading.current_thread().name == "settling":  # its moves written, not committed
+            read.set()
+            go.wait(10)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(FindingIntake, "accept", paused)
+    recorded: list[Assessment] = []
+    failures: list[BaseException] = []
+
+    def settling() -> None:
+        try:
+            _answer(context, item, old, AttestationDecision.CONFIRM)
+        except BaseException as error:
+            failures.append(error)
+            read.set()
+
+    def recording() -> None:
+        try:
+            read.wait(10)
+            again = held | {"title": "reported again while settling"}
+            recorded.append(record(context, report(again), ref, container))
+        except BaseException as error:
+            failures.append(error)
+
+    threads = [
+        threading.Thread(target=settling, name="settling"),
+        threading.Thread(target=recording, name="recording"),
+    ]
+    for thread in threads:
+        thread.start()
+    threads[1].join(2)  # without the lock the audit records while the move is settling
+    go.set()
+    for thread in threads:
+        thread.join(30)
+    assert failures == []
+    [later] = recorded
+    services = context.services()
+    services.findings.intake.row_findings(
+        later,
+        services.assessment.report(later.id),
+        strict=True,
+        advisories=services.findings._advisories,
+    )
+
+
+def test_a_move_settled_from_another_repositorys_assessment_is_refused(
+    context: Context, ref: UUID
+) -> None:
+    """A move's audit is an assessment of the finding's own repository (owner decision on
+    traust-contracts#221): one naming another repository's is refused and records nothing."""
+    from tests.v1.repositories.tables.conftest import Seed
+    from tests.v1.services.findings.test_rebaseline import attest
+    from traust_core.v1.errors import ValidationError
+    from traust_core.v1.models.findings import IdentityMove
+
+    container = AssessmentKind.CONTAINER
+    first = record(context, report(finding("X-1", "src/x.py")), ref, container)
+    (found,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        seed = Seed(uow)
+        elsewhere = seed.repository_ref(seed.repository(url="https://forge.example/org/other"))
+        foreign = seed.assessment(elsewhere, kind="container")
+        uow.commit()
+    assert foreign.id is not None
+    services = context.services()
+    move = IdentityMove(
+        finding_id=found,
+        label="X-1",
+        fingerprint_algo="v3",
+        fingerprint="0" * 64,
+        matched_by="path_set",
+    )
+    with pytest.raises(ValidationError, match="another repository's assessment"):
+        services.findings.intake.rebaseline(
+            [move], attest(services, found), assessment_id=foreign.id
+        )
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.decisions.list_moves([found]) == []
+
+
+def test_a_report_admitted_in_the_moves_own_millisecond_reads_its_from(
+    context: Context, ref: UUID
+) -> None:
+    """SQLite's clock is millisecond-grained: a report admitted in the same millisecond as a
+    move's decision reads the move's `from` side, the safe side (owner decision 2026-12-11;
+    the tie never counts as after the move), so the report that held the finding at its old
+    identity still binds it."""
+    from tests.v1.conftest import lift_append_only_guards
+
+    if context.database.dialect.name != "sqlite":
+        pytest.skip("the tie is SQLite's millisecond clock")
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    wider = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    record(context, report(wider), ref, container)
+    tied = record(context, report(held | {"title": "reported at its old identity"}), ref, container)
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:  # admitted in the move's millisecond
+        [move] = uow.decisions.list_moves([old])
+        lift_append_only_guards(uow.connection, "assessment")
+        table = uow.assessments.table
+        uow.connection.execute(
+            table.update().where(table.c.id == tied.id).values(created_at=move.created_at)
+        )
+        uow.commit()
+        tied = uow.assessments.get(tied.id)
+    assert tied.created_at == move.created_at
+    assert _rows(context, tied) == [old]

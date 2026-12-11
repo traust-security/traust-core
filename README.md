@@ -495,15 +495,24 @@ and never today's feed. A row's child is the exposure its stated dependency was 
 read as the store held it when its audit was recorded (`with_exposures(as_of=...)`); its base
 is its own `v3`, unchanged. Each is looked up exactly among the identities the findings this
 assessment admitted held when it was admitted, and retained claims'. A recorded move applies to
-reports of its own audit (`move_assessment_id`) and of assessments recorded after it, in
-assessment order (`created_at`, then `id`); an earlier report reads the move's `from` (contracts
-`0013`). So two findings swapping identities through a third leave each report one reading, and
-a held row binds nothing until it is settled. The child, else the base. `advisory` and
+its own audit's report (`move_assessment_id`) and to reports recorded after the move's decision,
+its settlement; any other report reads the move's `from` (contracts `0013`, as
+traust-contracts#221 settled it). A report admitted in the same millisecond as a move's decision
+reads its `from`, the safe side, so the order is deterministic; a SQLite recording waits for its
+clock to pass the newest recorded move, so a report recorded after one is dated after it. A
+report admitted while a review was pending reads the identity the finding held then. So two findings swapping identities through a third leave each report one reading, and
+a held row binds nothing until it is settled. A row stating a distro purl in a report admitted
+before the distribution was part of the identity names the finding at the bare key when a
+recorded claim moved it from there or it was never re-filed (no package recorded), and never
+a finding another row of the report names by its own identity. The child, else the base. `advisory` and
 `advisory_package` are append-only (contracts `0012`), and feed link writes and recordings take
 one transaction-scoped lock on PostgreSQL (`AdvisoryRepository.lock_links`); on SQLite a
-recording takes write intent before it reads, and waits for the millisecond clock to pass the
-newest link. So a link is visible to a recording exactly when it is dated strictly before the
-recording's audit, and the store as of then is exact. Every read
+recording takes write intent before it reads, and waits (a bounded time, else it is refused to
+retry) for the millisecond clock to pass the newest link. So a link is visible to a recording
+exactly when it is dated strictly before the recording's audit, and the store as of then is
+exact; a link dated an older audit's own instant counts only when nothing else binds the row.
+Settlement takes the same lock, so no audit admits the finding at its old identity while a
+move settles. Every read
 binds rows this way: the `intake_bindings` doors, a finding's page row, a replay of a report or
 vuln scan (read before any feed is), and settlement. Recording checks the purl; reading a
 recorded report back (its identity, its bindings) never does. A later filing of the finding
@@ -527,12 +536,12 @@ audit is written, so settling finds the audits recorded since; a held row is ide
 was held, by the store as of its audit (`with_exposures(as_of=...)`), never by links added
 since. The ladder never proposes a fork as an import's move, nor one distribution's package as
 another's. Settling moves the finding through each held audit's identity in turn, in
-assessment order, back onto one it left too, and back to the identity it held at each audit
-that reported it while the move was held; an exposure identity links its own advisory, and leaving one
+assessment order, back onto one it left too; an exposure identity links its own advisory, and leaving one
 for a path identity drops it. A settled move is recorded by Core's own `baseline_rewrite`
 decision (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`, `from_fingerprint`,
 `to_fingerprint_algo`, `to_fingerprint` and `move_assessment_id`, the held audit the step is
-settled from, or the claiming report; its `statement_key` covers them and its time), beside
+settled from, or the claiming report, always one of the finding's own repository; its
+`statement_key` covers them and its time), beside
 the person's decision, so a stored report's rows still bind the finding under every
 fingerprint it has had. Intake never files under a recorded `from`: a new filing there is a
 new finding. A producer's stamp on a fork row may be the

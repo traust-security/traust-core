@@ -4,7 +4,7 @@ import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -377,63 +377,88 @@ class FindingIntake:
             assert repository.id is not None
             repository_id = repository.id
             identities, _ = self._claimed_identities(uow, repository_id)
-            held, steps = self._identities_at(uow, assessment, admitted)
+            held, steps, bare = self._identities_at(uow, assessment, admitted)
             prior = self._inventory.prior_urls(repository_id)
+            urls = (repository.url, *prior)
 
-            def admitted_by(candidate: FindingCandidate) -> frozenset[UUID]:
+            def admitted_by(candidate: FindingCandidate) -> tuple[frozenset[UUID], set[UUID]]:
+                """The findings the row names by its own identity (under each URL the
+                repository had), and those it may name as keyed before a distro package's
+                distribution was part of its identity: a finding a recorded claim moved from
+                that key onto the row's own, or one never re-filed since (no package
+                recorded), as a report admitted before then names it."""
                 checked = self._validate(candidate)
                 key = self._fingerprint(repository, checked, "intake binding", prior=prior)
-                # under each URL the repository had
-                urls = (repository.url, *prior)
-                own = {(key.algo, key.value)} | {
-                    (k.algo, k.value) for url in urls for k in self._variants(url, checked)[:1]
-                }
+                variants = [self._variants(url, checked) for url in urls]
+                own = {(key.algo, key.value)} | {(v[0].algo, v[0].value) for v in variants}
                 claimed = {identities[k].id for k in own if k in identities} & admitted
-                if found := {f for k in own for f in held.get(k, ())} | claimed:
-                    return frozenset(found)
-                # else as keyed before a distro package's distribution was part of it: only a
-                # finding a recorded claim moved from that key onto this row's own (a report
-                # admitted before the claim), never another finding at the bare key
+                found = frozenset({f for k in own for f in held.get(k, ())} | claimed)
                 legacy = {
-                    (k.algo, k.value) for url in urls for k in self._variants(url, checked)[1:]
-                }
-                return frozenset(
                     f
-                    for k in legacy
+                    for v in variants
+                    for k in ((x.algo, x.value) for x in v[1:])
                     for f in held.get(k, ())
-                    if any((k, o) in steps.get(f, ()) for o in own)
-                )
+                    if f in bare or any((k, o) in steps.get(f, ()) for o in own)
+                }
+                return found, legacy
 
             reported = (
                 FindingCandidate.of_scan(doc.findings, repository_id)
                 if isinstance(doc, VulnFindingsArtifact)
                 else FindingCandidate.of_report(doc.findings, repository_id)
             )
+            assert assessment.created_at is not None
             filed = exposures.with_exposures(doc, reported, advisories, as_of=assessment.created_at)
-            rows: list[frozenset[UUID]] = []
-            for plain, candidate in zip(reported, filed, strict=True):
+            # a link dated the audit's own instant: read as known only when nothing else binds
+            # the row (an assessment recorded before a recording waited out a tied clock), and
+            # read only then
+            tied: list[FindingCandidate] = []
+
+            def at_tie(n: int) -> FindingCandidate:
+                if not tied:
+                    after = assessment.created_at + timedelta(microseconds=1)
+                    tied.extend(exposures.with_exposures(doc, reported, advisories, as_of=after))
+                return tied[n]
+
+            named: list[tuple[frozenset[UUID], set[UUID]]] = []
+            for n, (plain, candidate) in enumerate(zip(reported, filed, strict=True)):
                 found: frozenset[UUID] | None = None
+                legacy: set[UUID] = set()
                 refused: ValidationError | None = None
-                for tried in ((candidate,) if candidate is not plain else ()) + (plain,):
+                tries = [candidate] if candidate is not plain else []
+                tries.append(plain)
+                for tried in tries:
                     try:
-                        bound = admitted_by(tried)
+                        bound, older = admitted_by(tried)
                     except ValidationError as error:
                         refused = error
                         continue
+                    legacy |= older
                     if bound or found is None:
                         found = bound
                     if bound:
                         break
+                if not found and plain.package is not None:
+                    tie = at_tie(n)
+                    if tie != candidate and tie != plain:
+                        try:
+                            bound, older = admitted_by(tie)
+                            legacy |= older
+                            found = bound if bound or found is None else found
+                        except ValidationError as error:
+                            refused = error
                 if found is None:
                     raise UnboundRowError(
-                        f"assessment {assessment.id}: row {len(rows)} has no identity"
+                        f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
-                rows.append(found)
-        return rows
+                named.append((found, legacy))
+        # a legacy key never names a finding another row names by its own identity
+        owned = {f for found, _ in named for f in found}
+        return [found or frozenset(legacy - owned) for found, legacy in named]
 
     def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
-        """The candidate's identity under one URL, and for a distro package's exposure as
-        keyed before its distribution was part of it."""
+        """The candidate's identity under one URL, and for a distro package as keyed before its
+        distribution was part of it."""
         own = self._identity_key(url, candidate)
         exposure = candidate.exposure
         if exposure is not None and exposure.distribution is not None:
@@ -441,18 +466,24 @@ class FindingIntake:
                 update={"exposure": exposure.model_copy(update={"distribution": None})}
             )
             return own, self._identity_key(url, bare)
+        if exposure is None and _path_distribution(candidate) is not None:
+            return own, self._identity_key(url, candidate, undistributed=True)
         return (own,)
 
     def _identities_at(
         self, uow: TraustUnitOfWork, assessment: Assessment, finding_ids: Collection[UUID]
     ) -> tuple[
-        dict[tuple[str, str], set[UUID]], dict[UUID, set[tuple[tuple[str, str], tuple[str, str]]]]
+        dict[tuple[str, str], set[UUID]],
+        dict[UUID, set[tuple[tuple[str, str], tuple[str, str]]]],
+        set[UUID],
     ]:
-        """The identity each finding held when the assessment was admitted (contracts 0013): a
-        recorded move applies to reports of its own audit (`move_assessment_id`) and of
-        assessments recorded after it, in assessment order (`created_at`, then `id`); an
-        earlier report reads the move's `from`. A finding never moved holds its own. Also each
-        finding's recorded steps (from, to)."""
+        """The identity each finding held when the assessment was admitted (contracts 0013, as
+        traust-contracts#221 settled it): a recorded move applies to its own audit's report
+        (`move_assessment_id`) and to reports recorded after the move's decision, its
+        settlement; any other report reads the move's `from`, so one admitted while the review
+        was pending reads the identity the finding held then. A finding never moved holds its
+        own. Also each finding's recorded steps (from, to), and the findings with no package
+        recorded."""
         assert assessment.created_at is not None and assessment.id is not None
         findings = uow.findings.list_by_ids(finding_ids)
         moves: dict[UUID, list[Decision]] = {}
@@ -471,12 +502,18 @@ class FindingIntake:
                 raise IntegrityError(f"decision {move.id}: a recorded move names no audit")
             return audit.created_at, audit.id
 
-        admitted_at = (assessment.created_at, assessment.id)
+        def applies(move: Decision) -> bool:
+            assert move.created_at is not None and assessment.created_at is not None
+            return (
+                move.move_assessment_id == assessment.id or assessment.created_at > move.created_at
+            )
+
         held: dict[tuple[str, str], set[UUID]] = {}
         for finding in findings:
             assert finding.id is not None
-            steps = sorted(moves.get(finding.id, ()), key=lambda m: (order(m), m.created_at))
-            applied = [m for m in steps if order(m) <= admitted_at]
+            # in the order they were settled; one settlement's steps in their audits' order
+            steps = sorted(moves.get(finding.id, ()), key=lambda m: (m.created_at, order(m)))
+            applied = [m for m in steps if applies(m)]
             if applied:
                 last = applied[-1]
                 assert last.to_fingerprint_algo is not None and last.to_fingerprint is not None
@@ -499,7 +536,8 @@ class FindingIntake:
             }
             for finding_id, ms in moves.items()
         }
-        return held, steps_of
+        bare = {f.id for f in findings if f.id is not None and f.package_id is None}
+        return held, steps_of, bare
 
     def _admitted(self, assessment: Assessment) -> list[UUID]:
         assert assessment.id is not None
@@ -1060,8 +1098,15 @@ class FindingIntake:
     ) -> Decision:
         """Core's own `baseline_rewrite` decision on a move: the identity the finding left and
         the one it took (contracts 0013), so every fingerprint the finding has had still names
-        it. A person's decision on the move stays as they made it."""
+        it. A person's decision on the move stays as they made it. Its audit is an assessment
+        of the finding's own repository (traust-contracts#221: the store checks only that it
+        exists, so its sole writer refuses another repository's)."""
         assert finding.id is not None
+        ref_id = self._log.get(audit).repository_ref_id
+        if self._inventory.get_ref(ref_id).repository_id != finding.repository_id:
+            raise ValidationError(
+                f"finding {finding.id}: a move's audit {audit} is another repository's assessment"
+            )
         draft = Decision(
             finding_id=finding.id,
             repository_ref_id=repository_ref_id,

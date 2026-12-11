@@ -987,3 +987,57 @@ def test_a_held_distro_row_never_binds_a_bare_sibling_at_its_path(context: Any, 
     again = record(context, report(held, bare), ref, AssessmentKind.CONTAINER)
     rows = _rows(context, again)
     assert rows[0] is None and rows[1] not in (None, found.id)
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["exposure", "path"])
+def test_a_report_from_before_distributions_still_binds_its_finding(
+    context: Any, ref: UUID, kept: bool
+) -> None:
+    """A report stating a distro purl, admitted before the distribution was part of the
+    finding's identity (filed under the bare key, no package recorded, never re-filed since):
+    its row still names that finding, on every read and on the strict door."""
+    from tests.v1.services.test_report_row_bindings import _rows
+    from traust_core.v1.models.integrity import FingerprintInput, FingerprintLocation
+
+    if kept:
+        _store_advisory(context, ADVISORY)
+    entry = _distro("R-A", "usr/lib/libexample.so", purl="pkg:rpm/vendor-a/example-lib@1.0-1")
+    assessment = record(context, report(entry), ref, AssessmentKind.CONTAINER)
+    (found,) = _filed(context, ref, entry)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
+        advisory = uow.advisories.find_by_identifier(ADVISORY)
+    policy = IdentityPolicy()
+    if kept:
+        assert advisory is not None
+        bare = policy.exposure_key(
+            repository.url,
+            ExposureKey(
+                advisory_id=advisory.id, advisory=ADVISORY, ecosystem="rpm", package="example-lib"
+            ),
+        )
+    else:
+        bare = policy.match_key(
+            FingerprintInput(
+                repo=repository.url,
+                cwes=("CWE-1395",),
+                locations=(FingerprintLocation(path="usr/lib/libexample.so"),),
+            )
+        )
+    with SqlTraustUnitOfWork(context.database) as uow:  # as the store held it then
+        table = uow.findings.table
+        uow.connection.execute(
+            table.update()
+            .where(table.c.id == found.id)
+            .values(fingerprint=bare.value, package_id=None, distribution=None)
+        )
+        uow.commit()
+    assert _rows(context, assessment) == [found.id]
+    services = context.services()
+    strict = services.findings.intake.row_findings(
+        assessment,
+        services.assessment.report(assessment.id),
+        strict=True,
+        advisories=services.findings._advisories,
+    )
+    assert strict == [found.id]
