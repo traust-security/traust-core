@@ -1226,8 +1226,9 @@ def test_a_pre_distribution_reports_exposure_rows_keep_their_exposure_after_a_cl
 ) -> None:
     """A report from the Core that keyed no distribution filed two rows as one advisory's bare
     exposure (one stating vendor-a's purl, one stating none) and a third row, its advisory id
-    not kept, by its bare path. After vendor-a claims the exposure, the purl row still names
-    the exposure, never the path row's finding."""
+    not kept and its purl vendor-a's, by its bare path. After vendor-a claims the exposure, the
+    purl row still names the exposure the store's links named when it was filed, never the path
+    row's finding (which no other row names by its own identity)."""
     from tests.v1.services.test_report_row_bindings import _rows
     from traust_core.v1.services.findings import exposures, intake
 
@@ -1235,7 +1236,9 @@ def test_a_pre_distribution_reports_exposure_rows_keep_their_exposure_after_a_cl
     path = "usr/lib/libexample.so"
     stated = _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib@1.0-1")
     bare = _distro("R-B", path) | {"title": "no package URL"}
-    unknown = _distro("R-C", path, advisory="GHSA-2099-wdgt-0101") | {"title": "unknown id"}
+    unknown = _distro(
+        "R-C", path, advisory="GHSA-2099-wdgt-0101", purl="pkg:rpm/vendor-a/example-lib@1.0-1"
+    ) | {"title": "unknown id"}  # its own key names vendor-a too, so it falls back as well
     with monkeypatch.context() as before:  # the Core before keyed no distribution
         before.setattr(intake, "_path_distribution", lambda candidate: None)
         before.setattr(exposures, "stated_distribution", lambda candidate, ecosystem: None)

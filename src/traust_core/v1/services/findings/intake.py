@@ -449,13 +449,17 @@ class FindingIntake:
                     tied.extend(exposures.with_exposures(doc, reported, advisories, as_of=after))
                 return tied[n]
 
-            named: list[tuple[frozenset[UUID], list[set[UUID]], MoveKey | None]] = []
+            named: list[
+                tuple[frozenset[UUID], list[set[UUID]], list[set[UUID]], MoveKey | None]
+            ] = []
             for n, (plain, candidate) in enumerate(zip(reported, filed, strict=True)):
                 found: frozenset[UUID] | None = None
                 # a row its own identity names no finding for falls back, in order, to its
-                # exposure's legacy key (as read strictly), the exposure a link dated its own
-                # instant names (or that one's legacy key), then its path's legacy key: an
-                # exposure before a path (`fallen`), unless a pending review holds it
+                # exposure's legacy key as read strictly (the row's, whoever else names it),
+                # the exposure a link dated its own instant names (or that one's legacy key),
+                # then its path's legacy key, these two preferring a finding no other row
+                # names (`fallen`); never a row a pending review holds
+                strict: list[set[UUID]] = []  # an exposure's legacy key as the store held it
                 by_exposure: list[set[UUID]] = []
                 by_path: list[set[UUID]] = []
                 refused: ValidationError | None = None
@@ -469,7 +473,7 @@ class FindingIntake:
                         refused = error
                         continue
                     row = row or key
-                    (by_path if tried.exposure is None else by_exposure).append(older)
+                    (by_path if tried.exposure is None else strict).append(older)
                     if bound or found is None:
                         found = bound
                     if bound:
@@ -489,24 +493,30 @@ class FindingIntake:
                     raise UnboundRowError(
                         f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
-                named.append((found, by_exposure + by_path, row))
-        if all(found for found, _, _ in named):
-            return [found for found, _, _ in named]
+                named.append((found, strict, by_exposure + by_path, row))
+        if all(found for found, _, _, _ in named):
+            return [found for found, _, _, _ in named]
         # a row a pending rebaseline review holds binds nothing until its review settles,
         # never by a fallback; read only when a row needs one
         held_rows = self.held_rows(assessment) if self.held_rows is not None else set()
         # else the first fallback naming a finding no other row names by its own identity;
         # one another row names only when nothing else matches (two rows admitted to one
         # finding, as a Core keying no distribution did)
-        owned = {f for found, _, _ in named for f in found}
+        owned = {f for found, _, _, _ in named for f in found}
 
         def fallen(fallbacks: list[set[UUID]]) -> frozenset[UUID]:
             free = next((f - owned for f in fallbacks if f - owned), None)
             return frozenset(free if free is not None else next((f for f in fallbacks if f), ()))
 
+        def fallback(strict: list[set[UUID]], fallbacks: list[set[UUID]]) -> frozenset[UUID]:
+            # an exposure the store's links already named when the report was filed is the
+            # row's, whoever else names it; a tied link's or a path's is only preferred unowned
+            first = next((f for f in strict if f), None)
+            return frozenset(first) if first is not None else fallen(fallbacks)
+
         return [
-            found or (frozenset() if row in held_rows else fallen(fallbacks))
-            for found, fallbacks, row in named
+            found or (frozenset() if row in held_rows else fallback(strict, fallbacks))
+            for found, strict, fallbacks, row in named
         ]
 
     def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:

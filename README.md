@@ -512,9 +512,10 @@ pending reads the identity the finding held then. So two findings swapping ident
 a held row binds nothing until it is settled. A row stating a distro purl in a report admitted
 before the distribution was part of the identity (or by an older Core redeployed against the
 store since: contracts tolerate a store ahead of its Core) names the finding the report admitted
-at the bare key, whatever it has done since. That fallback, like a tied link's, takes an
-exposure before a path and a finding no other row names before one another row names, and never
-binds a row a pending rebaseline review holds (as settling reads it), so a held row never
+at the bare key, whatever it has done since. An exposure the store's links already named
+when the report was filed is the row's whoever else names it; a tied link's exposure, then the
+path, are each preferred when no other row names their finding. No fallback ever binds a row a
+pending rebaseline review holds (as settling reads it), so a held row never
 borrows its sibling's. The child, else the base. `advisory` and
 `advisory_package` are append-only (contracts `0012`), and feed link writes and recordings take
 one transaction-scoped lock on PostgreSQL (`AdvisoryRepository.lock_links`); on SQLite a
