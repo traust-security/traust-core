@@ -67,6 +67,24 @@ class ArtifactRepository(RecordRepository[Artifact], Protocol):
         row (never pruned) and every row published at or after `since`."""
         ...
 
+    def names(self) -> set[str]:
+        """Every row's `uri` and `digest`: the bytes some row names, by key or by content (a
+        row may locate them absolutely); one read of the whole table."""
+        ...
+
+    def names_among(self, names: Collection[str]) -> set[str]:
+        """Those of `names` some row's `uri` or `digest` is."""
+        ...
+
+    def oldest_id(self) -> UUID | None:
+        """The first row ever written: the catalog's fingerprint (the table is append-only)."""
+        ...
+
+    def lock_bytes(self, *, exclusive: bool) -> None:
+        """Writers of new rows hold it shared, the orphan pass exclusive, until the transaction
+        ends; on SQLite the caller's write intent is the lock (needs uow.write())."""
+        ...
+
     def list_for_assessment(
         self,
         assessment_id: UUID,
@@ -192,6 +210,32 @@ class SqlArtifactRepository(SqlAppendOnlyRepository[Artifact]):
         # No DISTINCT: the caller builds a set, and the sort it forces costs seconds at volume.
         stmt = sa.select(c.uri).where(c.kind == kind, kept)
         return set(self._execute(f"uris kept for {kind}", stmt).scalars())
+
+    def names(self) -> set[str]:
+        # No DISTINCT, as for uris_kept: the caller builds a set.
+        rows = self._execute("every name", sa.select(self.table.c.uri, self.table.c.digest))
+        return {name for row in rows for name in row}
+
+    def names_among(self, names: Collection[str]) -> set[str]:
+        if not names:
+            return set()
+        c = self.table.c
+        stmt = sa.select(c.uri, c.digest).where(sa.or_(c.uri.in_(names), c.digest.in_(names)))
+        rows = self._execute(f"names among {len(names)}", stmt)
+        return {name for row in rows for name in row} & set(names)
+
+    def oldest_id(self) -> UUID | None:
+        c = self.table.c
+        stmt = sa.select(c.id).order_by(c.created_at, c.id).limit(1)
+        return self._execute("oldest artifact", stmt).scalar_one_or_none()
+
+    def lock_bytes(self, *, exclusive: bool) -> None:
+        if self._connection.dialect.name == "postgresql":
+            take = (
+                sa.func.pg_advisory_xact_lock if exclusive else sa.func.pg_advisory_xact_lock_shared
+            )
+            lock = take(sa.func.hashtext("traust.artifact.bytes"), 0)
+            self._execute("lock artifact bytes", sa.select(lock))
 
     def latest_for_assessment(self, assessment_id: UUID, kind: str) -> Artifact | None:
         """The assessment's newest document of `kind`; None when it holds none."""

@@ -1372,8 +1372,6 @@ class OpsService:
                         raise ConflictError(f"order {order_id}: run manifest changed while writing")
                     # Published only once the lease and manifest checks pass, inside the order
                     # transaction, so a rejected completion leaves no unattached manifest row.
-                    # NEED(artifacts: orphaned object GC): its staged bytes stay unreferenced
-                    # when this transaction rolls back (as for stage_companion's bytes).
                     update["artifact_id"] = self._manifests.publish_staged(staged).artifact_id
                 uow.run_orders.update(order.model_copy(update=update))
                 for event in spend:
@@ -1595,8 +1593,6 @@ class OpsService:
             if change is not None and order.artifact_id != prior.artifact_id:
                 raise ConflictError(f"order {order_id}: run manifest changed while writing")
             if staged is not None:
-                # NEED(artifacts: orphaned object GC): a refused move leaves its staged bytes
-                # unreferenced when this transaction rolls back (as for stage_companion's bytes).
                 update = {
                     **update,
                     "artifact_id": self._manifests.publish_staged(staged).artifact_id,

@@ -9,6 +9,7 @@ import uuid
 import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from typing import Protocol, runtime_checkable
@@ -59,6 +60,15 @@ class ObjectStore(Protocol):
         ...
 
     def list(self, prefix: str = "") -> Iterator[ObjectKey]: ...
+
+
+@runtime_checkable
+class WriteTimes(Protocol):
+    """Optional: when the bytes at a key were last written, so a pass can spare fresh ones."""
+
+    def written_at(self, key: ObjectKey) -> datetime | None:
+        """The last write's time; None when the key holds no bytes."""
+        ...
 
 
 @runtime_checkable
@@ -196,6 +206,15 @@ class LocalObjectStore:
     def exists(self, key: ObjectKey) -> bool:
         return self._path(self._rooted(missing_ok=True), key).is_file()
 
+    def written_at(self, key: ObjectKey) -> datetime | None:
+        try:
+            modified = self._path(self._rooted(), key).stat().st_mtime
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise RepositoryError(f"LocalObjectStore: stat {key} failed") from e
+        return datetime.fromtimestamp(modified, UTC)
+
     def delete(self, key: ObjectKey) -> None:
         # Silent on a missing key, like every object store's delete: a pass that lost a race
         # reports nothing, and a re-run converges instead of failing. A missing root is not a
@@ -227,12 +246,24 @@ class LocalObjectStore:
             scope = None
         root = self._rooted(missing_ok=True)
         start = root if scope is None else self._path(root, scope)
-        for path in sorted(start.rglob("*")) if start.is_dir() else ():
-            if path.is_file() and not path.is_symlink():
-                try:
-                    yield ObjectKey.parse(path.relative_to(root).as_posix())
-                except ValidationError:
-                    continue
+        if not start.is_dir():
+            return
+
+        def refused(error: OSError) -> None:
+            # a directory the walk cannot read is not an empty one: say so, never skip it
+            raise RepositoryError(f"LocalObjectStore: list {prefix!r} failed") from error
+
+        found = []
+        for directory, _, names in os.walk(start, onerror=refused):
+            for name in names:
+                path = Path(directory) / name
+                if path.is_file() and not path.is_symlink():
+                    found.append(path)
+        for path in sorted(found):
+            try:
+                yield ObjectKey.parse(path.relative_to(root).as_posix())
+            except ValidationError:
+                continue
 
 
 class InMemoryObjectStore:

@@ -283,7 +283,7 @@ from traust_core.v1.services.remediation_scheduling import RemediationScheduling
 from traust_core.v1.services.repo_checkout import RepoCheckoutService
 from traust_core.v1.services.reporting import ReportingService
 from traust_core.v1.services.reports import ReportService
-from traust_core.v1.services.retention import ArtifactRetention
+from traust_core.v1.services.retention import ArtifactRetention, OrphanedObjects
 from traust_core.v1.services.validation import ValidationRecords, ValidationService
 
 log = logging.getLogger(__name__)
@@ -1089,6 +1089,10 @@ class Context:
         if not (windows := self.config.retention.artifacts):
             return None
         return ArtifactRetention(self.object_store, uow, self.clock, windows)
+
+    def orphans(self, uow: AssessmentsUnitOfWork) -> OrphanedObjects:
+        """The pass over staged artifact bytes no row names."""
+        return OrphanedObjects(self.object_store, uow, self.clock)
 
     def services(self) -> Services:
         return self._wire(SqlTraustUnitOfWork(self.database), PortfolioPolicy())

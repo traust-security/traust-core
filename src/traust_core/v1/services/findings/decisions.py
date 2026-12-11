@@ -910,7 +910,9 @@ class FindingDecisions:
         )
         ref = self._objects.put(ObjectKey.parse(f"{TRIAGE}/{digest}.json"), doc.payload)
         artifact = record_artifact(
-            uow, Artifact(assessment_id=triage.id, digest=ref.sha256, kind=TRIAGE, uri=str(ref.key))
+            uow,
+            Artifact(assessment_id=triage.id, digest=ref.sha256, kind=TRIAGE, uri=str(ref.key)),
+            self._objects,
         )
         return triage, artifact, True
 
@@ -1569,6 +1571,7 @@ class FindingDecisions:
                 kind=ValidationArtifact.schema,
                 uri=str(report_ref.key),
             ),
+            self._objects,
         )
         evidence_ref = self._objects.put(
             ObjectKey.parse(f"artifacts/validation-recording/{digest}.json"), raw
@@ -1581,6 +1584,7 @@ class FindingDecisions:
                 kind=VALIDATION_RECORDING,
                 uri=str(evidence_ref.key),
             ),
+            self._objects,
         )
         return assessment, artifact, companion, True
 

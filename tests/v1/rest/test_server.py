@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from datetime import timedelta
 from pathlib import Path
@@ -13,12 +14,20 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import SecretStr
 
+from tests.v1.repositories.tables.conftest import Seed
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.identity import Credential
 from traust_core.v1.providers.model_catalog import RegistryModelCatalog
+from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.rest import server
-from traust_core.v1.services.retention import ArtifactRetention, Pruned, Sweep
+from traust_core.v1.services.retention import (
+    ArtifactRetention,
+    OrphanedObjects,
+    Orphans,
+    Pruned,
+    Sweep,
+)
 
 REGISTRY = Path(__file__).parents[2] / "fixtures" / "operations" / "model-registry.yaml"
 
@@ -192,6 +201,121 @@ def test_sweep_passes_full_through_to_the_pass(
     server.main(["--config", str(config), "sweep", "--full"])
 
     assert asked == [True]
+
+
+@pytest.mark.parametrize(
+    ("argv", "applied", "found", "status"),
+    [
+        (["--orphans"], False, Orphans(listed=9, orphaned=2, young=1), None),
+        (["--orphans", "--apply"], True, Orphans(listed=9, orphaned=2, deleted=2), None),
+        (
+            ["--orphans", "--apply"],
+            True,
+            Orphans(listed=4, orphaned=1, stopped="RepositoryError"),
+            1,
+        ),
+    ],
+)
+def test_sweep_orphans_runs_the_orphan_pass_without_a_retention_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    applied: bool,
+    found: Orphans,
+    status: int | None,
+) -> None:
+    asked: list[bool] = []
+
+    def sweep(*, apply: bool) -> Orphans:
+        asked.append(apply)
+        return found
+
+    monkeypatch.setattr(
+        Context, "orphans", lambda self, uow: cast(OrphanedObjects, SimpleNamespace(sweep=sweep))
+    )
+
+    if status is None:
+        server.main(["--config", str(local(tmp_path)), "sweep", *argv])
+    else:
+        with pytest.raises(SystemExit) as raised:
+            server.main(["--config", str(local(tmp_path)), "sweep", *argv])
+        assert raised.value.code == status
+
+    out = capsys.readouterr().out.strip()
+    assert asked == [applied]
+    assert out.startswith(
+        f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past 7 days, "
+        f"0:00:00, {found.deleted} deleted, {found.young} still inside it"
+    )
+    assert out.endswith("stopped on RepositoryError") is (status is not None)
+
+
+def _orphan_in(tmp_path: Path) -> tuple[Path, Path]:
+    config = local(tmp_path)
+    context = Context(Config.from_file(config))
+    with context.unit_of_work(SqlTraustUnitOfWork) as uow:
+        Seed(uow).artifact(kind="verification", uri="artifacts/verification/anchor.json")
+        uow.commit()
+    orphan = context.config.artifacts_path() / "artifacts" / "verification" / f"{'a' * 64}.json"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_bytes(b"{}")
+    os.utime(orphan, (0, 0))
+    return config, orphan
+
+
+def test_sweep_orphans_binds_then_deletes_an_old_orphan_from_the_configured_store(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, orphan = _orphan_in(tmp_path)
+
+    with pytest.raises(SystemExit, match="orphan sweep refused: the store is not bound"):
+        server.main(["--config", str(config), "sweep", "--orphans", "--apply"])
+    assert orphan.exists()
+
+    server.main(["--config", str(config), "sweep", "--orphans", "--bind", "--apply"])
+
+    out = capsys.readouterr().out
+    assert "the store is bound to catalog" in out and "1 orphaned" in out
+    assert not orphan.exists()
+
+
+@pytest.mark.parametrize(
+    ("argv", "error"),
+    [
+        (["--apply"], "belong to --orphans"),
+        (["--bind"], "belong to --orphans"),
+        (["--orphans", "--full"], "--full belongs to the retention pass"),
+    ],
+)
+def test_sweep_refuses_flags_of_the_other_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], argv: list[str], error: str
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        server.main(["--config", str(local(tmp_path)), "sweep", *argv])
+    assert raised.value.code == 2
+    assert error in capsys.readouterr().err
+
+
+def test_sweep_orphans_reports_a_store_that_fails_to_open_by_its_reason_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unreachable(self: Context, uow: object) -> OrphanedObjects:
+        try:
+            raise RuntimeError("backend detail: AccessDenied for arn:aws:s3:::secret")
+        except RuntimeError as e:
+            raise ConfigError("S3ObjectStore: bucket 'artifacts' is not reachable") from e
+
+    monkeypatch.setattr(Context, "orphans", unreachable)
+
+    with pytest.raises(SystemExit) as raised:
+        server.main(["--config", str(local(tmp_path)), "sweep", "--orphans"])
+
+    assert raised.value.code == (
+        "orphan sweep refused: S3ObjectStore: bucket 'artifacts' is not reachable"
+    )
+    assert isinstance(raised.value.__cause__, ConfigError)
+    assert "backend detail" not in capsys.readouterr().err
 
 
 def test_db_upgrade_plans_reports_and_exits_by_state(

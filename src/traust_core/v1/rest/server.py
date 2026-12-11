@@ -15,11 +15,12 @@ from pathlib import Path
 from traust_core.v1.context import Config, Context, StoreState
 from traust_core.v1.context.serve import hand_config, hand_role, handed_config, handed_role
 from traust_core.v1.data_migrations import DataMigration, DataMigrationError
-from traust_core.v1.errors import ConfigError
+from traust_core.v1.errors import ConfigError, RepositoryError, ValidationError
 from traust_core.v1.models.operations import WorkerId
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.rest.roles import Role
 from traust_core.v1.services.reports import ReportWorker
+from traust_core.v1.services.retention import ORPHAN_GRACE
 
 _REST_EXTRA = {"fastapi", "starlette", "uvicorn"}
 _UNTRUSTED = "this config does not trust its local issuer: set identity.trust_local: true"
@@ -31,13 +32,22 @@ log = logging.getLogger(__name__)
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command == "sweep":
+        if not args.orphans and (args.apply or args.bind):
+            parser.error("--apply and --bind belong to --orphans")
+        if args.orphans and args.full:
+            parser.error("--full belongs to the retention pass, not --orphans")
     config = Config.from_file(args.config) if args.config else Config()
     if args.command == "token":
         print(_token(config, args.identity, machine=args.machine))
         return
     if args.command == "sweep":
-        _sweep(config, full=args.full)
+        if args.orphans:
+            _sweep_orphans(config, apply=args.apply, bind=args.bind)
+        else:
+            _sweep(config, full=args.full)
         return
     if args.command == "db":
         raise SystemExit(_db_upgrade(Context(config), args))
@@ -148,6 +158,30 @@ def _sweep(config: Config, *, full: bool = False) -> None:
             + ("" if pruned.complete else f", stopped on {pruned.stopped}")
         )
     if not swept.complete:
+        raise SystemExit(1)
+
+
+def _sweep_orphans(config: Config, *, apply: bool, bind: bool) -> None:
+    """The one-shot orphan pass: staged artifact bytes no row names, past the grace period.
+    It only counts them unless `apply`; `bind` first binds the store to this catalog. A refusal
+    or a store failure fails the command with its reason, never a traceback."""
+    context = Context(config)
+    context.configure_logging()
+    try:
+        orphans = context.orphans(context.unit_of_work(SqlTraustUnitOfWork))
+        if bind:
+            print(f"the store is bound to catalog {orphans.bind()}")
+        found = orphans.sweep(apply=apply)
+    except (ConfigError, RepositoryError, ValidationError) as e:
+        # a string SystemExit prints only its message; the cause stays for whoever catches it
+        raise SystemExit(f"orphan sweep refused: {e}") from e
+    print(
+        f"listed {found.listed} artifact object(s): {found.orphaned} orphaned past "
+        f"{ORPHAN_GRACE}, {found.deleted} deleted, {found.young} still inside it"
+        + ("" if found.bound else "; the store is not bound to this catalog (--bind)")
+        + ("" if found.complete else f", stopped on {found.stopped}")
+    )
+    if not found.complete:
         raise SystemExit(1)
 
 
@@ -293,6 +327,20 @@ def _parser() -> argparse.ArgumentParser:
         "--full",
         action="store_true",
         help="walk each kind from its oldest expired row, ignoring where the last pass stopped",
+    )
+    sweep.add_argument(
+        "--orphans",
+        action="store_true",
+        help="instead, count the staged artifact bytes no row names, past the grace period",
+    )
+    sweep.add_argument(
+        "--apply", action="store_true", help="with --orphans, delete the bytes it counts"
+    )
+    sweep.add_argument(
+        "--bind",
+        action="store_true",
+        help="with --orphans, first bind the store to this catalog (once, by the catalog that "
+        "wrote it); --apply refuses an unbound store",
     )
     db = commands.add_parser("db", help="the store's db-contract channel")
     db_commands = db.add_subparsers(dest="db_command", required=True)

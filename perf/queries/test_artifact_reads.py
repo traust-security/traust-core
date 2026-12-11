@@ -130,3 +130,28 @@ def test_retention_expired_page_walks_the_time_ordered_kind_index(explained: Pro
         lambda unit: unit.artifacts.list_imported_before("report", datetime.now(UTC), limit=500)
     )
     fast(expired, "idx_artifact_imported_kind", 20)
+
+
+def test_orphan_pass_reads_every_uri_in_one_statement(explained: Profile) -> None:
+    # The orphan pass's one database read: the whole table's uris, once per pass (an operator's
+    # maintenance command, never a request path), so a scan is its plan; the budget bounds it.
+    (uris,) = explained(lambda unit: unit.artifacts.names())
+    assert uris.execution_ms < 2_000, uris.plan
+
+
+def test_orphan_batch_rereads_its_candidates_in_one_statement(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    # Under the bytes lock, a batch (50 at most) rereads which candidates a row now names:
+    # candidates are the rare unnamed objects, so this runs only when there are orphans.
+    with SqlTraustUnitOfWork(engine) as unit:
+        uris = list(
+            unit.connection.execute(sa.select(unit.artifacts.table.c.uri).limit(50)).scalars()
+        )
+    (named,) = explained(lambda unit: unit.artifacts.names_among(uris))
+    assert named.execution_ms < 2_000, named.plan
+
+
+def test_orphan_catalog_fingerprint_is_one_statement(explained: Profile) -> None:
+    (oldest,) = explained(lambda unit: unit.artifacts.oldest_id())
+    assert oldest.execution_ms < 2_000, oldest.plan
