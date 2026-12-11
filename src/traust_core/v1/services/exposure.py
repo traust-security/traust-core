@@ -3841,11 +3841,15 @@ class KeptAdvisory:
         ecosystem is never guessed."""
         return _one_ecosystem(e for e, _ in self.links)
 
+    # strictly before `at`: a recording's links are dated before its audit (on SQLite, whose
+    # clock is millisecond-grained, the recording waits for its clock to pass the newest link:
+    # `AdvisoryRepository.lock_links`), and a link a feed writes in the audit's millisecond after
+    # it was never read
     def canonical_as_of(self, at: datetime) -> Advisory | None:
-        return self.canonical if self.named_at <= at else None
+        return self.canonical if self.named_at < at else None
 
     def ecosystem_as_of(self, at: datetime) -> str | None:
-        return _one_ecosystem(e for e, kept in self.links if kept <= at)
+        return _one_ecosystem(e for e, kept in self.links if kept < at)
 
 
 def _one_ecosystem(ecosystems: Iterable[str]) -> str | None:

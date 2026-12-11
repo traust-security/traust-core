@@ -21,7 +21,8 @@ from tests.v1.services.test_assessment_record_findings import (
     report,
 )
 from tests.v1.services.test_assessment_record_packages import ADVISORY, _widget
-from traust_core.v1.models.assessment import AssessmentKind
+from traust_core.v1.context import Context
+from traust_core.v1.models.assessment import Assessment, AssessmentKind
 from traust_core.v1.models.attestation import AttestationDecision
 from traust_core.v1.models.dependencies import Advisory
 from traust_core.v1.models.findings import REBASELINER, RecordDecision
@@ -612,7 +613,7 @@ def test_two_held_audits_moving_one_finding_each_keep_their_rows(context: Any, r
 
 
 def test_held_audits_moving_a_finding_away_and_back_leave_it_on_the_newest(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """Three re-audits hold one finding under one review, at identities A, B, then A again.
     Confirming moves it through each in turn, so it ends on A, the newest audit's, with three
@@ -644,7 +645,7 @@ def test_held_audits_moving_a_finding_away_and_back_leave_it_on_the_newest(
 
 
 def test_held_audits_crossing_one_pair_of_identities_twice_record_every_step(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """Four re-audits hold one finding at A, B, A, then B. Each step's record names its own
     audit (`move_assessment_id`), so the second A-to-B step is a move of its own and the
@@ -671,7 +672,7 @@ def test_held_audits_crossing_one_pair_of_identities_twice_record_every_step(
     assert a != b and steps == sorted([(original, a), (a, b), (b, a), (a, b)])
 
 
-def test_settled_moves_through_two_advisories_link_the_newest(context: Any, ref: UUID) -> None:
+def test_settled_moves_through_two_advisories_link_the_newest(context: Context, ref: UUID) -> None:
     """A path finding (its advisory not kept yet) is held by two re-audits, each its package's
     exposure under another kept advisory. Confirming ends it on the newer exposure, linked to
     that exposure's advisory, never the one the older step linked."""
@@ -703,7 +704,7 @@ def test_settled_moves_through_two_advisories_link_the_newest(context: Any, ref:
 
 
 def test_a_finding_moved_onto_an_identity_another_left_after_a_report_never_takes_its_row(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """A report admits F1 (path P, CWE-79) and F2 (path P, CWE-89). F1 then moves to a wider
     path set, and F2 onto the identity F1 left. The report's rows still bind F1 and F2: F2
@@ -771,7 +772,7 @@ def test_a_row_moved_from_after_its_repositorys_url_changed_still_binds(
 
 
 def test_a_feed_writing_an_alias_while_a_report_records_never_swaps_its_rows(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """A feed keeps the advisory with A's stated id as its alias while a report of A and B is
     recorded. The feed and the recording take one lock, so the recording reads the alias the
@@ -789,7 +790,7 @@ def test_a_feed_writing_an_alias_while_a_report_records_never_swaps_its_rows(
     row_b = _widget("B-1", "package.json")
     row_b["dependency"].pop("ecosystem")
     linked, go = threading.Event(), threading.Event()
-    recorded: list[Any] = []
+    recorded: list[Assessment] = []
     failures: list[BaseException] = []
 
     def feed() -> None:
@@ -829,7 +830,7 @@ def test_a_feed_writing_an_alias_while_a_report_records_never_swaps_its_rows(
 
 
 def test_a_finding_leaving_an_exposure_for_a_path_identity_drops_its_advisory(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """A path finding is held by two re-audits: the older names a kept advisory (its package's
     exposure), the newer one an advisory not kept (a path identity at a second manifest).
@@ -858,7 +859,7 @@ def test_a_finding_leaving_an_exposure_for_a_path_identity_drops_its_advisory(
 
 
 def test_two_findings_swapping_identities_through_a_third_keep_each_reports_rows(
-    context: Any, ref: UUID
+    context: Context, ref: UUID
 ) -> None:
     """A report admits F1 at X and F2 at Y. Then F1 moves X to T, F2 moves Y to X and F1 moves
     T to Y, each settled from its own audit. The first report still reads F1 at X and F2 at Y,
@@ -899,3 +900,56 @@ def test_two_findings_swapping_identities_through_a_third_keep_each_reports_rows
     later = record(context, report(at_y | {"id": "Y-2"}, at_x | {"id": "X-2"}), ref, container)
     assert _rows(context, first) == [f1, f2]
     assert _rows(context, later) == [f1, f2]  # Y-2 names F1 now, X-2 F2
+
+
+def test_an_alias_dated_at_the_audits_own_time_is_never_read_as_known(
+    context: Context, ref: UUID
+) -> None:
+    """A is filed by its path (its advisory id isn't kept), B as the kept advisory's exposure.
+    A feed then keeps A's id as the advisory's alias, dated the audit's own instant (SQLite's
+    clock is millisecond-grained). The recording never read it, so every read binds A to its
+    path finding and B to the exposure."""
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+    row_a = _widget("A-1", "package.json", advisory=ALIAS)
+    row_b = _widget("B-1", "package.json")
+    row_b["dependency"].pop("ecosystem")
+    assessment = record(context, report(row_a, row_b), ref, CODE)
+    found = _by_algo(context, assessment.id)
+    assert set(found) == {"v3", "exposure-v1"}
+    with SqlTraustUnitOfWork(context.database) as uow:
+        audit_at = uow.assessments.get(assessment.id).created_at
+        table = uow.advisories.table
+        uow.connection.execute(  # dated the audit's own instant, as a tied clock dates it
+            table.insert().values(identifier=ALIAS, alias_of_id=advisory_id, created_at=audit_at)
+        )
+        uow.commit()
+    assert _rows(context, assessment) == [found["v3"], found["exposure-v1"]]
+    bound = context.services().assessment.intake_bindings(assessment.id).findings
+    assert bound == {"A-1": found["v3"], "B-1": found["exposure-v1"]}
+
+
+def test_a_report_of_the_finding_while_its_move_is_held_keeps_its_row(
+    context: Context, ref: UUID
+) -> None:
+    """A re-audit holds the finding's move to a second manifest; before anyone answers, a later
+    audit reports it at the identity it still holds and is admitted. Confirming moves it to the
+    held audit's identity and back at the later audit's, so it ends on the newest audit's
+    identity and every report's row binds it."""
+    container = AssessmentKind.CONTAINER
+    held = _widget("H-1", "package.json")
+    held["dependency"].pop("ecosystem")
+    first = record(context, report(held), ref, container)
+    (old,) = _occurrences(context, first.id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        original = uow.findings.get(old).fingerprint
+    wider = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+    moved = record(context, report(wider), ref, container)
+    assert _rows(context, moved) == [None]
+    later = record(context, report(held | {"title": "reported again as it was"}), ref, container)
+    assert _rows(context, later) == [old]
+    _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.findings.get(old).fingerprint == original
+        assert len(uow.decisions.list_moves([old])) == 2
+    assert _rows(context, first) == _rows(context, moved) == _rows(context, later) == [old]

@@ -377,26 +377,32 @@ class FindingIntake:
             assert repository.id is not None
             repository_id = repository.id
             identities, _ = self._claimed_identities(uow, repository_id)
-            held = self._identities_at(uow, assessment, admitted)
+            held, steps = self._identities_at(uow, assessment, admitted)
             prior = self._inventory.prior_urls(repository_id)
 
             def admitted_by(candidate: FindingCandidate) -> frozenset[UUID]:
                 checked = self._validate(candidate)
                 key = self._fingerprint(repository, checked, "intake binding", prior=prior)
-                # under each URL the repository had; else as keyed before a distro package's
-                # distribution was part of its identity (a report admitted before its claim)
+                # under each URL the repository had
                 urls = (repository.url, *prior)
                 own = {(key.algo, key.value)} | {
                     (k.algo, k.value) for url in urls for k in self._variants(url, checked)[:1]
                 }
+                claimed = {identities[k].id for k in own if k in identities} & admitted
+                if found := {f for k in own for f in held.get(k, ())} | claimed:
+                    return frozenset(found)
+                # else as keyed before a distro package's distribution was part of it: only a
+                # finding a recorded claim moved from that key onto this row's own (a report
+                # admitted before the claim), never another finding at the bare key
                 legacy = {
                     (k.algo, k.value) for url in urls for k in self._variants(url, checked)[1:]
                 }
-                for keys in (own, legacy):
-                    claimed = {identities[k].id for k in keys if k in identities} & admitted
-                    if found := {f for k in keys for f in held.get(k, ())} | claimed:
-                        return frozenset(found)
-                return frozenset()
+                return frozenset(
+                    f
+                    for k in legacy
+                    for f in held.get(k, ())
+                    if any((k, o) in steps.get(f, ()) for o in own)
+                )
 
             reported = (
                 FindingCandidate.of_scan(doc.findings, repository_id)
@@ -426,8 +432,8 @@ class FindingIntake:
         return rows
 
     def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
-        """The candidate's identity under one URL, and as keyed before a distro package's
-        distribution was part of it."""
+        """The candidate's identity under one URL, and for a distro package's exposure as
+        keyed before its distribution was part of it."""
         own = self._identity_key(url, candidate)
         exposure = candidate.exposure
         if exposure is not None and exposure.distribution is not None:
@@ -435,17 +441,18 @@ class FindingIntake:
                 update={"exposure": exposure.model_copy(update={"distribution": None})}
             )
             return own, self._identity_key(url, bare)
-        if exposure is None and _path_distribution(candidate) is not None:
-            return own, self._identity_key(url, candidate, undistributed=True)
         return (own,)
 
     def _identities_at(
         self, uow: TraustUnitOfWork, assessment: Assessment, finding_ids: Collection[UUID]
-    ) -> dict[tuple[str, str], set[UUID]]:
+    ) -> tuple[
+        dict[tuple[str, str], set[UUID]], dict[UUID, set[tuple[tuple[str, str], tuple[str, str]]]]
+    ]:
         """The identity each finding held when the assessment was admitted (contracts 0013): a
         recorded move applies to reports of its own audit (`move_assessment_id`) and of
         assessments recorded after it, in assessment order (`created_at`, then `id`); an
-        earlier report reads the move's `from`. A finding never moved holds its own."""
+        earlier report reads the move's `from`. A finding never moved holds its own. Also each
+        finding's recorded steps (from, to)."""
         assert assessment.created_at is not None and assessment.id is not None
         findings = uow.findings.list_by_ids(finding_ids)
         moves: dict[UUID, list[Decision]] = {}
@@ -482,7 +489,17 @@ class FindingIntake:
             else:
                 identity = (finding.fingerprint_algo, finding.fingerprint)
             held.setdefault(identity, set()).add(finding.id)
-        return held
+        steps_of = {
+            finding_id: {
+                (
+                    (m.from_fingerprint_algo or "", m.from_fingerprint or ""),
+                    (m.to_fingerprint_algo or "", m.to_fingerprint or ""),
+                )
+                for m in ms
+            }
+            for finding_id, ms in moves.items()
+        }
+        return held, steps_of
 
     def _admitted(self, assessment: Assessment) -> list[UUID]:
         assert assessment.id is not None
@@ -682,32 +699,29 @@ class FindingIntake:
         prior: tuple[str, ...] | None,
         claimed: dict[Fingerprint, Claim] | None,
     ) -> Fingerprint:
-        """A distro package's exposure or path identity, whose key names its distribution. A
-        finding filed before Core recorded a finding's package (keyed with no distribution, no
-        package recorded) is the first distribution's to claim, once per intake (`claimed`):
+        """A distro package's exposure, whose key names its distribution. A finding filed
+        before Core recorded a finding's package (keyed with no distribution, no package
+        recorded) is the first distribution's to claim, once per intake (`claimed`):
         recording moves it to this key (owner 2026-12-09), so a later filing stating no package
         URL is its own finding (D33) and the first report's rows still bind it through the
         move's recorded `from`. Read outside intake (no `claimed`), the legacy finding's key is
         the candidate's identity, so the rebaseline ladder never proposes the claim as a move.
         Any other distribution's package is its own finding (contracts#214)."""
         exposure = candidate.exposure
-        distribution = (
-            exposure.distribution if exposure is not None else _path_distribution(candidate)
-        )
-        if distribution is None or repo.id is None:
+        if exposure is None or exposure.distribution is None or repo.id is None:
+            # a path finding with no package recorded may be a code finding at the same path
+            # and weakness: never claimed, the ladder proposes it for a person to review
             return key
+        distribution = exposure.distribution
         with self._uow as uow:
             if uow.findings.find_by_fingerprint(repo.id, key.algo, key.value) is not None:
                 return key
-            if exposure is not None:
-                bare = candidate.model_copy(
-                    update={"exposure": exposure.model_copy(update={"distribution": None})}
-                )
-                legacy = self._moved_identity(
-                    repo, bare, self._identity_key(repo.url, bare), prior=prior
-                )
-            else:  # a path finding, keyed by its path before its distribution was
-                legacy = self._legacy_path(repo, candidate, prior=prior)
+            bare = candidate.model_copy(
+                update={"exposure": exposure.model_copy(update={"distribution": None})}
+            )
+            legacy = self._moved_identity(
+                repo, bare, self._identity_key(repo.url, bare), prior=prior
+            )
             found = uow.findings.find_by_fingerprint(repo.id, legacy.algo, legacy.value)
         if found is None or found.package_id is not None:
             return key
@@ -716,20 +730,6 @@ class FindingIntake:
         assert found.id is not None
         claimed.setdefault(legacy, Claim(found.id, distribution, key))
         return key
-
-    def _legacy_path(
-        self, repo: Repository, candidate: FindingCandidate, *, prior: tuple[str, ...] | None
-    ) -> Fingerprint:
-        """A distro package's path identity as keyed before its distribution was part of it,
-        under the URL it may have had then."""
-        assert repo.id is not None
-        current = self._identity_key(repo.url, candidate, undistributed=True)
-        for url in self._inventory.prior_urls(repo.id) if prior is None else prior:
-            alias = self._identity_key(url, candidate, undistributed=True)
-            with self._uow as uow:
-                if uow.findings.find_by_fingerprint(repo.id, alias.algo, alias.value) is not None:
-                    return alias
-        return current
 
     def _identity_key(
         self, url: str, candidate: FindingCandidate, *, undistributed: bool = False

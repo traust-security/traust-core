@@ -526,6 +526,7 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
         "0013_decision_rebaseline_move",
         _every(
             _column("decision", "from_fingerprint"),
+            _column("decision", "move_assessment_id"),
             _guarding(
                 "decision",
                 ("decision_reject_mutation", "decision_reject_update"),

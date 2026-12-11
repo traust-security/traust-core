@@ -34,6 +34,7 @@ from traust_core.v1.models.assessment import (
     REBASELINED_KINDS,
     RECORDED_SCHEMAS,
     REPORTED_FINDINGS,
+    Assessment,
     AssessmentKind,
 )
 from traust_core.v1.models.common import (
@@ -80,6 +81,7 @@ from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import FingerprintInput
 from traust_core.v1.models.inventory import default_line, ref_line
 from traust_core.v1.models.vocabulary import (
+    AliasMatchedBy,
     DecisionReason,
     DispositionResolution,
     ReviewItemStatus,
@@ -553,10 +555,25 @@ class FindingService:
             held = self._held(item)
             accepted = item.status == ReviewItemStatus.ACCEPTED
             if accepted:
-                # through each held audit's identity in turn, oldest first, back to one it left
-                # too: the finding ends on the newest, and every earlier one is a recorded
-                # `from` its report still binds (a step onto the identity it holds moves none)
-                for assessment_id, _, move in held:
+                # through each held audit's identity in turn, in assessment order, back to one
+                # it left too, and back to the identity it holds now at each audit that reported
+                # it so since the review opened: the finding ends on the newest audit's, and
+                # every move's audit orders it against the reports (a step onto the identity
+                # it holds moves none)
+                finding = self.intake.get(item.finding_id)
+                assert finding.id is not None
+                now = IdentityMove(
+                    finding_id=finding.id,
+                    label=Label("reported"),
+                    fingerprint_algo=finding.fingerprint_algo,
+                    fingerprint=finding.fingerprint,
+                    matched_by=AliasMatchedBy("path_cwe"),
+                )
+                steps = [(audit, move) for audit, _, move in held] + [
+                    (audit.id, now) for audit in self._reported_since(item)
+                ]
+                orders = self._orders({audit for audit, _ in steps})
+                for assessment_id, move in sorted(steps, key=lambda s: orders[s[0]]):
                     self.intake.rebaseline([move], review_item_id, assessment_id=assessment_id)
             # each audit's held rows settle in one intake, in row order, as recording admits
             # rows: candidates of one finding share what each row states (its score)
@@ -573,6 +590,28 @@ class FindingService:
                 created += taken.created
             uow.commit()
         return IntakeResult(findings=findings, created=tuple(dict.fromkeys(created)))
+
+    def _reported_since(self, item: ReviewItem) -> list[Assessment]:
+        """The audits recorded since the review opened that report its finding as it is now
+        (admitted while the move was held)."""
+        assert item.created_at is not None
+        with self._uow as uow:
+            reported = {o.assessment_id for o in uow.occurrences.list_for_finding(item.finding_id)}
+        return [
+            a
+            for a in self._log.list_by_ids(reported)
+            if a.kind in REBASELINED_KINDS
+            and a.created_at is not None
+            and a.created_at >= item.created_at
+        ]
+
+    def _orders(self, assessment_ids: Collection[UUID]) -> dict[UUID, tuple[datetime, UUID]]:
+        """Each assessment's order (contracts 0013: `created_at`, then `id`)."""
+        out: dict[UUID, tuple[datetime, UUID]] = {}
+        for a in self._log.list_by_ids(assessment_ids):
+            assert a.id is not None and a.created_at is not None
+            out[a.id] = (a.created_at, a.id)
+        return out
 
     def _held(self, item: ReviewItem) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
         """Every row still held under this review, oldest audit first, in row order, with the
@@ -600,7 +639,8 @@ class FindingService:
         held: list[tuple[UUID, FindingCandidate, IdentityMove]] = []
         for assessment, artifact in sorted(
             self._log.documents(audits, schemas),
-            key=lambda pair: (pair[0].created_at, pair[0].occurred_at),
+            # assessment order, as the moves are read back (contracts 0013: created_at, id)
+            key=lambda pair: (pair[0].created_at, pair[0].id),
         ):
             assert assessment.id is not None
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))

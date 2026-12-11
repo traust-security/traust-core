@@ -320,3 +320,30 @@ def test_a_forks_path_identity_adds_its_marker() -> None:
     payload = "|".join([canon_repo(REPO), "vendor/x.js", "CWE-79", "fork"])
     assert fp(forked) == hashlib.sha256(payload.encode()).hexdigest()
     assert fp(forked) != fp(code(["vendor/x.js"]))
+
+
+def test_a_distribution_holding_the_separator_never_reads_as_a_forks_marker() -> None:
+    """A decoded purl namespace may hold `|`: escaped in the recipe, an import of
+    `vendor-a|fork`'s package is never the fork of `vendor-a`'s, by path or by exposure."""
+    from uuid import uuid4
+
+    from traust_core.v1.models.dependencies import Advisory
+    from traust_core.v1.models.integrity import FingerprintInput, FingerprintLocation
+    from traust_core.v1.services.findings.exposures import exposure_key
+    from traust_core.v1.services.findings.identity import IdentityPolicy
+
+    policy, url = IdentityPolicy(), "https://forge.example/org/widget"
+    spot = (FingerprintLocation(path="usr/lib/libexample.so"),)
+
+    def by_path(distribution: str, fork: bool) -> str:
+        found = FingerprintInput(
+            repo=url, cwes=("CWE-1395",), locations=spot, distribution=distribution, fork=fork
+        )
+        return policy.match_key(found).value
+
+    assert by_path("vendor-a|fork", False) != by_path("vendor-a", True)
+    assert by_path("vendor-a", False) == by_path("vendor-a", False)
+    advisory = Advisory(id=uuid4(), identifier="CVE-2099-0101")
+    tricky = exposure_key(advisory, "rpm", "example-lib", distribution="vendor-a|fork")
+    forked = exposure_key(advisory, "rpm", "example-lib", distribution="vendor-a", fork=True)
+    assert policy.exposure_key(url, tricky) != policy.exposure_key(url, forked)

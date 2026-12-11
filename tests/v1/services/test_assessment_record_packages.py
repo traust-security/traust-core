@@ -898,32 +898,36 @@ def test_two_distributions_at_one_path_are_two_findings_before_the_advisory_is_s
     assert by_distribution[None].fingerprint == bare.fingerprint
 
 
-def test_a_distribution_claiming_a_legacy_path_finding_re_keys_it_with_the_move_recorded(
-    context: Any, ref: UUID
+@pytest.mark.parametrize("legacy", ["dependency", "code"])
+def test_a_distro_row_at_a_package_less_path_finding_is_held_never_re_keyed(
+    context: Any, ref: UUID, legacy: str
 ) -> None:
-    """A path finding filed before Core recorded a finding's package (keyed with no
-    distribution, no package recorded) is the first distribution's to claim: recording moves
-    it to that distribution's path key, the move recorded; another distribution's package at
-    the path is its own finding."""
-    from traust_core.v1.models.findings import REBASELINER
-
+    """A path finding with no package recorded (a dependency finding filed before Core
+    recorded one, or a code finding at the same path and weakness) is never claimed by a
+    distro row there: the row is held as its rebaseline move, for a person to review, and the
+    finding keeps its identity."""
     path = "usr/lib/libexample.so"
-    (legacy,) = _filed(context, ref, _distro("R-0", path))
-    with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
-        table = uow.findings.table
-        uow.connection.execute(
-            table.update().where(table.c.id == legacy.id).values(package_id=None)
-        )
-        uow.commit()
-    (claimed,) = _filed(context, ref, _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib"))
-    assert claimed.id == legacy.id and claimed.distribution == "vendor-a"
-    assert claimed.fingerprint != legacy.fingerprint
+    if legacy == "dependency":
+        (found,) = _filed(context, ref, _distro("R-0", path))
+        with SqlTraustUnitOfWork(context.database) as uow:  # as 0011 leaves an existing row
+            table = uow.findings.table
+            uow.connection.execute(
+                table.update().where(table.c.id == found.id).values(package_id=None)
+            )
+            uow.commit()
+    else:
+        (found,) = _filed(context, ref, finding("C-0", path, cwes=["CWE-1395"]))
+    assert _filed(context, ref, _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib")) == []
     with SqlTraustUnitOfWork(context.database) as uow:
-        [move] = uow.decisions.list_moves([legacy.id])
-    assert move.actor == REBASELINER
-    assert (move.from_fingerprint, move.to_fingerprint) == (legacy.fingerprint, claimed.fingerprint)
-    (other,) = _filed(context, ref, _distro("R-B", path, purl="pkg:rpm/vendor-b/example-lib"))
-    assert other.id != legacy.id and other.distribution == "vendor-b"
+        kept = uow.findings.get(found.id)
+        reviews = [
+            i
+            for i in uow.review_items.list_for_finding(found.id)
+            if i.reason == "rebaseline_mapping"
+        ]
+        moves = uow.decisions.list_moves([found.id])
+    assert (kept.fingerprint, kept.package_id, kept.distribution) == (found.fingerprint, None, None)
+    assert len(reviews) == 1 and moves == []
 
 
 def test_a_distro_path_rows_stamp_may_be_the_recipe_without_its_distribution(
@@ -948,3 +952,38 @@ def test_a_distro_path_rows_stamp_may_be_the_recipe_without_its_distribution(
     stamped |= {"fingerprint": plain, "fingerprint_algo": "v3"}
     (filed,) = _filed(context, ref, stamped)
     assert filed.fingerprint == named
+
+
+def test_a_report_label_names_a_distro_path_finding_by_its_distribution(
+    context: Any, ref: UUID
+) -> None:
+    """A report's own label (`review_surface_coverage`, a regression) resolves to the finding
+    it is: for a distro package's path finding, the key with its distribution."""
+    from traust_core.v1.models.integrity import FingerprintInput
+
+    entry = _distro("R-A", "usr/lib/libexample.so", purl="pkg:rpm/vendor-a/example-lib@1.0-1")
+    (found,) = _filed(context, ref, entry)
+    assert found.distribution == "vendor-a"
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository = uow.repositories.get(uow.repository_refs.get(ref).repository_id)
+    assert repository.id is not None
+    stated = FingerprintInput.from_report(entry, repository.url)
+    assert stated.distribution == "vendor-a"
+    assert context.services().findings.intake.match(repository.id, stated) == found.id
+
+
+def test_a_held_distro_row_never_binds_a_bare_sibling_at_its_path(context: Any, ref: UUID) -> None:
+    """A re-audit holds vendor-a's row (now at a second path too) as its finding's move and
+    admits a sibling stating no package URL at the same paths and weakness. Before anyone
+    answers, the held row binds nothing: never the sibling's finding."""
+    from tests.v1.services.test_report_row_bindings import _rows
+
+    one = "usr/lib/libexample.so"
+    purl = "pkg:rpm/vendor-a/example-lib"
+    (found,) = _filed(context, ref, _distro("R-0", one, purl=purl))
+    both = [{"path": one}, {"path": "usr/lib64/libexample.so"}]
+    held = _distro("R-1", one, purl=purl) | {"locations": both}
+    bare = _distro("R-2", one) | {"locations": both, "title": "a package stated without a URL"}
+    again = record(context, report(held, bare), ref, AssessmentKind.CONTAINER)
+    rows = _rows(context, again)
+    assert rows[0] is None and rows[1] not in (None, found.id)

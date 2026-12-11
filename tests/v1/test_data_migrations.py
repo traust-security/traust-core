@@ -559,3 +559,17 @@ def test_a_store_lacking_a_0012_guard_with_0013_partly_present_is_refused(
                 )
         with pytest.raises(StoreRefused, match=r"carries 0013_.* lacks 0012_advisory_append_only"):
             data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_without_0013s_move_audit_column_is_refused(backend: str, tmp_path: Path) -> None:
+    # every other 0013 object present, its move_assessment_id under another name: 0013 isn't
+    # carried whole and can't run again, so the store is refused, never stamped
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        table = "decision" if engine.dialect.name == "sqlite" else "traust.decision"
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"ALTER TABLE {table} RENAME COLUMN move_assessment_id TO audit")
+        with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
+            data_migrations.plan_channel(engine)

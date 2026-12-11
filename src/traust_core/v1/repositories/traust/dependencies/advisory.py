@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Collection
 from typing import Protocol
 from uuid import UUID
@@ -41,8 +42,9 @@ class AdvisoryRepository(RecordRepository[Advisory], Protocol):
     def get_or_add(self, record: Advisory) -> Advisory: ...
     def lock_links(self) -> None:
         """Until the transaction ends, the one writer of advisory links or recorder reading
-        them (PostgreSQL; SQLite has one writer): a link is visible to a recording exactly when
-        its `created_at` precedes the recording's audit."""
+        them (PostgreSQL's lock; SQLite has one writer, and this waits for its clock to pass the
+        newest link): a link is visible to a recording exactly when its `created_at` precedes
+        the recording's audit."""
         ...
 
 
@@ -73,3 +75,17 @@ class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
                 sa.func.hashtext("traust.advisory"), sa.func.hashtext("links")
             )
             self._execute("lock advisory links", sa.select(lock))
+            return
+        # SQLite has one writer, and its clock is millisecond-grained: wait for the clock to
+        # pass the newest advisory or link, so what this transaction writes next is dated
+        # strictly after every link it can read
+        newest = (
+            "SELECT max(at) FROM (SELECT max(created_at) AS at FROM advisory "
+            "UNION ALL SELECT max(created_at) FROM advisory_package)"
+        )
+        now = "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+        while True:
+            latest = self._execute("newest advisory link", newest).scalar()
+            if latest is None or str(latest) < str(self._execute("now", now).scalar()):
+                return
+            time.sleep(0.001)

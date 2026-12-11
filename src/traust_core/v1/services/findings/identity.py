@@ -132,10 +132,16 @@ def _digest(
     if distribution is not None:
         # one distribution's package at a path is never another's; a finding naming no
         # distribution keeps the identity it always had
-        parts.append(f"distribution:{distribution}")
+        parts.append(_distribution_part(distribution))
     # a fork is never the import at its path; an import keeps the identity it always had
     payload = "|".join([*parts, "fork"] if fork else parts)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _distribution_part(distribution: str) -> str:
+    """The distribution as one recipe part: a `|` in it (a decoded purl namespace may hold one)
+    is escaped, so it never reads as the next part, such as a fork's marker."""
+    return "distribution:" + distribution.replace("%", "%25").replace("|", "%7C")
 
 
 class IdentityPolicy:
@@ -166,7 +172,7 @@ class IdentityPolicy:
         parts = [canon_repo(repo), key.advisory, key.ecosystem, key.package]
         if key.distribution is not None:
             # a key naming no distribution keeps the identity it had before they were told apart
-            parts.append(f"distribution:{key.distribution}")
+            parts.append(_distribution_part(key.distribution))
         # an import keeps the identity it had before forks were told apart
         payload = "|".join([*parts, "fork"] if key.fork else parts)
         return Fingerprint(EXPOSURE_ALGO, hashlib.sha256(payload.encode("utf-8")).hexdigest())

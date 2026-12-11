@@ -500,9 +500,10 @@ assessment order (`created_at`, then `id`); an earlier report reads the move's `
 `0013`). So two findings swapping identities through a third leave each report one reading, and
 a held row binds nothing until it is settled. The child, else the base. `advisory` and
 `advisory_package` are append-only (contracts `0012`), and feed link writes and recordings take
-one transaction-scoped lock on PostgreSQL (`AdvisoryRepository.lock_links`; SQLite has one
-writer), so a link is visible to a recording exactly when it is dated before the recording's
-audit and the store as of then is exact. Every read
+one transaction-scoped lock on PostgreSQL (`AdvisoryRepository.lock_links`); on SQLite a
+recording takes write intent before it reads, and waits for the millisecond clock to pass the
+newest link. So a link is visible to a recording exactly when it is dated strictly before the
+recording's audit, and the store as of then is exact. Every read
 binds rows this way: the `intake_bindings` doors, a finding's page row, a replay of a report or
 vuln scan (read before any feed is), and settlement. Recording checks the purl; reading a
 recorded report back (its identity, its bindings) never does. A later filing of the finding
@@ -512,8 +513,10 @@ another distribution's package of the same name is another finding and never tak
 one's vendor score (contracts#214), and a filing stating no purl is neither's. The path recipe
 (when the advisory isn't stored) adds the distribution the same way, so two distributions'
 packages at one path and weakness are two findings too. A key naming no distribution keeps the
-identity it had, and a producer's stamp may be the recipe without it. A distro finding filed before Core recorded a finding's
-package (no package), by its exposure or its path, is the first distribution's to claim, once per intake: recording moves it
+identity it had, and a producer's stamp may be the recipe without it. A path finding with no
+package recorded is never claimed (it may be a code finding at the same path and weakness): a
+distro row there is held as its rebaseline move, for a person to review. A distro finding filed before Core recorded a finding's
+package (no package), by its exposure, is the first distribution's to claim, once per intake: recording moves it
 to that distribution's key, the move recorded like a rebaseline's, so a later filing stating no
 package URL is its own finding with no vendor score and the first report's rows still bind the
 moved one; every other distribution files its own. A fork whose block names no ecosystem and no purl of a
@@ -523,8 +526,9 @@ identity), so another row sharing its label is still admitted. The review is ope
 audit is written, so settling finds the audits recorded since; a held row is identified as it
 was held, by the store as of its audit (`with_exposures(as_of=...)`), never by links added
 since. The ladder never proposes a fork as an import's move, nor one distribution's package as
-another's. Settling moves the finding through each held audit's identity in turn, oldest
-first, back onto one it left too; an exposure identity links its own advisory, and leaving one
+another's. Settling moves the finding through each held audit's identity in turn, in
+assessment order, back onto one it left too, and back to the identity it held at each audit
+that reported it while the move was held; an exposure identity links its own advisory, and leaving one
 for a path identity drops it. A settled move is recorded by Core's own `baseline_rewrite`
 decision (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`, `from_fingerprint`,
 `to_fingerprint_algo`, `to_fingerprint` and `move_assessment_id`, the held audit the step is
