@@ -958,31 +958,47 @@ def test_a_report_of_the_finding_while_its_move_is_held_keeps_its_row(
     assert _rows(context, after) == [old]
 
 
+@pytest.mark.parametrize("ahead", ["link", "move"])
 def test_a_clock_behind_the_newest_link_refuses_a_recording_promptly(
-    context: Context, ref: UUID
+    context: Context, ref: UUID, ahead: str
 ) -> None:
-    """SQLite: a link dated ahead of the database clock (a clock set back since) never holds
-    the one writer slot. The recording waits a bounded time, then is refused to retry."""
+    """A link or a recorded move dated ahead of the database clock (a clock set back since)
+    never holds the writer slot or the lock: the recording waits a bounded time, then is
+    refused to retry, on SQLite and PostgreSQL alike."""
     import threading
     from datetime import UTC, datetime, timedelta
 
+    from tests.v1.conftest import lift_append_only_guards
     from traust_core.v1.errors import ConflictError
 
-    if context.database.dialect.name != "sqlite":
-        pytest.skip("PostgreSQL serializes on its lock, never on its clock")
-    advisory_id = _store_advisory(context, ADVISORY)
-    with SqlTraustUnitOfWork(context.database) as uow:
-        table = uow.advisories.table
-        ahead = datetime.now(UTC) + timedelta(days=1)
-        uow.connection.execute(
-            table.insert().values(identifier=ALIAS, alias_of_id=advisory_id, created_at=ahead)
-        )
-        uow.commit()
+    later = datetime.now(UTC) + timedelta(days=1)
+    if ahead == "link":
+        advisory_id = _store_advisory(context, ADVISORY)
+        with SqlTraustUnitOfWork(context.database) as uow:
+            table = uow.advisories.table
+            uow.connection.execute(
+                table.insert().values(identifier=ALIAS, alias_of_id=advisory_id, created_at=later)
+            )
+            uow.commit()
+    else:
+        held = _widget("H-1", "package.json")
+        held["dependency"].pop("ecosystem")
+        (old,) = _occurrences(context, record(context, report(held), ref, CODE).id)
+        web = held | {"locations": [{"path": "package.json"}, {"path": "web/package.json"}]}
+        record(context, report(web), ref, CODE)
+        _answer(context, _review_of(context, old), old, AttestationDecision.CONFIRM)
+        with SqlTraustUnitOfWork(context.database) as uow:
+            lift_append_only_guards(uow.connection, "decision")
+            table = uow.decisions.table
+            uow.connection.execute(
+                table.update().where(table.c.from_fingerprint.is_not(None)).values(created_at=later)
+            )
+            uow.commit()
     outcome: list[BaseException | None] = []
 
     def recording() -> None:
         try:
-            record(context, report(_widget("A-1", "package.json")), ref, CODE)
+            record(context, report(_widget("A-1", "src/package.json")), ref, CODE)
             outcome.append(None)
         except BaseException as error:
             outcome.append(error)
@@ -1001,7 +1017,7 @@ def test_a_link_tied_with_an_older_audit_still_binds_the_exposure_it_admitted(
     """An audit recorded before recordings waited out a tied clock saw a package link dated its
     own instant, and admitted B as that exposure. Read back, B's row still names it: a tied
     link counts when nothing else binds the row."""
-    from tests.v1.conftest import lift_append_only_guards
+    from tests.v1.conftest import lift_append_only_guards, upgraded_to_0013_since_now
 
     advisory_id = _store_advisory(context, ADVISORY)
     _link_packages(context, advisory_id, ("npm", "example-widget"))
@@ -1016,6 +1032,7 @@ def test_a_link_tied_with_an_older_audit_still_binds_the_exposure_it_admitted(
         uow.connection.execute(
             table.update().where(table.c.advisory_id == advisory_id).values(created_at=audit_at)
         )
+        upgraded_to_0013_since_now(uow.connection)  # recorded before recordings waited
         uow.commit()
     assert _rows(context, assessment) == [exposure]
     assert context.services().assessment.intake_bindings(assessment.id).findings == {

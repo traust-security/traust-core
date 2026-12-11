@@ -143,10 +143,11 @@ _CLOCK_WAIT_S = 0.25
 
 def hold_links(uow: TraustUnitOfWork) -> None:
     """Until the transaction ends, no feed writes a link and no other recording or settlement
-    runs (PostgreSQL's link lock; SQLite has one writer), and on SQLite, whose clock is
-    millisecond-grained, its clock has passed the newest link and recorded move: what this
-    transaction writes next is dated strictly after every link it reads and every move settled
-    before it. A clock set back is refused to retry, never holding the writer slot."""
+    runs (PostgreSQL's link lock; SQLite has one writer), and the database clock has passed the
+    newest link and recorded move (SQLite's is millisecond-grained, and either may be set
+    back): what this transaction writes next is dated strictly after every link it reads and
+    every move settled before it. A clock set back is refused to retry, never holding the
+    writer slot or the lock."""
     uow.advisories.lock_links()
     deadline = time.monotonic() + _CLOCK_WAIT_S
     while not (uow.advisories.clock_past_links() and uow.decisions.clock_past_moves()):

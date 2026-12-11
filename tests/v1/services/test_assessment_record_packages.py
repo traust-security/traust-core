@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from tests.v1.conftest import upgraded_to_0013_since_now
 from tests.v1.services import test_assessment_record as recording
 from tests.v1.services.test_assessment_record import record
 from tests.v1.services.test_assessment_record_findings import (
@@ -1031,6 +1032,7 @@ def test_a_report_from_before_distributions_still_binds_its_finding(
             .where(table.c.id == found.id)
             .values(fingerprint=bare.value, package_id=None, distribution=None)
         )
+        upgraded_to_0013_since_now(uow.connection)
         uow.commit()
     assert _rows(context, assessment) == [found.id]
     services = context.services()
@@ -1072,6 +1074,7 @@ def test_a_report_from_before_distributions_binds_after_its_finding_is_re_filed_
             .where(table.c.id == found.id)
             .values(fingerprint=bare.value, package_id=None, distribution=None)
         )
+        upgraded_to_0013_since_now(uow.connection)
         uow.commit()
     (refiled,) = _filed(context, ref, _distro("R-0", path) | {"title": "no package URL"})
     assert refiled.id == found.id and refiled.package_id is not None
@@ -1086,3 +1089,25 @@ def test_a_report_from_before_distributions_binds_after_its_finding_is_re_filed_
     _answer(context, _review_of(context, found.id), found.id, AttestationDecision.CONFIRM)
     assert _rows(context, moved) == [found.id]
     assert _rows(context, first) == [found.id]
+
+
+def test_a_report_from_before_distributions_binds_both_rows_it_admitted_to_one_finding(
+    context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-upgrade report filed two rows at one path and weakness as one finding, one stating
+    vendor-a's purl and one stating none: the Core before keyed no distribution, so the bare
+    key named both. Read back, each row names that finding."""
+    from tests.v1.services.test_report_row_bindings import _rows
+    from traust_core.v1.services.findings import intake
+
+    path = "usr/lib/libexample.so"
+    stated = _distro("R-A", path, purl="pkg:rpm/vendor-a/example-lib@1.0-1")
+    bare = _distro("R-0", path) | {"title": "no package URL"}
+    with monkeypatch.context() as before:  # the Core before keyed no distribution
+        before.setattr(intake, "_path_distribution", lambda candidate: None)
+        both = record(context, report(stated, bare), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        (found,) = {o.finding_id for o in uow.occurrences.list_for_assessment(both.id)}
+        upgraded_to_0013_since_now(uow.connection)
+        uow.commit()
+    assert _rows(context, both) == [found, found]

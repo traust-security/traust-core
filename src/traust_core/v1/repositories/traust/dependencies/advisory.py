@@ -45,8 +45,8 @@ class AdvisoryRepository(RecordRepository[Advisory], Protocol):
         ...
 
     def clock_past_links(self) -> bool:
-        """Whether the database clock has passed the newest advisory and link (always, on
-        PostgreSQL: its lock orders them): SQLite's is millisecond-grained."""
+        """Whether the database clock has passed the newest advisory and link: SQLite's is
+        millisecond-grained, and either may be set back."""
         ...
 
 
@@ -79,8 +79,13 @@ class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
             self._execute("lock advisory links", sa.select(lock))
 
     def clock_past_links(self) -> bool:
-        if self._connection.dialect.name != "sqlite":
-            return True
+        if self._connection.dialect.name == "postgresql":
+            past = (
+                "SELECT coalesce(max(at) < clock_timestamp(), true) FROM ("
+                "SELECT max(created_at) AS at FROM traust.advisory "
+                "UNION ALL SELECT max(created_at) FROM traust.advisory_package) AS newest"
+            )
+            return bool(self._execute("clock past links", past).scalar())
         newest = (
             "SELECT max(at) FROM (SELECT max(created_at) AS at FROM advisory "
             "UNION ALL SELECT max(created_at) FROM advisory_package)"

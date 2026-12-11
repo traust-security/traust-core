@@ -379,6 +379,13 @@ class FindingIntake:
             repository_id = repository.id
             identities, _ = self._claimed_identities(uow, repository_id)
             held = self._identities_at(uow, assessment, admitted_at)
+            # a report admitted before this store took 0013 (the Core that keys a distro
+            # package by its distribution and waits out a tied clock) may name its findings as
+            # they were keyed then, or by a link dated its own instant; a later one never does:
+            # its rows name theirs by their own identity, or are held
+            since = uow.decisions.moves_since()
+            assert assessment.created_at is not None
+            earlier = since is not None and assessment.created_at < since
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
 
@@ -434,7 +441,7 @@ class FindingIntake:
                         found = bound
                     if bound:
                         break
-                if not found and plain.package is not None:
+                if earlier and not found and plain.package is not None:
                     tie = at_tie(n)
                     if tie != candidate and tie != plain:
                         try:
@@ -448,10 +455,7 @@ class FindingIntake:
                         f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
                 named.append((found, legacy))
-        # a fallback (a legacy key, a tied link) never names a finding another row names by its
-        # own identity: a held row never borrows its sibling's
-        owned = {f for found, _ in named for f in found}
-        return [found or frozenset(legacy - owned) for found, legacy in named]
+        return [found or (frozenset(legacy) if earlier else frozenset()) for found, legacy in named]
 
     def _variants(self, url: str, candidate: FindingCandidate) -> tuple[Fingerprint, ...]:
         """The candidate's identity under one URL, and for a distro package as keyed before its

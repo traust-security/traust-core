@@ -99,8 +99,13 @@ class DecisionRepository(RecordRepository[Decision], Protocol):
         ...
 
     def clock_past_moves(self) -> bool:
-        """Whether the database clock has passed the newest recorded move (always, on
-        PostgreSQL: statement times order them): SQLite's is millisecond-grained."""
+        """Whether the database clock has passed the newest recorded move: SQLite's is
+        millisecond-grained, and either may be set back."""
+        ...
+
+    def moves_since(self) -> datetime | None:
+        """When this store took contracts 0013 (its stamp): the Core that records moves and
+        keys a distro package by its distribution. None for a store with no stamp."""
         ...
 
     def list_finding_ids_with_validity(self, validity: Validity) -> list[UUID]:
@@ -283,12 +288,31 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
         return list(self._execute("findings with retained claims", stmt).scalars())
 
     def clock_past_moves(self) -> bool:
-        if self._connection.dialect.name != "sqlite":
-            return True
+        if self._connection.dialect.name == "postgresql":
+            past = (
+                "SELECT coalesce(max(created_at) < clock_timestamp(), true) FROM traust.decision "
+                "WHERE from_fingerprint IS NOT NULL"
+            )
+            return bool(self._execute("clock past moves", past).scalar())
         newest = "SELECT max(created_at) FROM decision WHERE from_fingerprint IS NOT NULL"
         latest = self._execute("newest move", newest).scalar()
         now = self._execute("now", "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')").scalar()
         return latest is None or str(latest) < str(now)
+
+    def moves_since(self) -> datetime | None:
+        postgres = self._connection.dialect.name == "postgresql"
+        table = "traust.db_upgrade" if postgres else "db_upgrade"
+        stmt = sa.text(f"SELECT applied_at FROM {table} WHERE name = :name").bindparams(
+            name="0013_decision_rebaseline_move"
+        )
+        try:
+            with self._connection.begin_nested():
+                found = self._connection.execute(stmt).scalar()
+        except sa.exc.DBAPIError:
+            return None  # a store with no stamp table
+        if found is None or isinstance(found, datetime):
+            return found
+        return datetime.fromisoformat(str(found).replace("Z", "+00:00"))
 
     def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
         c = self.table.c

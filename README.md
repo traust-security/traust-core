@@ -504,13 +504,15 @@ move, so a report admitted after one is dated after it. A report admitted while 
 pending reads the identity the finding held then. So two findings swapping identities through a third leave each report one reading, and
 a held row binds nothing until it is settled. A row stating a distro purl in a report admitted
 before the distribution was part of the identity names the finding the report admitted at the
-bare key, whatever it has done since. That fallback, like a tied link's, never names a finding
-another row of the report names by its own identity, so a held row never borrows its
-sibling's. The child, else the base. `advisory` and
+bare key, whatever it has done since. That fallback, like a tied link's, applies only to a
+report admitted before the store took `0013` (its stamp), by the Core that keyed no
+distribution and never waited out a tied clock; a later report's rows name their findings by
+their own identity or are held, so a held row never borrows its sibling's. The child, else the base. `advisory` and
 `advisory_package` are append-only (contracts `0012`), and feed link writes and recordings take
 one transaction-scoped lock on PostgreSQL (`AdvisoryRepository.lock_links`); on SQLite a
-recording takes write intent before it reads, and waits (a bounded time, else it is refused to
-retry) for the millisecond clock to pass the newest link. So a link is visible to a recording
+recording takes write intent before it reads. Either waits (a bounded time, else it is refused
+to retry) for the database clock to pass the newest link and recorded move: SQLite's is
+millisecond-grained, and either may be set back. So a link is visible to a recording
 exactly when it is dated strictly before the recording's audit, and the store as of then is
 exact; a link dated an older audit's own instant counts only when nothing else binds the row.
 Settlement takes the same lock (an attestation of a held move takes it before it locks the
