@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 
 from traust_core.v1.errors import ValidationError
-from traust_core.v1.models.dependencies import SbomContents, SbomEntry, Version, package_name
+from traust_core.v1.models.dependencies import (
+    SbomContents,
+    SbomEntry,
+    Version,
+)
+from traust_core.v1.models.purl import package_name
 from traust_core.v1.models.sbom_formats import parse_sbom
 from traust_core.v1.models.vocabulary import Ecosystem
 

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from itertools import product
 from statistics import median
 from typing import Any, Final, NamedTuple, Protocol, TypeVar
 from uuid import UUID
@@ -36,6 +37,7 @@ from traust_core.v1.models.operations import (
     DOOR_ONLY_ASSETS,
     FEED_ORDER_STATES,
     FINISHED_ORDER_STATES,
+    MAX_ORDER_QUERY_IDS,
     REMEDIATE_FINDING,
     SPEND_UNPRICED,
     WITHHOLDING_ENFORCEMENT,
@@ -225,6 +227,7 @@ class Router(Protocol[S, E]):
     ) -> tuple[Route, ...]: ...
 
 
+_OPEN_WORK_PAGE = 500
 CompletionHook = Callable[[RunOrder, RunBatch], None]
 
 
@@ -1801,6 +1804,31 @@ class OpsService:
         """The open order of `asset` on the repository, whoever queued it, if any."""
         with self._uow as uow:
             return uow.run_orders.find_open(asset, repository_id)
+
+    def open_work(
+        self, repository_ids: Collection[UUID], assets: Collection[AssetName]
+    ) -> list[RunOrder]:
+        """Open orders of `assets` on these repositories, whoever queued them; oldest first
+        per asset and per MAX_ORDER_QUERY_IDS repositories."""
+        ids = list(repository_ids)
+        found: list[RunOrder] = []
+        with self._uow as uow:
+            for asset, start in product(sorted(assets), range(0, len(ids), MAX_ORDER_QUERY_IDS)):
+                after = None
+                while True:
+                    page = uow.run_orders.search(
+                        states=_OPEN,
+                        asset=asset,
+                        repository_ids=ids[start : start + MAX_ORDER_QUERY_IDS],
+                        limit=_OPEN_WORK_PAGE,
+                        after=after,
+                        oldest_first=True,
+                    )
+                    found += page
+                    if len(page) < _OPEN_WORK_PAGE:
+                        break
+                    after = (page[-1].created_at, page[-1].id)
+        return found
 
     def latest_with_input(
         self, asset: AssetName, input_artifact_id: UUID, states: Collection[OrderState] = ()

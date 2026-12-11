@@ -68,11 +68,11 @@ from traust_core.v1.models.dependencies import (
     RefDependency,
     Version,
     malicious_id,
-    package_name,
     parse_advisory_identifier,
 )
 from traust_core.v1.models.findings import Category, ExposureKey, FindingCandidate, Label
 from traust_core.v1.models.integrity import sha256_hex
+from traust_core.v1.models.purl import package_name
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import Clock, SystemClock

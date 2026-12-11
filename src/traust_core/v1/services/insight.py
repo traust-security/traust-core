@@ -53,7 +53,6 @@ from traust_core.v1.models.dependencies import (
     NoManifestSbomError,
     UnresolvedManifest,
     malicious_id,
-    package_name,
 )
 from traust_core.v1.models.detection_quality import (
     COMPLIANCE_PRECISION_GATE,
@@ -198,6 +197,7 @@ from traust_core.v1.models.pqc import (
     PqcSiteKind,
     PqcVendorClaim,
 )
+from traust_core.v1.models.purl import package_name
 from traust_core.v1.models.remediation import WorkItem
 from traust_core.v1.models.validation import ValidationDimension, ValidationFilter
 from traust_core.v1.models.vocabulary import (

@@ -6,11 +6,11 @@ validate extra constraints (such as mandatory `@version` on component audit targ
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from packageurl import PackageURL
 
-from traust_core.v1.models.dependencies import package_name
 from traust_core.v1.models.vocabulary import Ecosystem
 
 PURL_ECOSYSTEMS: dict[str, Ecosystem] = {
@@ -30,6 +30,7 @@ PURL_ECOSYSTEMS: dict[str, Ecosystem] = {
     "deb": Ecosystem.DEB,
     "apk": Ecosystem.APK,
 }
+_PYPI_SEPARATORS = re.compile(r"[-_.]+")
 # The PURL spec's informational qualifiers: where a package was found or fetched, never which
 # package it is. Every other qualifier (maven's classifier / type, a distro's arch) is part of
 # the identity, so `?classifier=sources` is a different target from the plain artifact.
@@ -40,8 +41,15 @@ _INFORMATIONAL_QUALIFIERS = frozenset(
 _VENDOR_NAMESPACE = frozenset({Ecosystem.RPM, Ecosystem.DEB, Ecosystem.APK})
 
 
+def package_name(ecosystem: Ecosystem, name: str) -> str:
+    """The name a package is stored under: PyPI names compare normalised (PEP 503), npm lower."""
+    if ecosystem == Ecosystem.PYPI:
+        return _PYPI_SEPARATORS.sub("-", name).lower()
+    return name.lower() if ecosystem == Ecosystem.NPM else name
+
+
 def canonical_package_id(purl_type: str, namespace: str | None, name: str) -> str:
-    """Canonical package identity normalized via `models.dependencies.package_name`."""
+    """Canonical package identity normalized via `package_name`."""
     kind = purl_type.lower()
     ecosystem = PURL_ECOSYSTEMS.get(kind)
     if kind == "maven":

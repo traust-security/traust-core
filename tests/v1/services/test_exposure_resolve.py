@@ -464,3 +464,32 @@ def test_a_finished_scan_queues_nothing_without_the_hook_or_a_named_package(
 ) -> None:
     _, batch_id, _, _ = scanned_by_resolve(engine, tmp_path, sbom, hooked=hooked)
     assert [a for a, _, _ in batch_orders(engine, batch_id)] == ["repo_state", "manifest_sbom"]
+
+
+def test_the_answer_shows_each_repositorys_open_work_whoever_queued_it(engine: Engine) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        asked, scheduled, idle = seed.repository(), seed.repository(), seed.repository()
+        uow.commit()
+        for repo in (asked, scheduled, idle):
+            default_ref(uow, seed, repository=repo)
+        # the scheduler's order (no batch, another requester) counts as much as a person's
+        seed.run_order(repository_id=scheduled.id, asset="manifest_sbom", state="queued")
+        seed.run_order(repository_id=idle.id, asset="manifest_sbom", state="succeeded")
+        seed.run_order(repository_id=idle.id, asset="triage", state="queued")  # not this answer's
+        uow.commit()
+    service = filled(engine, tool, objects)
+    service.resolve(CVE, OPERATOR, [asked.id])
+
+    groups = {g.repository_id: g for g in service.impact(CVE).repositories}
+    assert sorted((p.asset, p.state) for p in groups[asked.id].pending) == [
+        ("manifest_sbom", OrderState.PLANNED),
+        ("repo_state", OrderState.PLANNED),
+    ]
+    [work] = groups[scheduled.id].pending
+    assert (work.asset, work.state) == ("manifest_sbom", OrderState.QUEUED)
+    assert work.queued_at is not None
+    assert groups[idle.id].pending == ()
+    # without the ops door the answer still reads, naming no work
+    assert all(g.pending == () for g in exposure(engine, tool, objects).impact(CVE).repositories)

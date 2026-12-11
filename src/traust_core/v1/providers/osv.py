@@ -23,9 +23,9 @@ from traust_core.v1.models.dependencies import (
     Version,
     is_advisory_identifier,
     malicious_id,
-    package_name,
     parse_advisory_identifier,
 )
+from traust_core.v1.models.purl import package_name
 from traust_core.v1.models.values import GitSha
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.base import Acquisition, Readiness, Result

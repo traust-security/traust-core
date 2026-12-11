@@ -103,6 +103,24 @@ def test_a_batch_series_is_a_bounded_read_of_the_small_batch_table(explained: Pr
     assert listed.execution_ms < 5, listed.plan
 
 
+def test_an_answers_open_work_reads_its_repositories_open_orders_by_index(
+    explained: Profile,
+) -> None:
+    def open_work(uow: SqlTraustUnitOfWork) -> None:
+        repositories = uow.repositories.table
+        ids = list(uow.connection.scalars(sa.select(repositories.c.id).limit(500)))
+        uow.run_orders.search(
+            states=OPEN_ORDER_STATES,
+            asset="repo_state",
+            repository_ids=ids,
+            limit=500,
+            oldest_first=True,
+        )
+
+    *_, read = explained(open_work)
+    fast(read, "idx_ops_run_order_asset_state", 20)
+
+
 def _any_batch(uow: SqlTraustUnitOfWork) -> UUID:
     batches = uow.run_batches.table
     found = uow.connection.scalar(

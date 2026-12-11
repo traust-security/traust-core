@@ -26,10 +26,10 @@ from traust_core.v1.models.dependencies import (
     PackageVersion,
     ScannerMatch,
     Version,
-    package_name,
     scanner_candidate,
     split_candidates,
 )
+from traust_core.v1.models.purl import package_name
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.depsdev import ATTRIBUTION, LICENSE, SYSTEMS, DepsDevResolver
 from traust_core.v1.providers.http import failure_status

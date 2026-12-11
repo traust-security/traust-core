@@ -32,6 +32,7 @@ from traust_core.v1.models.artifacts import RunManifestArtifact
 from traust_core.v1.models.common import Cursor, PageRequest, TimeWindow
 from traust_core.v1.models.identity import IdentitySource, Principal
 from traust_core.v1.models.operations import (
+    MAX_ORDER_QUERY_IDS,
     OPEN_ORDER_STATES,
     AssetName,
     Budget,
@@ -2133,3 +2134,16 @@ def test_a_follow_up_takes_the_requesters_own_grant(
     assert planned is not None
     assert (planned.run_batch_id, planned.requested_by) == (batch.id, requested_by)
     assert service.follow_up(done, evidence, 30) is None  # already open: not twice
+
+
+def test_open_work_reads_any_number_of_repositories(engine: Engine) -> None:
+    repo_id = subject(engine)
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        open_order = seed.run_order(repository_id=repo_id, asset="manifest_sbom", state="queued")
+        seed.run_order(repository_id=repo_id, asset="manifest_sbom", state="succeeded")
+        uow.commit()
+    many = [uuid4() for _ in range(MAX_ORDER_QUERY_IDS)] + [repo_id]  # past one query's ids
+    found = ops(engine).open_work(many, {AssetName("manifest_sbom")})
+    assert [o.id for o in found] == [open_order.id]
+    assert ops(engine).open_work([], {AssetName("manifest_sbom")}) == []

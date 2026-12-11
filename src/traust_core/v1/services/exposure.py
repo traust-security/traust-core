@@ -101,6 +101,7 @@ from traust_core.v1.models.dependencies import (
     Package,
     PackageAdvisories,
     PackageVersion,
+    PendingWork,
     ProductImpactGroup,
     ProductMembership,
     ProvenanceCheck,
@@ -128,7 +129,6 @@ from traust_core.v1.models.dependencies import (
     VulnerableSymbol,
     evidence_rank,
     is_advisory_identifier,
-    package_name,
     parse_advisory_identifier,
     repo_label,
     version_key,
@@ -166,6 +166,7 @@ from traust_core.v1.models.operations import (
     RunOrder,
     WorkerId,
 )
+from traust_core.v1.models.purl import package_name
 from traust_core.v1.models.sbom_formats import parse_sbom
 from traust_core.v1.models.values import CveId, GitSha, HttpsRepoUrl
 from traust_core.v1.models.vocabulary import (
@@ -294,6 +295,7 @@ _RESOLVE_ASSETS = {
     ResolveAction.SCAN: ((AssetName("repo_state"), 20), (AssetName("manifest_sbom"), 25)),
     ResolveAction.ANALYSIS: ((AssetName("impact_evidence"), 30),),
 }
+_RESOLVE_ASSET_NAMES = frozenset(a for work in _RESOLVE_ASSETS.values() for a, _ in work)
 REACHED_THROUGH = "reached through a base image or an internal library; not listed itself"
 SURFACE = "{} surface: manifest-level, no reachability"
 UNRESOLVED = "not in the SBOM, but these manifests could not be resolved: {}"
@@ -1952,7 +1954,13 @@ class ExposureService:
         client derives its views; `group_by` is reserved. `repository_ids` limits the read to
         those repositories (the caller's scope, served by the authority). Branches sort by
         branch name, repositories by URL, releases newest first."""
-        record = self._impact_record(advisory)
+        answer = self._answer(self._impact_record(advisory), repository_ids)
+        return answer.model_copy(update={"repositories": self._with_pending(answer.repositories)})
+
+    def _answer(
+        self, record: AdvisoryRecord, repository_ids: Collection[UUID] | None
+    ) -> ImpactAnswer:
+        """The answer without the order reads (open work) a planner has no use for."""
         portfolio = self._require_portfolio()
         ecosystems = tuple(dict.fromkeys(p.ecosystem for p in record.affected))
         tracked = portfolio.tracked_refs()
@@ -2041,6 +2049,22 @@ class ExposureService:
             repositories=groups,
             products=products,
             unassigned=unassigned,
+        )
+
+    def _with_pending(
+        self, groups: tuple[RepositoryImpactGroup, ...]
+    ) -> tuple[RepositoryImpactGroup, ...]:
+        """Each group with the open orders that may change it, whoever queued them."""
+        if self._ops is None:
+            return groups
+        pending: defaultdict[UUID | None, list[PendingWork]] = defaultdict(list)
+        repository_ids = [g.repository_id for g in groups]
+        for o in self._ops.open_work(repository_ids, _RESOLVE_ASSET_NAMES):
+            pending[o.repository_id].append(
+                PendingWork(asset=AssetName(o.asset), state=o.state, queued_at=o.created_at)
+            )
+        return tuple(
+            g.model_copy(update={"pending": tuple(pending[g.repository_id])}) for g in groups
         )
 
     @classmethod
@@ -2838,7 +2862,7 @@ class ExposureService:
         record = self._impact_record(advisory)
         assert record.advisory_id is not None
         ops = self._require_ops()
-        answer = self.impact(record.advisory_id, repository_ids=repository_ids)
+        answer = self._answer(record, repository_ids)
         groups = [
             g
             for g in answer.repositories

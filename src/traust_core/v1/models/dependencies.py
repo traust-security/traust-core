@@ -24,6 +24,7 @@ from traust_core.v1.models.cvss import cvss_base_score
 from traust_core.v1.models.findings import SkillInput
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import ProductMembership
+from traust_core.v1.models.operations import AssetName, OrderState
 from traust_core.v1.models.vocabulary import (
     DependencyEvidenceLevel,
     Ecosystem,
@@ -62,7 +63,6 @@ _PEP440_PRE_RANK = {"a": 0, "alpha": 0, "b": 1, "beta": 1}
 _SEMVER_ECOSYSTEMS = frozenset({Ecosystem.GO, Ecosystem.NPM, Ecosystem.CARGO, Ecosystem.NUGET})
 
 
-_PYPI_SEPARATORS = re.compile(r"[-_.]+")
 _DECLARED_SEVERITY = {
     "critical": "critical",
     "high": "high",
@@ -70,13 +70,6 @@ _DECLARED_SEVERITY = {
     "medium": "medium",
     "low": "low",
 }
-
-
-def package_name(ecosystem: Ecosystem, name: str) -> str:
-    """The name a package is stored under: PyPI names compare normalised (PEP 503), npm lower."""
-    if ecosystem == Ecosystem.PYPI:
-        return _PYPI_SEPARATORS.sub("-", name).lower()
-    return name.lower() if ecosystem == Ecosystem.NPM else name
 
 
 def is_advisory_identifier(raw: str) -> bool:
@@ -983,6 +976,14 @@ class ImpactGroupBy(StrEnum):
     PRODUCT = "product"
 
 
+class PendingWork(Model):
+    """An open order that may change a repository's answer, whoever queued it."""
+
+    asset: AssetName
+    state: OrderState
+    queued_at: datetime | None
+
+
 class RepositoryImpactGroup(Model):
     """One repository's part of an impact answer: its worst state, its counts, the product
     releases shipping its commits, and the branch rows that produced them."""
@@ -995,6 +996,7 @@ class RepositoryImpactGroup(Model):
     affected_count: int  # affected or likely_affected branches
     products: tuple[ProductMembership, ...] = ()
     branches: tuple[RefImpact, ...] = ()
+    pending: tuple[PendingWork, ...] = ()
 
 
 class ReleaseImpactGroup(Model):
