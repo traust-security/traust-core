@@ -49,6 +49,7 @@ from traust_core.v1.context.tools import (
     load_safe_exec,
     load_toolchain,
     scanner_tools,
+    tool_allowlist,
 )
 from traust_core.v1.contracts import MigrationError
 from traust_core.v1.errors import (
@@ -101,6 +102,7 @@ from traust_core.v1.models.cloud_config import CHECKOV
 from traust_core.v1.models.compliance import DocsTarget
 from traust_core.v1.models.insight import SlaPolicy, ViewName
 from traust_core.v1.models.operations import IMPACT_INVESTIGATE, Invoice, Requirement
+from traust_core.v1.providers.analysis import Step
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.clock import Clock, SystemClock
@@ -120,6 +122,7 @@ from traust_core.v1.providers.fleet_fix import FleetFixApplier, GoldenRunner
 from traust_core.v1.providers.forge_api import ForgeApi
 from traust_core.v1.providers.forge_archive import ArchiveCheckout
 from traust_core.v1.providers.fork_lag import ForkDetector
+from traust_core.v1.providers.go_cache import GoCache
 from traust_core.v1.providers.grpc_guards import GrpcGuardMatrix
 from traust_core.v1.providers.http import HttpFetcher, RetryPolicy
 from traust_core.v1.providers.identity import (
@@ -129,7 +132,7 @@ from traust_core.v1.providers.identity import (
     OidcLogin,
     TokenIdentityProvider,
 )
-from traust_core.v1.providers.impact import GovulncheckAnalyzer, SourceScanAnalyzer
+from traust_core.v1.providers.impact import pipeline
 from traust_core.v1.providers.llm_app import LlmAppDetector
 from traust_core.v1.providers.local import LocalCheckout
 from traust_core.v1.providers.mirror import (
@@ -150,6 +153,7 @@ from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.providers.route_guards import RouteGuardMatrix
 from traust_core.v1.providers.rule_drafts import RuleDraftDirectory
 from traust_core.v1.providers.sanitizers import SanitizerDiscovery
+from traust_core.v1.providers.scratch import ProcessScratch
 from traust_core.v1.providers.sources import SourceProvider
 from traust_core.v1.providers.syft import SyftSbom
 from traust_core.v1.providers.symbols import SymbolIndex
@@ -437,12 +441,21 @@ class Context:
             raise ConfigError("artifacts.s3 requires traust-core[s3]") from e
 
     @cached_property
+    def process_allowlist(self) -> frozenset[str]:
+        """The runners' shared allowlist: the shipped tool declaration plus this deployment's
+        extras, derived once per Context."""
+        return tool_allowlist(self.config.process.allowed_binaries)
+
+    @cached_property
     def process(self) -> ProcessRunner:
         if self._process is not None:
             return self._process
         cfg = self.config.process
         return ProcessRunner(
-            cfg.allowed_binaries, keep_env=cfg.keep_env, timeout_seconds=cfg.timeout_seconds
+            self.process_allowlist,
+            keep_env=cfg.keep_env,
+            timeout_seconds=cfg.timeout_seconds,
+            go_cache=GoCache(),
         )
 
     @cached_property
@@ -455,24 +468,31 @@ class Context:
         mirror cache is shared and wired once."""
         # fetches and worktrees run under the process policy (allowlist, env, timeout); the
         # fetch cap only tightens the configured timeout, never loosens it
+        scratch = ProcessScratch()
         return RepoCheckoutService(
             ArchiveCheckout(
-                self.http, self.clock, self.config.forge_hosts, self.config.forge_token_values()
+                self.http,
+                self.clock,
+                self.config.forge_hosts,
+                self.config.forge_token_values(),
+                scratch=scratch,
             ),
             MirrorCheckout(
                 ProcessRunner(
-                    self.config.process.allowed_binaries,
+                    self.process_allowlist,
                     keep_env=self.config.process.keep_env,
                     timeout_seconds=min(FETCH_TIMEOUT_SECONDS, self.config.process.timeout_seconds),
                 ),
                 self.clock,
                 self.config.locations.mirror_cache_dir(self.config.home),
                 self.forge_api,
+                scratch=scratch,
             ),
             LocalCheckout(
                 self.process,
                 self.clock,
                 self.config.locations.mirror_cache_dir(self.config.home) / LOCAL_SHARED_DIR,
+                scratch=scratch,
             ),
         )
 
@@ -1049,12 +1069,13 @@ class Context:
     def services(self) -> Services:
         return self._wire(SqlTraustUnitOfWork(self.database), PortfolioPolicy())
 
-    def _impact_analyzers(self) -> tuple[GovulncheckAnalyzer | SourceScanAnalyzer, ...]:
-        """Every registered analyzer: each declares the ecosystems it claims and its level in
-        code, and its readiness (a binary on PATH) decides whether it runs — a missing tool is
-        a note on the row, never an empty finding. Which tools exist is the project's choice,
-        not a deployment's: `traust.yaml`'s `impact` section is ignored."""
-        return (GovulncheckAnalyzer(self.process, self.clock), SourceScanAnalyzer(self.clock))
+    def _impact_analyzers(self) -> tuple[Step, ...]:
+        """Every registered analysis step, cheapest first; each declares its ecosystems,
+        ceiling and cost in code and its readiness (a binary on PATH) decides whether it
+        runs — a missing tool is a note on the row, never an empty finding. Which tools
+        exist is the project's choice, not a deployment's: `traust.yaml`'s `impact` section
+        is ignored."""
+        return pipeline(self.process, self.clock)
 
     def _wire(self, uow: SqlTraustUnitOfWork, policy: PortfolioPolicy) -> Services:
         hosts = self.config.forge_hosts

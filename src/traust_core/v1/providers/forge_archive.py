@@ -7,7 +7,6 @@ import hashlib
 import logging
 import shutil
 import tarfile
-import tempfile
 from collections.abc import Mapping
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -20,6 +19,7 @@ from traust_core.v1.providers.base import Acquisition, Readiness, Result
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.forge_api import GITLAB, ForgeApi
 from traust_core.v1.providers.http import HttpFetcher
+from traust_core.v1.providers.scratch import ProcessScratch
 from traust_core.v1.providers.sources import CheckoutProviderName, CheckoutRequest, Workspace
 
 log = logging.getLogger(__name__)
@@ -40,8 +40,10 @@ class ArchiveCheckout:
         hosts: Mapping[str, str],
         tokens: Mapping[str, str] | None = None,
         cap_bytes: int = KEPT_CAP_BYTES,
+        scratch: ProcessScratch | None = None,
     ) -> None:
         self._api, self._clock, self._cap = ForgeApi(http, hosts, tokens), clock, cap_bytes
+        self._scratch = scratch or ProcessScratch()
 
     def check(self) -> Readiness:
         return Readiness(ready=True)
@@ -50,7 +52,7 @@ class ArchiveCheckout:
         sha = str(request.ref)
         host, endpoint = request.repo.host, self._archive(request.repo, sha)
         url = self._api.url(host, endpoint)
-        dest = Path(tempfile.mkdtemp(prefix="checkout-"))
+        dest = self._scratch.checkout()
         try:
             kept = self._api.stream(
                 host, endpoint, lambda body: _extract(body, dest, request.keep, self._cap)

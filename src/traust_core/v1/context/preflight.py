@@ -69,7 +69,7 @@ def _tool_findings(ctx: Context, tools: Sequence[str]) -> list[str]:
         return []
     findings = []
     if "syft" in tools and not ctx.process.allows("syft"):
-        findings.append("syft: not allowed -- add syft to process.allowed_binaries")
+        findings.append(ctx.process.readiness("syft").detail)
     try:
         chain = ctx.toolchain
     except ConfigError as exc:

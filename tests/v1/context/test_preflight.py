@@ -17,6 +17,7 @@ from traust_core.v1.errors import PreflightError
 from traust_core.v1.models.artifacts import SlaPolicyArtifact
 from traust_core.v1.models.operations import Requirement
 from traust_core.v1.providers.base import Readiness
+from traust_core.v1.providers.process import ProcessRunner
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
@@ -484,34 +485,45 @@ def test_nonwriting_requirements_do_not_combine_into_decision_writing_readiness(
     ctx.preflight(Requirement(config=(key,)) for key in TRIAGE_REQUIREMENT.config)
 
 
-@pytest.mark.parametrize(
-    ("installed", "allowed", "message"),
-    [
-        (False, True, "syft: not found on PATH"),
-        (True, False, "add syft to process.allowed_binaries"),
-        (True, True, None),
-    ],
-)
-def test_manifest_sbom_requires_syft_installed_and_allowed(
+@pytest.mark.parametrize("extra_binaries", [False, True])
+def test_manifest_sbom_needs_syft_installed_never_a_config_entry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    installed: bool,
-    allowed: bool,
-    message: str | None,
+    extra_binaries: bool,
 ) -> None:
-    traust_yaml = COMPLETE + ("process:\n  allowed_binaries: [syft]\n" if allowed else "")
+    # syft is declared in external-tools.yaml, so no overlay lists it anymore: the config
+    # key can only add, and its presence changes nothing here
+    traust_yaml = COMPLETE + ("process:\n  allowed_binaries: [syft]\n" if extra_binaries else "")
     ctx = context(tmp_path, monkeypatch, tools=False, traust_yaml=traust_yaml)
     ctx.register_toolchain()
     monkeypatch.setenv("PATH", str(tmp_path))
-    if installed:
-        pin = ctx.toolchain.pins["syft"]
-        syft = _write(tmp_path, "syft", f"#!/bin/sh\nprintf 'syft {pin.expected}\\n'\n")
-        syft.chmod(0o755)
-    if message is None:
+    pin = ctx.toolchain.pins["syft"]
+    syft = _write(tmp_path, "syft", f"#!/bin/sh\nprintf 'syft {pin.expected}\\n'\n")
+    syft.chmod(0o755)
+    ctx.preflight([SBOM_REQUIREMENT])
+    syft.unlink()
+    with pytest.raises(PreflightError, match="syft: not found on PATH"):
         ctx.preflight([SBOM_REQUIREMENT])
-    else:
-        with pytest.raises(PreflightError, match=message):
-            ctx.preflight([SBOM_REQUIREMENT])
+
+
+def test_a_syft_the_runner_refuses_names_the_allowlist_not_the_config_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = context(tmp_path, monkeypatch, tools=False)
+    ctx.register_toolchain()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    pin = ctx.toolchain.pins["syft"]
+    syft = _write(tmp_path, "syft", f"#!/bin/sh\nprintf 'syft {pin.expected}\\n'\n")
+    syft.chmod(0o755)
+    ctx.__dict__["process"] = ProcessRunner(["git"])
+    with pytest.raises(PreflightError) as exc:
+        ctx.preflight([SBOM_REQUIREMENT])
+    # one spelling, the runner's own: the preflight surfaces readiness's detail
+    assert (
+        "syft is not in the tool allowlist (a declaration in external-tools.yaml, "
+        "a base binary, or process.allowed_binaries)" in str(exc.value)
+    )
 
 
 def test_check_recording_server_collects_ledger_identity_and_salt_gaps_together(

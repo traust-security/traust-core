@@ -118,9 +118,21 @@ class ArtifactsConfig(_Model):
 
 
 class ProcessConfig(_Model):
+    """`process.allowed_binaries` is an optional extra that can only add: the shipped
+    external-tools.yaml declarations and the base binaries (git, go) are always allowed."""
+
     allowed_binaries: tuple[str, ...] = ()
     keep_env: tuple[str, ...] = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
     timeout_seconds: float = 600.0
+
+    @pydantic.model_validator(mode="after")
+    def _bare_names_only(self) -> ProcessConfig:
+        # the allowlist matches on the bare name, so a path can never widen: refuse it at
+        # load rather than let a dead entry read as a widening that never happened
+        for name in self.allowed_binaries:
+            if not name or name != Path(name).name or any(ch.isspace() for ch in name):
+                raise ConfigError(f"process.allowed_binaries wants a bare name: {name!r}")
+        return self
 
 
 class HttpConfig(_Model):

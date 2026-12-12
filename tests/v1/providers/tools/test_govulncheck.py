@@ -124,6 +124,9 @@ def test_an_empty_stream_has_no_config_and_garbage_is_refused() -> None:
         (PACKAGE_FINDING["finding"], "package_imported_not_observed"),
         (SYMBOL_FINDING["finding"], "symbol_reachable"),
         ({"trace": []}, "module_required_not_observed"),
+        ({"trace": 5}, "module_required_not_observed"),
+        ({"trace": "caller"}, "module_required_not_observed"),
+        ({}, "module_required_not_observed"),
     ],
 )
 def test_classify_levels(finding: dict[str, Any], level: str) -> None:
