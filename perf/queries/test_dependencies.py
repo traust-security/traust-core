@@ -419,12 +419,21 @@ def test_every_linked_advisorys_names_read_in_bounded_batches(
 def test_a_commits_link_reads_walk_both_indexes_in_one_pass(
     engine: sa.Engine, explained: Profile
 ) -> None:
-    """The due gate's batched reads: the pins of a pass's SBOMs, the advisories of its
-    packages, and the packages of its advisories — each one indexed pass under the pass."""
+    """The due gate's batched reads under one repository pass: the pins of the pass's SBOMs
+    (its repository's commits), the advisories of its packages, and the packages of its
+    advisories — each one indexed pass."""
     with SqlTraustUnitOfWork(engine) as uow:
+        refs = uow.repository_refs.table
+        repository_id = uow.connection.scalar(
+            sa.select(refs.c.repository_id).where(refs.c.manifest_sbom_id.is_not(None)).limit(1)
+        )
+        # a pass reads one repository's traced commits: its SBOM's pins are the pass's pins
         sbom_ids = list(
             uow.connection.scalars(
-                sa.select(uow.dependencies.table.c.sbom_id).distinct().limit(500)
+                sa.select(refs.c.manifest_sbom_id).where(
+                    refs.c.repository_id == repository_id,
+                    refs.c.manifest_sbom_id.is_not(None),
+                )
             )
         )
         package_ids = list(

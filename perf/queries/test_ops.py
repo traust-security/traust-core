@@ -120,14 +120,19 @@ def test_an_answers_open_work_reads_its_repositories_open_orders_by_index(
         )
 
     *_, read = explained(open_work)
-    fast(read, "idx_ops_run_order_asset_state", 20)
+    # the planner composes its own bitmap of the state and repository indexes; what every
+    # answer read needs is that the queue is never walked, and its cost held flat
+    assert not read.seq_scans(), read.plan
+    assert read.execution_ms < 20, read.plan
 
 
-def test_a_series_first_requesters_read_each_batchs_first_order_by_index(
+def test_a_series_people_requested_batches_probe_one_bounded_read_per_batch(
     explained: Profile,
 ) -> None:
+    """A person's batch is found by one bounded probe per batch, stopping at their first
+    order through the batch index, never walking the whole queue for the count."""
     (read,) = explained(
-        lambda uow: uow.run_batches.first_requesters("impact_investigate", INVESTIGATE_SERIES)
+        lambda uow: uow.run_batches.batches_by_people("impact_investigate", INVESTIGATE_SERIES)
     )
     assert read.uses_index("idx_ops_run_order_batch"), read.plan
     assert not [scan for scan in read.seq_scans() if "run_order" in scan], read.plan

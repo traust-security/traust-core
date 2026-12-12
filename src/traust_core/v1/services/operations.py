@@ -1835,9 +1835,11 @@ class OpsService:
             return uow.run_orders.find_open(asset, repository_id)
 
     def batches_by_people(self, kind: str, series: str) -> int:
-        """How many of the series' batches a person started (its first order is theirs)."""
+        """How many of the series' batches a person requested (any of the batch's orders was
+        asked by one: every order an investigation batch holds came from its door or a
+        follow-up, and both carry the clicker)."""
         with self._uow as uow:
-            return sum(map(ref_is_human, uow.run_batches.first_requesters(kind, series)))
+            return uow.run_batches.batches_by_people(kind, series)
 
     def open_work(
         self, repository_ids: Collection[UUID], assets: Collection[AssetName]
