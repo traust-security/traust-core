@@ -54,6 +54,11 @@ DECISION = TableSpec(
         sa.Column("folded_unverified", sa.Boolean, nullable=True),
         text_column("folded_policy_version", nullable=True),
         text_column("challenged_cvss_vector", nullable=True),
+        text_column("from_fingerprint_algo", nullable=True),
+        text_column("from_fingerprint", nullable=True),
+        text_column("to_fingerprint_algo", nullable=True),
+        text_column("to_fingerprint", nullable=True),
+        uuid_column("move_assessment_id", nullable=True),
     ),
     append_only=True,
 )

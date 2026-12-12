@@ -20,7 +20,7 @@ from traust_core.v1.models.artifacts import SchemaView
 from traust_core.v1.models.base import AppendOnly, Dto, Entity, Model
 from traust_core.v1.models.candidate_formats import SuppressionStatus
 from traust_core.v1.models.common import CodeHash, CodeSpan, RepoPath
-from traust_core.v1.models.cvss import CvssSource, CvssStatement, SelectedCvss
+from traust_core.v1.models.cvss import CvssPublisher, CvssSource, CvssStatement, SelectedCvss
 from traust_core.v1.models.finding_claims import ClaimLocation
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import canonical_json, sha256_hex
@@ -816,6 +816,14 @@ class Decision(AppendOnly):
     # an admitted challenged vector (D13): a machine's proposal, a person's countersign of a
     # pending one (D17) or core's re-application on a new published Base vector (D18)
     challenged_cvss_vector: str | None = None
+    # a settled rebaseline's move (contracts 0013), on core's own `baseline_rewrite`: the
+    # identity the finding left and the one it took
+    from_fingerprint_algo: str | None = None
+    from_fingerprint: str | None = None
+    to_fingerprint_algo: str | None = None
+    to_fingerprint: str | None = None
+    # the move's audit: the assessment it was settled from, which orders it against reports
+    move_assessment_id: UUID | None = None
 
     # The state projection: stamped at insert, never updated, storage only
     # (serialization-excluded; the repository writes them at insert).
@@ -961,6 +969,13 @@ class Restatement(Model):
 RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
 # core's own actor for a D18 re-application of an admitted challenged vector
 REAPPLIER = "machine:traust-core-rating"
+MOVE_FIELDS = (
+    "from_fingerprint_algo",
+    "from_fingerprint",
+    "to_fingerprint_algo",
+    "to_fingerprint",
+    "move_assessment_id",
+)
 _JUDGED = (
     "finding_id",
     "assessment_id",
@@ -1548,6 +1563,11 @@ class FindingCvss(Model):
             return None
         return self.selected.source if self.selected is not None else CvssSource.SCANNER
 
+    @property
+    def effective_publisher(self) -> CvssPublisher | None:
+        """The vendor `effective_source` names, when it is a vendor's statement."""
+        return self.selected.publisher if self.selected is not None else None
+
     @pydantic.field_serializer("score", when_used="json")
     def _score(self, value: Decimal | None) -> str | None:
         # the same exact score from every backend: SQLite reads 0E-10 and 7.5000000000
@@ -1606,6 +1626,11 @@ class FindingView(Model):
         if self.cvss is not None:
             return self.cvss.effective_source
         return CvssSource.SCANNER if self.cvss_score is not None else None
+
+    @property
+    def cvss_publisher(self) -> CvssPublisher | None:
+        """The vendor that stated `cvss_score`; None unless `cvss_source` is a vendor."""
+        return self.cvss.effective_publisher if self.cvss is not None else None
 
     def label(self, taxonomy: str) -> str | None:
         return next((fl.label for fl in self.labels if fl.taxonomy == taxonomy), None)

@@ -320,7 +320,12 @@ class SqlRepository:
         if "updated_at" in table.c:
             returning.append(table.c.updated_at)
         stmt = sa.insert(table).values(**values).returning(*returning)
-        return dict(self._execute(operation, stmt).mappings().one())
+        row = self._execute(operation, stmt).mappings().first()
+        if row is None:
+            # a guard that ignores an insert conflicting with a recorded row (SQLite's
+            # `decision_reject_replace`, contracts 0013) leaves no row: the conflict it was
+            raise ConflictError(f"{type(self).__name__}: {operation}: a recorded row holds it")
+        return dict(row)
 
     def _update_record(
         self, operation: str, table: sa.Table, record_id: UUID, values: Mapping[str, Any]
