@@ -291,7 +291,7 @@ def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
         yield eng
 
 
-def lift_append_only_guards(connection: Any, *tables: str) -> None:
+def lift_append_only_guards(connection: sa.Connection, *tables: str) -> None:
     """A throwaway store's append-only guards lifted from `tables`: a test standing in for rows
     changed before contracts 0012 guarded them."""
     if connection.dialect.name == "sqlite":
@@ -307,7 +307,7 @@ def lift_append_only_guards(connection: Any, *tables: str) -> None:
             connection.exec_driver_sql(f"ALTER TABLE traust.{table} DISABLE TRIGGER USER")
 
 
-def drop_since_rebaseline_move(connection: Any) -> None:
+def drop_since_rebaseline_move(connection: sa.Connection) -> None:
     """A SQLite store back to its shape before contracts 0013 (the rebaseline move): its
     decision guards, the move columns, and 0007's guard comes back."""
     for statement in (
@@ -326,7 +326,7 @@ def drop_since_rebaseline_move(connection: Any) -> None:
         connection.exec_driver_sql(statement)
 
 
-def drop_since_finding_package(connection: Any) -> None:
+def drop_since_finding_package(connection: sa.Connection) -> None:
     """A SQLite store back to its shape before contracts 0011 (the finding package): 0013's
     rebaseline move and 0012's advisory guards go first, then 0011's columns and index."""
     drop_since_rebaseline_move(connection)
@@ -340,7 +340,7 @@ def drop_since_finding_package(connection: Any) -> None:
         connection.exec_driver_sql(statement)
 
 
-def drop_since_artifact_role(connection: Any) -> None:
+def drop_since_artifact_role(connection: sa.Connection) -> None:
     """A SQLite store back to its shape before contracts 0009 (the artifact role): every later
     script's shape goes first (`drop_since_finding_package`, then 0010's role triggers), then
     the role."""
