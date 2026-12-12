@@ -7,7 +7,6 @@ import fcntl
 import logging
 import os
 import shutil
-import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -24,6 +23,7 @@ from traust_core.v1.providers.checkout import HARDENED, GitCheckout
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.forge_api import ForgeApi
 from traust_core.v1.providers.process import ProcessError, ProcessRunner
+from traust_core.v1.providers.scratch import ProcessScratch
 from traust_core.v1.providers.sources import CheckoutProviderName, CheckoutRequest, Workspace
 
 log = logging.getLogger(__name__)
@@ -46,8 +46,16 @@ class MirrorCheckout:
 
     name = CheckoutProviderName.MIRROR
 
-    def __init__(self, runner: ProcessRunner, clock: Clock, root: Path, api: ForgeApi) -> None:
+    def __init__(
+        self,
+        runner: ProcessRunner,
+        clock: Clock,
+        root: Path,
+        api: ForgeApi,
+        scratch: ProcessScratch | None = None,
+    ) -> None:
         self._runner, self._clock, self._root, self._api = runner, clock, root, api
+        self._scratch = scratch or ProcessScratch()
         self._reader = GitCheckout(runner)
 
     def check(self) -> Readiness:
@@ -68,7 +76,7 @@ class MirrorCheckout:
                     raise NotFoundError(f"commit {sha} is not in {request.repo}")
                 self._touch(mirror)
                 # Resolve macOS's symlinked temp dir before consumers relativize paths against it.
-                worktree = Path(tempfile.mkdtemp(prefix="checkout-")).resolve()
+                worktree = self._scratch.checkout().resolve()
                 try:
                     self._git(mirror, "worktree", "add", "--quiet", "--detach", str(worktree), sha)
                 except BaseException:

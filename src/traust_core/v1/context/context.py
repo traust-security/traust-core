@@ -120,6 +120,7 @@ from traust_core.v1.providers.fleet_fix import FleetFixApplier, GoldenRunner
 from traust_core.v1.providers.forge_api import ForgeApi
 from traust_core.v1.providers.forge_archive import ArchiveCheckout
 from traust_core.v1.providers.fork_lag import ForkDetector
+from traust_core.v1.providers.go_cache import GoCache
 from traust_core.v1.providers.grpc_guards import GrpcGuardMatrix
 from traust_core.v1.providers.http import HttpFetcher, RetryPolicy
 from traust_core.v1.providers.identity import (
@@ -150,6 +151,7 @@ from traust_core.v1.providers.report_files import ReportFiles
 from traust_core.v1.providers.route_guards import RouteGuardMatrix
 from traust_core.v1.providers.rule_drafts import RuleDraftDirectory
 from traust_core.v1.providers.sanitizers import SanitizerDiscovery
+from traust_core.v1.providers.scratch import ProcessScratch
 from traust_core.v1.providers.sources import SourceProvider
 from traust_core.v1.providers.syft import SyftSbom
 from traust_core.v1.providers.symbols import SymbolIndex
@@ -442,7 +444,10 @@ class Context:
             return self._process
         cfg = self.config.process
         return ProcessRunner(
-            cfg.allowed_binaries, keep_env=cfg.keep_env, timeout_seconds=cfg.timeout_seconds
+            cfg.allowed_binaries,
+            keep_env=cfg.keep_env,
+            timeout_seconds=cfg.timeout_seconds,
+            go_cache=GoCache(),
         )
 
     @cached_property
@@ -455,9 +460,14 @@ class Context:
         mirror cache is shared and wired once."""
         # fetches and worktrees run under the process policy (allowlist, env, timeout); the
         # fetch cap only tightens the configured timeout, never loosens it
+        scratch = ProcessScratch()
         return RepoCheckoutService(
             ArchiveCheckout(
-                self.http, self.clock, self.config.forge_hosts, self.config.forge_token_values()
+                self.http,
+                self.clock,
+                self.config.forge_hosts,
+                self.config.forge_token_values(),
+                scratch=scratch,
             ),
             MirrorCheckout(
                 ProcessRunner(
@@ -468,11 +478,13 @@ class Context:
                 self.clock,
                 self.config.locations.mirror_cache_dir(self.config.home),
                 self.forge_api,
+                scratch=scratch,
             ),
             LocalCheckout(
                 self.process,
                 self.clock,
                 self.config.locations.mirror_cache_dir(self.config.home) / LOCAL_SHARED_DIR,
+                scratch=scratch,
             ),
         )
 

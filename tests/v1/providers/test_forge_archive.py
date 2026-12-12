@@ -201,7 +201,12 @@ def test_a_request_without_a_commit_is_refused_before_any_fetch() -> None:
 
 
 def leftovers() -> set[str]:
-    return {p.name for p in Path(tempfile.gettempdir()).glob("checkout-*")}
+    # checkouts live under this process's scratch root: measure there, or the assertion
+    # about leaks would always compare two empty sets
+    return {
+        str(p.relative_to(tempfile.gettempdir()))
+        for p in Path(tempfile.gettempdir()).glob("traust-checkouts-*/checkout-*")
+    }
 
 
 @pytest.mark.parametrize(

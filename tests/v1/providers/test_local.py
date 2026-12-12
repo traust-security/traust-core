@@ -4,6 +4,7 @@ mirror, no fetch and no cache behind it."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -20,6 +21,7 @@ from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.local import LocalCheckout
 from traust_core.v1.providers.process import ProcessError, ProcessResult, ProcessRunner
+from traust_core.v1.providers.scratch import ProcessScratch
 from traust_core.v1.providers.sources import CheckoutRequest, Workspace
 
 AT = datetime(2026, 10, 30, tzinfo=UTC)
@@ -70,6 +72,20 @@ def test_a_local_checkout_at_a_pinned_sha_is_the_commits_worktree(
     provider().release(workspace)
     assert not workspace.path.exists()
     assert registered(repo) == [f"worktree {repo}"]
+
+
+def test_a_checkout_lives_under_the_process_scratch_root(tmp_path: Path) -> None:
+    repo, head = materialized(tmp_path, b"hello\n")
+    scratch = ProcessScratch(tmp_path / "scratch")
+    local = LocalCheckout(ProcessRunner(("git",)), FixedClock(AT), scratch=scratch)
+    workspace = local.checkout(request(repo, head)).data
+    try:
+        assert (
+            workspace.path.parent
+            == tmp_path / "scratch" / f"traust-checkouts-{os.getuid()}-{os.getpid()}"
+        )
+    finally:
+        local.release(workspace)
 
 
 @pytest.mark.parametrize(

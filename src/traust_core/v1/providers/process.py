@@ -16,6 +16,7 @@ from typing import IO, Self
 from traust_core.v1.errors import ServiceError, ValidationError
 from traust_core.v1.providers.base import Readiness, on_path
 from traust_core.v1.providers.correlation import REQUEST_ID_ENV, current_correlation
+from traust_core.v1.providers.go_cache import GoCache
 
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "env"})
 _DEFAULT_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
@@ -256,12 +257,14 @@ class ProcessRunner:
         keep_env: Iterable[str] = _DEFAULT_ENV,
         timeout_seconds: float = 600.0,
         memory_cap_bytes: int | None = None,
+        go_cache: GoCache | None = None,
     ) -> None:
         self._allowed = frozenset(allowed) - _SHELLS
         self._keep_env = tuple(keep_env)
         self._timeout = timeout_seconds
         # the worker's own cgroup limit by default (no config key): deploy images set it
         self._cap = tool_memory_cap() if memory_cap_bytes is None else memory_cap_bytes
+        self._go_cache = go_cache
         self._watchable: bool | None = None
 
     def allows(self, binary: str) -> bool:
@@ -314,6 +317,8 @@ class ProcessRunner:
             raise ValidationError("max_output_bytes must be a positive integer")
         start = time.monotonic()
         try:
+            if self._go_cache is not None:
+                self._go_cache.evicted_if_due()
             result = self._run_bounded(
                 args,
                 cwd=cwd,
@@ -475,6 +480,8 @@ class ProcessRunner:
         # ours after the caller's: no caller relaxes the runner's limits or repoints the
         # caches, and Go keeps its heap inside the cap instead of racing the SIGKILL
         child_env["GOMEMLIMIT"] = str(self._cap)
+        if self._go_cache is not None:
+            child_env.update(self._go_cache.environment())
         child_env.pop(REQUEST_ID_ENV, None)
         if correlation := current_correlation():
             child_env[REQUEST_ID_ENV] = correlation.request_id
