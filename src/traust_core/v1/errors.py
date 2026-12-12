@@ -24,6 +24,13 @@ class ConflictError(RepositoryError):
     pass
 
 
+class PendingAuditTrailError(ConflictError):
+    """A door refuses its change until the append-only audit trail that must record it
+    exists; the flag flip in the commit that adds the rows reopens the door."""
+
+    problem_title = "audit trail pending"
+
+
 class AuthenticationError(TraustError):
     """The caller could not be identified (no, bad or refused credential)."""
 

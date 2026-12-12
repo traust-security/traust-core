@@ -18,6 +18,7 @@ from traust_core.v1.errors import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    PendingAuditTrailError,
     RepositoryError,
     ValidationError,
 )
@@ -59,6 +60,12 @@ def commits(uow: SqlTraustUnitOfWork, monkeypatch: pytest.MonkeyPatch) -> Mock:
     commit = Mock(wraps=uow.commit)
     monkeypatch.setattr(uow, "commit", commit)
     return commit
+
+
+@pytest.fixture
+def audited(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The internal flag the future audit commit flips; the change tests borrow it."""
+    monkeypatch.setattr(PortfolioService, "component_changes_audited", True)
 
 
 def test_register_product_returns_existing_without_rewriting_it(
@@ -175,11 +182,34 @@ def test_add_component_is_idempotent_within_its_release(
     assert commits.call_count == 3
 
 
-def test_set_component_re_points_the_releases_component_and_keeps_its_id(
+def test_set_component_is_refused_until_the_audit_trail_exists(
     service: PortfolioService,
     uow: SqlTraustUnitOfWork,
     seed: Seed,
-    caplog: pytest.LogCaptureFixture,
+    commits: Mock,
+) -> None:
+    repo = seed.repository()
+    shipped = seed.repository_ref(repository=repo)  # the default line, imported with the release
+    # the branch head the request names: it must pass validation to reach the refusal
+    seed.repository_ref(repository=repo, name="release-4.19", sha="b" * 40)
+    release = seed.release()
+    seed.component(release, shipped)
+    uow.commit()
+    commits.reset_mock()
+
+    with pytest.raises(PendingAuditTrailError, match="append-only audit trail"):
+        service.set_component(
+            release.id, repo.id, RefName("release-4.19"), GitSha.parse("b" * 40), _ADMIN
+        )
+    with uow:
+        assert {c.repository_ref_id for c in uow.components.list_for_release(release.id)} == {
+            shipped.id
+        }
+    commits.assert_not_called()
+
+
+def test_set_component_re_points_the_releases_component_and_keeps_its_id(
+    service: PortfolioService, uow: SqlTraustUnitOfWork, seed: Seed, audited: None
 ) -> None:
     repo, other_repo = seed.repository(), seed.repository()
     wrong = seed.repository_ref(repository=repo)  # the default line, imported with the release
@@ -190,22 +220,19 @@ def test_set_component_re_points_the_releases_component_and_keeps_its_id(
     seed.component(release, keeping)
     uow.commit()
 
-    with caplog.at_level(logging.INFO, logger="traust_core.v1.services.portfolio"):
-        moved = service.set_component(
-            release.id, repo.id, RefName("release-4.19"), GitSha.parse("b" * 40), _ADMIN
-        )
+    moved = service.set_component(
+        release.id, repo.id, RefName("release-4.19"), GitSha.parse("b" * 40), _ADMIN
+    )
     assert moved.repository_ref_id == line.id
     with uow:
         assert {c.repository_ref_id for c in uow.components.list_for_release(release.id)} == {
             line.id,
             keeping.id,
         }
-    [change] = (r for r in caplog.records if "main@" in r.getMessage())
-    assert "release-4.19@bbbbbbb" in change.getMessage() and _ADMIN.ref in change.getMessage()
 
 
 def test_set_component_adds_the_repository_the_release_ships_none_of(
-    service: PortfolioService, uow: SqlTraustUnitOfWork, seed: Seed
+    service: PortfolioService, uow: SqlTraustUnitOfWork, seed: Seed, audited: None
 ) -> None:
     repo = seed.repository()
     line = seed.repository_ref(repository=repo, name="release-4.19", sha="b" * 40)

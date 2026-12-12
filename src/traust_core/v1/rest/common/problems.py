@@ -112,7 +112,7 @@ def problem(request: Request, exc: Exception) -> JSONResponse:
         detail = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
     body = {
         "type": "about:blank",
-        "title": status.phrase,
+        "title": getattr(exc, "problem_title", None) or status.phrase,
         "status": status.value,
         "detail": detail,
         "instance": request.url.path,

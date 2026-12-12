@@ -1,4 +1,6 @@
-"""The release resources: an admin re-points a component at one commit of a branch."""
+"""The release resources: an admin re-points a component at one commit of a branch.
+Until component changes are recorded in the append-only audit trail, the door refuses
+them with 409 'audit trail pending'."""
 
 from __future__ import annotations
 
@@ -16,7 +18,8 @@ router = APIRouter()
 
 
 @router.put(
-    "/v1/releases/{release_id}/components/{repository_id}", responses=PROBLEMS(401, 403, 404, 422)
+    "/v1/releases/{release_id}/components/{repository_id}",
+    responses=PROBLEMS(401, 403, 404, 409, 422),
 )
 def set_release_component(
     release_id: UUID,

@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -18,6 +18,7 @@ from traust_core.v1.errors import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    PendingAuditTrailError,
     ServiceError,
     ValidationError,
 )
@@ -1726,7 +1727,10 @@ class PortfolioService:
             return component
 
     # NEED(component-audit): the audit row for an admin's re-point lands with the append-only
-    # change table (traust-contracts#226); this door's shape and refusal rules stay as they are
+    # change table (traust-contracts#226); until that commit flips this flag, set_component
+    # refuses every change rather than write one nothing records.
+    component_changes_audited: ClassVar[bool] = False
+
     def set_component(
         self,
         release_id: UUID,
@@ -1762,6 +1766,12 @@ class PortfolioService:
                     f"release {release.version}: {sha.value[:7]} is not a recorded commit of "
                     f"repository {repository.url}'s branch {branch}"
                 )
+            if not self.component_changes_audited:
+                raise PendingAuditTrailError(
+                    f"release {release.version}: component changes to "
+                    f"{repository.url}'s branch {branch} are refused until they are recorded "
+                    "in the append-only audit trail"
+                )
             ref = uow.repository_refs.get_or_add(
                 RepositoryRef(
                     repository_id=repository_id, name=branch, kind=RefKind.BRANCH, sha=sha.value
@@ -1780,20 +1790,6 @@ class PortfolioService:
                 Component(release_id=release_id, repository_ref_id=ref.id)
             )
             uow.commit()
-        replaced = ", ".join(
-            f"{owners[c.repository_ref_id].name}@{owners[c.repository_ref_id].sha[:7]}"
-            for c in replacing
-        )
-        log.info(
-            "component re-point: release=%s version=%s repository=%s %s -> %s@%s by %s",
-            release_id,
-            release.version,
-            repository_id,
-            replaced or "none",
-            branch,
-            sha.value[:7],
-            principal.ref,
-        )
         return component
 
     def release_changes(self, release_id: UUID, previous_id: UUID | None = None) -> ReleaseChange:

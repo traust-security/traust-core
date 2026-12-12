@@ -14,9 +14,16 @@ from tests.v1.rest.conftest import bearer
 from traust_core.v1.context import Config, Context
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.identity import IdentityConfig
+from traust_core.v1.services.portfolio import PortfolioService
 
 ADMIN = "admin@example.com"
 ANALYST = "alice@example.com"
+
+
+@pytest.fixture
+def audited(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The internal flag the future audit commit flips; the change tests borrow it."""
+    monkeypatch.setattr(PortfolioService, "component_changes_audited", True)
 
 
 @pytest.fixture
@@ -41,7 +48,9 @@ def released(context: Context) -> tuple[UUID, UUID, UUID, UUID]:
         return release.id, repository.id, wrong.id, head.id
 
 
-def test_an_admin_re_points_the_release_component(context: Context, client: TestClient) -> None:
+def test_an_admin_re_points_the_release_component(
+    context: Context, client: TestClient, audited: None
+) -> None:
     release_id, repository_id, _, head_id = released(context)
     response = client.put(
         f"/v1/releases/{release_id}/components/{repository_id}",
@@ -53,6 +62,25 @@ def test_an_admin_re_points_the_release_component(context: Context, client: Test
     with SqlTraustUnitOfWork(context.database) as uow:
         assert {c.repository_ref_id for c in uow.components.list_for_release(release_id)} == {
             head_id
+        }
+
+
+def test_an_admin_re_point_is_refused_until_the_audit_trail_exists(
+    context: Context, client: TestClient
+) -> None:
+    release_id, repository_id, shipped_id, _ = released(context)
+    response = client.put(
+        f"/v1/releases/{release_id}/components/{repository_id}",
+        json={"branch": "release-4.19", "sha": "b" * 40},
+        headers=bearer(context, ADMIN),
+    )
+    assert response.status_code == 409
+    problem = response.json()
+    assert problem["title"] == "audit trail pending"
+    assert "recorded in the append-only audit trail" in problem["detail"]
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert {c.repository_ref_id for c in uow.components.list_for_release(release_id)} == {
+            shipped_id
         }
 
 
