@@ -235,6 +235,10 @@ class ProductDefinitions:
         modules = self._products[pid].get("ps_modules") or []
         return self._match(tier, [pid], modules, ProductEvidence(ps_product=pid))
 
+    def product_name(self, pid: str) -> str:
+        """The registry's own name for a product id; the id itself when it has none."""
+        return str((self._products.get(pid) or {}).get("name") or pid)
+
     def repo_url(self, url: str) -> ProductMatch | None:
         key = norm_repo_url(url)
         if not (streams := self._repo_streams.get(key)):

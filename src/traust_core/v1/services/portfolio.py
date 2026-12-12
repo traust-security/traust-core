@@ -43,6 +43,7 @@ from traust_core.v1.models.common import (
     every_item,
 )
 from traust_core.v1.models.corpus import CorpusRegistry, CorpusSubject
+from traust_core.v1.models.dependencies import SuggestedProduct
 from traust_core.v1.models.findings import SubjectRef
 from traust_core.v1.models.identity import Principal, Role
 from traust_core.v1.models.inventory import (
@@ -1898,6 +1899,33 @@ class PortfolioService:
         return ProductLookup(self._clock).resolve_products(
             snapshot, mappings, packages, repo_urls, product_ids, read_budget=read_budget
         )
+
+    def suggested_products(
+        self, urls: Mapping[UUID, str]
+    ) -> Mapping[UUID, tuple[SuggestedProduct, ...]]:
+        """What the registry's repo-url tier names for each repository URL: the products an
+        unmapped row carries as a suggestion to confirm through the re-point door, never an
+        assignment. The advisory slug tier and the recorded product map never answer here."""
+        if self._product_definitions is None or not urls:
+            return {}
+        snapshot = self._product_definitions.read()
+        if snapshot.document is None:
+            return {}
+        definitions = ProductDefinitions(snapshot.document, self._clock.now().date())
+        found: dict[UUID, tuple[SuggestedProduct, ...]] = {}
+        for repository_id, url in urls.items():
+            if (match := definitions.repo_url(url)) is None:
+                continue
+            found[repository_id] = tuple(
+                sorted(
+                    (
+                        SuggestedProduct(slug=pid, name=definitions.product_name(pid))
+                        for pid in match.ps_products
+                    ),
+                    key=lambda s: s.slug,
+                )
+            )
+        return found
 
     def get_repository(self, repository_id: UUID) -> Repository:
         return self.inventory.get_repository(repository_id)

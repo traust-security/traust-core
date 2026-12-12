@@ -30,6 +30,7 @@ from traust_core.v1.models.dependencies import (
     ImpactGap,
     ImpactState,
     ImpactVerdict,
+    SuggestedProduct,
     Version,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
@@ -37,6 +38,7 @@ from traust_core.v1.models.vocabulary import ActorKind, Ecosystem, ImpactGovulnc
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider
+from traust_core.v1.providers.product_definitions import ProductDefinitionsCache
 from traust_core.v1.providers.tools import ToolRequest
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
@@ -115,6 +117,7 @@ def exposure(
     *records: AdvisoryRecord,
     ops: OpsService | None = None,
     findings: bool = False,
+    product_definitions: ProductDefinitionsCache | None = None,
 ) -> ExposureService:
     uow = SqlTraustUnitOfWork(engine)
     return ExposureService(
@@ -123,7 +126,7 @@ def exposure(
         feeds=ProviderRegistry[FeedProvider]("feed"),
         objects=objects,
         advisories=Lookup(*(records or (LODASH,))),  # type: ignore[arg-type]
-        portfolio=PortfolioService(uow, PortfolioPolicy()),
+        portfolio=PortfolioService(uow, PortfolioPolicy(), product_definitions=product_definitions),
         sbom_tool=tool,  # type: ignore[arg-type]
         clock=None,
         ops=ops,
@@ -1207,3 +1210,68 @@ def test_an_unorderable_pin_is_decided_only_by_a_reachability_verdict(
         None,
     )
     assert service.evidence_due(head) == ()
+
+
+def registry(tmp_path: Path, document: Any) -> ProductDefinitionsCache:
+    feeds = tmp_path / "feeds"
+    feeds.mkdir()
+    (feeds / "product_definitions.json").write_text(json.dumps(document))
+    return ProductDefinitionsCache(feeds, FixedClock(AT))
+
+
+def test_an_unassigned_repository_carries_the_registrys_repo_url_suggestion(
+    engine: Engine, tmp_path: Path
+) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    cache = registry(
+        tmp_path,
+        {
+            "ps_products": {"widget": {"name": "Widget Product", "ps_modules": ["widget-1"]}},
+            "ps_modules": {"widget-1": {"ps_update_streams": ["widget-1-default"]}},
+            "ps_update_streams": {
+                "widget-1-default": {
+                    "managed_service_components": [
+                        {"name": "widget-api", "git_repo_url": "https://github.com/acme/widgets"}
+                    ]
+                }
+            },
+        },
+    )
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        shipped = seed.repository_ref(name="release-4.16")
+        seed.component(seed.release(seed.product(slug="ocp")), shipped)
+        unmapped = seed.repository(url="https://github.com/acme/widgets")
+        uow.commit()
+        mapped = default_ref(uow, seed, repository=unmapped)
+    ingest(engine, tool, objects, shipped.id, AFFECTED, tmp_path / "a", locked=True)
+    ingest(engine, tool, objects, mapped, AFFECTED, tmp_path / "b", locked=True)
+
+    answer = exposure(engine, tool, objects, product_definitions=cache).impact(CVE)
+    groups = {g.repository_id: g for g in answer.repositories}
+    assert groups[unmapped.id].suggested_products == (
+        SuggestedProduct(slug="widget", name="Widget Product"),
+    )
+    assert groups[shipped.repository_id].suggested_products == ()
+
+
+def test_a_slug_tier_match_is_never_a_suggested_product(engine: Engine, tmp_path: Path) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    # the registry knows a product whose slug matches the package the repository holds, but no
+    # update stream ships the repository's URL: advisory only, never a suggestion
+    cache = registry(
+        tmp_path,
+        {
+            "ps_products": {"lodash": {"name": "Lodash Product", "ps_modules": []}},
+            "ps_modules": {},
+            "ps_update_streams": {},
+        },
+    )
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        ref = default_ref(uow, seed)
+    ingest(engine, tool, objects, ref, AFFECTED, tmp_path / "a", locked=True)
+
+    answer = exposure(engine, tool, objects, product_definitions=cache).impact(CVE)
+    [group] = answer.repositories
+    assert group.suggested_products == ()

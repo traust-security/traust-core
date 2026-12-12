@@ -2045,6 +2045,7 @@ class ExposureService:
         groups = self._fold_repositories(answers, tracked_by_id, membership, urls, upstream_of)
         products, unassigned = self._fold_products(answers, tracked_by_id, membership, urls)
         unassigned = self._split_upstreams(unassigned)
+        groups = self._with_suggestions(groups, unassigned.repository_ids, urls)
         return ImpactAnswer(
             advisory_id=record.advisory_id,
             identifier=record.identifier,
@@ -2237,6 +2238,23 @@ class ExposureService:
             ),
             repository_ids=tuple(ids),
             pins_default_branch=any(tracked[a.ref_id].is_default for a in answers),
+        )
+
+    def _with_suggestions(
+        self,
+        groups: tuple[RepositoryImpactGroup, ...],
+        unassigned: Collection[UUID],
+        urls: Mapping[UUID, str],
+    ) -> tuple[RepositoryImpactGroup, ...]:
+        """Each repository in the assignment gap carries the product the registry's repo-url
+        tier names for it, to confirm through the re-point door."""
+        wanted = {
+            g.repository_id: urls[g.repository_id] for g in groups if g.repository_id in unassigned
+        }
+        suggested = self._require_portfolio().suggested_products(wanted) if wanted else {}
+        return tuple(
+            g.model_copy(update={"suggested_products": suggested.get(g.repository_id, ())})
+            for g in groups
         )
 
     def _split_upstreams(self, unassigned: UnassignedImpact) -> UnassignedImpact:

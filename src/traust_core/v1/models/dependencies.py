@@ -985,6 +985,15 @@ class PendingWork(Model):
     queued_at: datetime | None
 
 
+class SuggestedProduct(Model):
+    """A product the product-definitions registry's repo-url tier names for a repository no
+    recorded release ships: a suggestion to confirm through the re-point door (the caller
+    picks the release), never an assignment."""
+
+    slug: str
+    name: str
+
+
 class RepositoryImpactGroup(Model):
     """One repository's part of an impact answer: its worst state, its counts, the product
     releases shipping its commits, and the branch rows that produced them."""
@@ -996,6 +1005,7 @@ class RepositoryImpactGroup(Model):
     branch_count: int
     affected_count: int  # affected or likely_affected branches
     products: tuple[ProductMembership, ...] = ()
+    suggested_products: tuple[SuggestedProduct, ...] = ()
     branches: tuple[RefImpact, ...] = ()
     pending: tuple[PendingWork, ...] = ()
 
