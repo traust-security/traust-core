@@ -39,6 +39,7 @@ from traust_core.v1.models.dependencies import (
     ImpactState,
     ImpactVerdict,
     SuggestedProduct,
+    SuggestedRelease,
     Version,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
@@ -837,6 +838,30 @@ def test_releases_order_newest_first_and_the_answer_carries_aliases(
     assert [r.version for r in group.releases] == ["4.16.0", "4.10.0", "4.9.0"]
 
 
+def test_release_rows_carry_their_release_id(engine: Engine, tmp_path: Path) -> None:
+    # the re-point and confirm doors address a release by id: the answer names it, so no
+    # client resolves a version back to one
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        ref = seed.repository_ref(name="main")
+        product = seed.product(slug="ocp")
+        old_release = seed.release(product, version="4.9.0")
+        new_release = seed.release(product, version="4.16.0")
+        seed.component(old_release, ref)
+        seed.component(new_release, ref)
+        uow.commit()
+        assert ref.id is not None
+
+    ingest(engine, tool, objects, ref.id, AFFECTED, tmp_path / "a", locked=True)
+
+    [group] = exposure(engine, tool, objects).impact(CVE).products
+    assert [(r.release_id, r.version) for r in group.releases] == [
+        (new_release.id, "4.16.0"),
+        (old_release.id, "4.9.0"),
+    ]
+
+
 GRPC = AdvisoryRecord(
     identifier=AdvisoryIdentifier("CVE-2026-0003"),
     source="osv",
@@ -1254,6 +1279,9 @@ def test_an_unassigned_repository_carries_the_registrys_repo_url_suggestion(
         shipped = seed.repository_ref(name="release-4.16")
         seed.component(seed.release(seed.product(slug="ocp")), shipped)
         unmapped = seed.repository(url="https://github.com/acme/widgets")
+        widget = seed.product(slug="widget")
+        old_release = seed.release(widget, version="4.10.0")
+        new_release = seed.release(widget, version="4.16.0")
         uow.commit()
         mapped = default_ref(uow, seed, repository=unmapped)
     ingest(engine, tool, objects, shipped.id, AFFECTED, tmp_path / "a", locked=True)
@@ -1262,9 +1290,48 @@ def test_an_unassigned_repository_carries_the_registrys_repo_url_suggestion(
     answer = exposure(engine, tool, objects, product_definitions=cache).impact(CVE)
     groups = {g.repository_id: g for g in answer.repositories}
     assert groups[unmapped.id].suggested_products == (
-        SuggestedProduct(slug="widget", name="Widget Product"),
+        SuggestedProduct(
+            slug="widget",
+            name="Widget Product",
+            releases=(
+                SuggestedRelease(release_id=new_release.id, version="4.16.0"),
+                SuggestedRelease(release_id=old_release.id, version="4.10.0"),
+            ),
+        ),
     )
     assert groups[shipped.repository_id].suggested_products == ()
+
+
+def test_a_suggested_product_the_inventory_lacks_names_no_releases(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # a suggestion out of the registry names a product no recorded release has imported:
+    # the confirm door has nothing to point at yet, said by the empty releases
+    tool, objects = Tool(), InMemoryObjectStore()
+    cache = registry(
+        tmp_path,
+        {
+            "ps_products": {"widget": {"name": "Widget Product", "ps_modules": ["widget-1"]}},
+            "ps_modules": {"widget-1": {"ps_update_streams": ["widget-1-default"]}},
+            "ps_update_streams": {
+                "widget-1-default": {
+                    "managed_service_components": [
+                        {"name": "widget-api", "git_repo_url": "https://github.com/acme/widgets"}
+                    ]
+                }
+            },
+        },
+    )
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        unmapped = seed.repository(url="https://github.com/acme/widgets")
+        uow.commit()
+        mapped = default_ref(uow, seed, repository=unmapped)
+    ingest(engine, tool, objects, mapped, AFFECTED, tmp_path / "a", locked=True)
+
+    answer = exposure(engine, tool, objects, product_definitions=cache).impact(CVE)
+    [suggested] = answer.repositories[0].suggested_products
+    assert (suggested.slug, suggested.releases) == ("widget", ())
 
 
 def test_a_slug_tier_match_is_never_a_suggested_product(engine: Engine, tmp_path: Path) -> None:

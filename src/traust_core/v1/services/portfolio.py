@@ -43,7 +43,7 @@ from traust_core.v1.models.common import (
     every_item,
 )
 from traust_core.v1.models.corpus import CorpusRegistry, CorpusSubject
-from traust_core.v1.models.dependencies import SuggestedProduct
+from traust_core.v1.models.dependencies import SuggestedProduct, SuggestedRelease
 from traust_core.v1.models.findings import SubjectRef
 from traust_core.v1.models.identity import Principal, Role
 from traust_core.v1.models.inventory import (
@@ -1460,6 +1460,7 @@ class PortfolioService:
                 sorted(
                     (
                         ProductMembership(
+                            release_id=r.id,
                             slug=products[r.product_id].slug,
                             name=products[r.product_id].name,
                             version=r.version,
@@ -1913,19 +1914,40 @@ class PortfolioService:
             return {}
         definitions = ProductDefinitions(snapshot.document, self._clock.now().date())
         found: dict[UUID, tuple[SuggestedProduct, ...]] = {}
+        releases_by_slug: dict[str, tuple[SuggestedRelease, ...]] = {}
         for repository_id, url in urls.items():
             if (match := definitions.repo_url(url)) is None:
                 continue
+            for pid in match.ps_products:
+                if pid not in releases_by_slug:  # setdefault would re-query per repository
+                    releases_by_slug[pid] = self._recorded_releases(pid)
             found[repository_id] = tuple(
                 sorted(
                     (
-                        SuggestedProduct(slug=pid, name=definitions.product_name(pid))
+                        SuggestedProduct(
+                            slug=pid,
+                            name=definitions.product_name(pid),
+                            releases=releases_by_slug[pid],
+                        )
                         for pid in match.ps_products
                     ),
                     key=lambda s: s.slug,
                 )
             )
         return found
+
+    def _recorded_releases(self, slug: str) -> tuple[SuggestedRelease, ...]:
+        """The product's imported releases, newest first; a slug no product records has none."""
+        with self._uow as uow:
+            product = uow.products.find_by_slug(slug)
+            if product is None or product.id is None:
+                return ()
+            releases = sorted(
+                uow.releases.list_for_product(product.id),
+                key=lambda r: (release_key(r.version), r.id),
+                reverse=True,
+            )
+        return tuple(SuggestedRelease(release_id=r.id, version=r.version) for r in releases)
 
     def get_repository(self, repository_id: UUID) -> Repository:
         return self.inventory.get_repository(repository_id)
@@ -2144,6 +2166,17 @@ def _release_version(label: str) -> tuple[int, int, int] | None:
 def _is_public(visibility: str | None) -> bool | None:
     """The forge's visibility word as the inventory's flag; None when the forge didn't say."""
     return None if visibility is None else visibility.lower() == "public"
+
+
+# releases order newest first: dotted integers compared numerically; unparsable sort last
+_RELEASE_NUMBERS = re.compile(r"^\d+(?:\.\d+)*")
+
+
+def release_key(version: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    match = _RELEASE_NUMBERS.match(version)
+    if not match:
+        return ((), (version,))
+    return (tuple(int(part) for part in match.group().split(".")), ("",))
 
 
 def _fork_parent_url(

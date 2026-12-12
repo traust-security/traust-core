@@ -985,6 +985,13 @@ class PendingWork(Model):
     queued_at: datetime | None
 
 
+class SuggestedRelease(Model):
+    """A release the suggested product has recorded, newest first."""
+
+    release_id: UUID
+    version: str
+
+
 class SuggestedProduct(Model):
     """A product the product-definitions registry's repo-url tier names for a repository no
     recorded release ships: a suggestion to confirm through the re-point door (the caller
@@ -992,6 +999,7 @@ class SuggestedProduct(Model):
 
     slug: str
     name: str
+    releases: tuple[SuggestedRelease, ...] = ()
 
 
 class RepositoryImpactGroup(Model):
@@ -1015,6 +1023,7 @@ class ReleaseImpactGroup(Model):
     `answered_count` of `branch_count` lines carry a judged answer, so a row reads
     answered x/y without deriving it client-side."""
 
+    release_id: UUID
     version: str
     status: ImpactState
     branch_count: int

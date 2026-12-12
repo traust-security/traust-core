@@ -221,7 +221,7 @@ from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.records import FindingRecords
 from traust_core.v1.services.operations import OpsService, PolicyDenied
 from traust_core.v1.services.order_binding import order_binding
-from traust_core.v1.services.portfolio import Inventory, PortfolioService
+from traust_core.v1.services.portfolio import Inventory, PortfolioService, release_key
 from traust_core.v1.services.repo_checkout import RepoCheckoutService
 
 if TYPE_CHECKING:
@@ -334,17 +334,6 @@ _STATE_RANK = {
     ImpactState.VERSION_NOT_IN_RANGE: 1,
     ImpactState.NOT_IMPORTED: 0,
 }
-
-# releases order newest first: dotted integers compared numerically; unparsable sort last
-_RELEASE_NUMBERS = re.compile(r"^\d+(?:\.\d+)*")
-
-
-def _release_key(version: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
-    match = _RELEASE_NUMBERS.match(version)
-    if not match:
-        return ((), (version,))
-    parts = tuple(int(part) for part in match.group().split("."))
-    return (parts, ("",))
 
 
 _JUDGED = frozenset(
@@ -2170,9 +2159,11 @@ class ExposureService:
         copies). Product counts roll up distinct lines once; release counts their own. A
         repository no release ships any commit of lands in `unassigned` by id; one whose tip
         has moved past what its releases ship is still shipped, never unassigned."""
-        shipped: defaultdict[tuple[str, str, str], list[_Answer]] = defaultdict(list)
         seen_repos: set[UUID] = set()
         shipping_repos: set[UUID] = set()
+        products: defaultdict[tuple[str, str], defaultdict[tuple[UUID, str], list[_Answer]]] = (
+            defaultdict(lambda: defaultdict(list))
+        )
         for answer in answers:
             repository_id = tracked[answer.ref_id].repository_id
             seen_repos.add(repository_id)
@@ -2180,20 +2171,15 @@ class ExposureService:
             if members:
                 shipping_repos.add(repository_id)
             for m in members:
-                shipped[(m.slug, m.name, m.version)].append(answer)
+                products[(m.slug, m.name)][(m.release_id, m.version)].append(answer)
         unassigned_ids = seen_repos - shipping_repos
-        products: defaultdict[tuple[str, str], defaultdict[str, list[_Answer]]] = defaultdict(
-            lambda: defaultdict(list)
-        )
-        for (slug, name, version), product_answers in shipped.items():
-            products[(slug, name)][version].extend(product_answers)
         folded: list[ProductImpactGroup] = []
         for (slug, name), releases in sorted(products.items()):
             release_groups = [
-                cls._release_group(version, version_answers, tracked, urls)
-                for version, version_answers in releases.items()
+                cls._release_group(rid, version, release_answers, tracked, urls)
+                for (rid, version), release_answers in releases.items()
             ]
-            release_groups.sort(key=lambda r: _release_key(r.version), reverse=True)
+            release_groups.sort(key=lambda r: (release_key(r.version), r.release_id), reverse=True)
             seen: set[UUID] = set()
             affected = 0
             for version_answers in releases.values():
@@ -2222,6 +2208,7 @@ class ExposureService:
     @classmethod
     def _release_group(
         cls,
+        release_id: UUID,
         version: str,
         answers: Sequence[_Answer],
         tracked: Mapping[UUID, RepositoryRef],
@@ -2232,6 +2219,7 @@ class ExposureService:
             key=lambda rid: urls.get(rid) or str(rid),
         )
         return ReleaseImpactGroup(
+            release_id=release_id,
             version=version,
             status=max((a.state for a in answers), key=lambda s: _STATE_RANK[s]),
             branch_count=len(answers),
