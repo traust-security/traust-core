@@ -28,7 +28,11 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.providers.analysis import AnalysisRequest, Step, StepResult
 from traust_core.v1.providers.base import Readiness
 from traust_core.v1.providers.clock import Clock
-from traust_core.v1.providers.process import ProcessMemoryCap, ProcessRunner
+from traust_core.v1.providers.process import (
+    ProcessMemoryCap,
+    ProcessOutputLimit,
+    ProcessRunner,
+)
 from traust_core.v1.providers.tools.govulncheck import (
     REACH_ORDER,
     classify,
@@ -504,6 +508,92 @@ def _build_config_note(
     )
 
 
+def _no_scan_note(
+    workspace: Path, request: AnalysisRequest, toolchain: _Toolchain, module: str
+) -> str:
+    """What a module-level read without a scan holds: the module, why no scan ran (the
+    package graph the toolchain itself reported), and the same scope and commit a scanned
+    read records."""
+    return (
+        f"module {module}, imported by no package under ./... (go list package graph)"
+        f", no scan run"
+        f", target {toolchain.goos}/{toolchain.goarch}"
+        f", scope {_module_scope(workspace, toolchain.gowork)}"
+        f", commit {request.commit or 'unknown'}"
+    )
+
+
+# The standard library is its own module name in an advisory; every package links it, so a
+# stdlib question never shrinks the scan.
+STDLIB = "stdlib"
+GO_ROOTS = ("go", "list", "-f", "{{.ImportPath}}", "./...")
+GO_GRAPH = (
+    "go",
+    "list",
+    "-deps",
+    "-f",
+    '{{.ImportPath}} {{join .Imports " "}}',
+    "./...",
+)
+_IMPORT_PATH = re.compile(r"[\w~+.\-:@/]+")
+# a hostile checkout steers go list's error text: C0/escape bytes never reach evidence notes
+_CONTROL_BYTES = re.compile(r"[\x00-\x1f\x7f]")
+# A listing past this size is unbounded work no capped worker can hold or parse; reading
+# it as a smaller scope would decide, so a tree this large is a tool gap.
+GO_LIST_MAX_OUTPUT_BYTES = 128 * 1024 * 1024
+
+
+def _listed_paths(text: str) -> tuple[list[str], str | None]:
+    """One `go list` output's package paths, or why it is not a package listing at all — a
+    broken listing is a gap, never something to read a scope out of."""
+    paths = []
+    for line in text.splitlines():
+        if not (path := line.strip()):
+            continue
+        if not _IMPORT_PATH.fullmatch(path):
+            return [], f"go list output is not a package list: {path[:100]!r}"
+        paths.append(path)
+    return paths, None
+
+
+def go_packages_for(roots: str, graph: str, module: str) -> tuple[list[str], str | None]:
+    """The packages a scan of this checkout must analyze for `module`: the roots `./...`
+    resolves that can reach the module through the import graph — any call path into the
+    module starts in a package that depends on it, so a scan of just these sees every call
+    path a scan of everything would. The second element names the gap when the listings
+    cannot be read; an empty scope means no listed package reaches the module, which reads
+    module level without running a scan."""
+    root_paths, gap = _listed_paths(roots)
+    if gap:
+        return [], gap
+    if not root_paths:
+        return [], "go list resolved no packages under ./..."
+    if not module:
+        return [], "the advisory names no module to scope the scan to"
+    imports_of: dict[str, list[str]] = {}
+    for line in graph.splitlines():
+        paths = line.split()
+        if not paths:
+            continue
+        if not _IMPORT_PATH.fullmatch(paths[0]):
+            return [], f"go list output is not a package list: {paths[0][:100]!r}"
+        imports_of[paths[0]] = paths[1:]
+    importers: dict[str, list[str]] = {}
+    for path, imports in imports_of.items():
+        for imported in imports:
+            importers.setdefault(imported, []).append(path)
+    # Reverse reachability from the module's packages: independent of the order the listing
+    # printed its lines, so soundness rests on the graph alone, not on print order.
+    reaches = {path for path in imports_of if path == module or path.startswith(module + "/")}
+    stack = list(reaches)
+    while stack:
+        for importer in importers.get(stack.pop(), ()):
+            if importer not in reaches:
+                reaches.add(importer)
+                stack.append(importer)
+    return [root for root in root_paths if root in reaches], None
+
+
 class GovulncheckAnalyzer:
     """govulncheck source mode: the strongest tier, symbol reachability."""
 
@@ -550,13 +640,68 @@ class GovulncheckAnalyzer:
             gowork=gowork if re.fullmatch(r"[-\w=.,/@:]+", gowork) else "",
         )
 
+    def _scope(self, workspace: Path, module: str) -> tuple[list[str], str | None]:
+        """The packages the scan analyzes, or why the scope is unknown: the roots that reach
+        `module` in the graph `go list` reports — the same build configuration the scan holds,
+        since both read the toolchain's own target. A gap here names itself and the scan
+        never runs, so a broken listing can't read as a smaller scan."""
+        if module == STDLIB:
+            return ["./..."], None
+        try:
+            roots = self._process.run(
+                GO_ROOTS,
+                cwd=workspace,
+                check=False,
+                max_output_bytes=GO_LIST_MAX_OUTPUT_BYTES,
+            )
+            graph = self._process.run(
+                GO_GRAPH,
+                cwd=workspace,
+                check=False,
+                max_output_bytes=GO_LIST_MAX_OUTPUT_BYTES,
+            )
+        except ProcessOutputLimit:
+            return [], (
+                f"go list wrote past its output cap ({GO_LIST_MAX_OUTPUT_BYTES} bytes): the "
+                "package graph is unbounded work the runner refuses to hold"
+            )
+        except ProcessMemoryCap as e:
+            return [], str(e)
+        except (ServiceError, ValidationError) as e:
+            return [], f"go list did not run: {e}"
+        for listing in (roots, graph):
+            if listing.returncode != 0:
+                # a hostile checkout steers go list's error text: control bytes never reach
+                # recorded evidence
+                tail = (
+                    _CONTROL_BYTES.sub("", listing.stderr.decode(errors="replace").strip())[-300:]
+                    or "no stderr"
+                )
+                return [], f"go list did not finish (exit {listing.returncode}): {tail}"
+        return go_packages_for(
+            roots.stdout.decode(errors="replace"),
+            graph.stdout.decode(errors="replace"),
+            module,
+        )
+
     def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
         workspace, query = request.checkout, request.query
         env = self._go_env()
-        try:
-            run = self._process.run(
-                [self.name, "-json", "-C", str(workspace), "./..."], check=False
+        scope, gap = self._scope(workspace, query.package.name)
+        if gap:
+            # the scope is unknown, so the scan was not run: its silence would be unattributable
+            note = f"{gap}; the scan was not run; reachability unobserved"
+            return StepResult(
+                evidence=ImpactEvidence(notes=note), level=None, decided=False, note=note
             )
+        if not scope:
+            # imported by no package the toolchain loads: no call path can start anywhere,
+            # so the read is module level — a scan would report the same and decide nothing more
+            reach = ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED
+            build_config = _no_scan_note(workspace, request, env, query.package.name)
+            return self._conclude(workspace, env, query, request, [], reach, (), build_config)
+        try:
+            run = self._process.run([self.name, "-json", "-C", str(workspace), *scope], check=False)
         except ProcessMemoryCap as e:
             # a run the cap killed read nothing: a note naming the cap, never a clean absence
             return StepResult(
@@ -608,6 +753,24 @@ class GovulncheckAnalyzer:
         toolchain = replace(env, toolchain=config.get("go_version") or None)
         build_config = _build_config_note(config, workspace, request, toolchain)
         reach, trace = govulncheck_reach(records, query)
+        return self._conclude(
+            workspace, toolchain, query, request, records, reach, trace, build_config
+        )
+
+    def _conclude(
+        self,
+        workspace: Path,
+        toolchain: _Toolchain,
+        query: ImpactQuery,
+        request: AnalysisRequest,
+        records: list[Any],
+        reach: ImpactGovulncheck,
+        trace: tuple[str, ...],
+        build_config: str,
+    ) -> StepResult:
+        """Turn one reachability observation into a result, degraded exactly where the
+        observation is not attributable: sources the pattern never covered, a replaced
+        module, a silence the database never asserted."""
         degraded: str | None = None
         manual_trace = False
         if reach != ImpactGovulncheck.SYMBOL_REACHABLE:

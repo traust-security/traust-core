@@ -28,7 +28,7 @@ from traust_core.v1.models.vocabulary import (
 )
 from traust_core.v1.providers.analysis import AnalysisRequest
 from traust_core.v1.providers.clock import FixedClock
-from traust_core.v1.providers.impact import GovulncheckAnalyzer
+from traust_core.v1.providers.impact import GO_GRAPH, GovulncheckAnalyzer
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "dependencies"
@@ -67,10 +67,13 @@ def query(
 
 
 class Runner:
-    """Serves the recorded stream for the scan and a canned `go env` (the target the
-    toolchain reports: GOOS, GOARCH, GOFLAGS, CGO_ENABLED, GOWORK)."""
+    """Serves the recorded stream for the scan, a canned `go env` (the scanned target) and
+    the two `go list` listings the scope comes from. The served graph reaches the queried
+    module only through `example.test/keeper` — an indirect importer — so every scan the
+    tests run reads a fixture that was scoped, never `./...`."""
 
     GO_ENV = b"linux\narm64\n\n1\n\n"
+    GO_ROOTS = b"example.test/imported\n"
 
     def __init__(
         self,
@@ -78,15 +81,44 @@ class Runner:
         returncode: int = 0,
         stderr: bytes = b"",
         go_env: bytes | None = None,
+        *,
+        module: str = "google.golang.org/grpc",
+        graph: bytes | None = None,
+        go_rc: int = 0,
+        go_stderr: bytes = b"",
     ) -> None:
         self.result = (stdout, returncode, stderr)
         self.go_env = go_env
+        self.module = module
+        self.graph = graph
+        self.go_rc = go_rc
+        self.go_stderr = go_stderr
         self.argv: list[str] = []
+        self.argvs: list[list[str]] = []
 
-    def run(self, argv: list[str], *, check: bool = True) -> ProcessResult:
+    def run(
+        self,
+        argv: list[str],
+        *,
+        check: bool = True,
+        cwd: Path | None = None,
+        max_output_bytes: int | None = None,
+    ) -> ProcessResult:
         self.argv = argv
+        self.argvs.append(argv)
         if argv[0] == "go":
-            return ProcessResult(tuple(argv), 0, self.go_env or self.GO_ENV, b"", 0.01)
+            if "env" in argv:
+                return ProcessResult(tuple(argv), 0, self.go_env or self.GO_ENV, b"", 0.01)
+            if "-deps" in argv:
+                served = self.graph or (
+                    f"{self.module}\n"
+                    f"example.test/keeper {self.module}\n"
+                    "example.test/imported example.test/keeper\n"
+                )
+                served = served.encode() if isinstance(served, str) else served
+            else:
+                served = self.GO_ROOTS
+            return ProcessResult(tuple(argv), self.go_rc, served, self.go_stderr, 0.01)
         out, code, err = self.result
         return ProcessResult(tuple(argv), code, out, err, 0.1)
 
@@ -105,7 +137,7 @@ def analysis(
     commit: str | None = None,
     go_env: bytes | None = None,
 ) -> ImpactEvidence:
-    runner = Runner(stream, returncode, stderr, go_env)
+    runner = Runner(stream, returncode, stderr, go_env, module=looked_for.package.name)
     return analyzer(runner).run(AnalysisRequest(looked_for, tree, commit), ()).evidence
 
 
@@ -134,6 +166,31 @@ def test_a_required_module_no_package_loads_reads_module_level_not_reachable(
     assert found.observed_level() is DependencyEvidenceLevel.SYMBOL
     assert found.classification(Ecosystem.GO) is ImpactClassification.NOT_OBSERVED
     assert not_degraded(found)
+
+
+def test_a_scan_runs_only_over_the_packages_that_reach_the_module(tmp_path: Path) -> None:
+    # the server's graph reaches the module only through an indirect importer, yet the scan
+    # pattern names just the root: the root is where any call path starts
+    runner = Runner(recorded("sample"))
+    found = analyzer(runner).run(AnalysisRequest(query(), tmp_path), ())
+    assert found.evidence.govulncheck == ImpactGovulncheck.SYMBOL_REACHABLE
+    assert found.evidence.classification(Ecosystem.GO) is ImpactClassification.AFFECTED
+    assert runner.argv == ["govulncheck", "-json", "-C", str(tmp_path), "example.test/imported"]
+    assert tuple(GO_GRAPH) in runner.argvs
+
+
+def test_a_module_imported_by_no_package_reads_module_level_without_running_the_scan(
+    tmp_path: Path,
+) -> None:
+    write(tmp_path, {"go.mod": "module example.test/imported\ngo 1.21\n"})
+    runner = Runner(recorded("sample"), graph=b"example.test/imported\n")
+    found = analyzer(runner).run(AnalysisRequest(query(), tmp_path), ())
+    assert found.evidence.govulncheck == ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED
+    assert found.evidence.observed_level() is DependencyEvidenceLevel.SYMBOL
+    assert found.evidence.classification(Ecosystem.GO) is ImpactClassification.NOT_OBSERVED
+    # the scanner never ran: the listing itself answered the question
+    assert all(argv[0] != "govulncheck" for argv in runner.argvs), runner.argvs
+    assert not_degraded(found.evidence)
 
 
 def test_an_imported_package_whose_vulnerable_symbols_stay_uncalled_stops_at_package_level(
@@ -749,7 +806,11 @@ def test_a_negated_legacy_constraint_on_a_satisfying_target_stays_scanned(
     assert not_degraded(found)
 
 
-def test_a_multi_module_workspace_root_fails_closed_never_clean(tmp_path: Path) -> None:
+def test_a_scan_over_a_workspace_root_with_no_go_mod_fails_closed_never_clean(
+    tmp_path: Path,
+) -> None:
+    # the listings succeed and the scan fails: the workspace-root case still refuses to
+    # read anything out of a stream a stopped run printed
     stderr = (
         b"govulncheck: no go.mod file\n\n"
         b"govulncheck only works with Go modules. Try navigating to your module directory.\n"
@@ -760,6 +821,25 @@ def test_a_multi_module_workspace_root_fails_closed_never_clean(tmp_path: Path) 
             AnalysisRequest(query(), tmp_path), ()
         )
     assert "did not finish" in str(raised.value) and "no go.mod file" in str(raised.value)
+
+
+def test_a_workspace_root_whose_listing_fails_reads_unobserved_never_clean(
+    tmp_path: Path,
+) -> None:
+    # the same workspace root, failing one step earlier: go list cannot resolve a package
+    # tree over it, so the scan never runs and the read carries the gap
+    runner = Runner(
+        recorded("workspace-failure"),
+        1,
+        b"govulncheck: no go.mod file\n",
+        go_rc=1,
+        go_stderr=b"go: go.mod file not found in current directory\n",
+    )
+    result = analyzer(runner).run(AnalysisRequest(query(), tmp_path), ())
+    assert result.evidence.govulncheck is None
+    notes = result.evidence.notes or ""
+    assert "go list did not finish" in notes and "unobserved" in notes
+    assert all(argv[0] != "govulncheck" for argv in runner.argvs), runner.argvs
 
 
 def test_a_scan_that_cannot_load_packages_fails_closed(tmp_path: Path) -> None:
@@ -824,7 +904,8 @@ def test_a_multi_module_scope_and_a_go_work_are_named(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("govulncheck") is None, reason="govulncheck is not on PATH")
-def test_the_real_binarys_output_still_parses_and_a_never_loaded_module_reads_module_level(
+@pytest.mark.skipif(shutil.which("go") is None, reason="go is not on PATH")
+def test_the_real_toolchain_scopes_to_the_real_listings_and_a_never_imported_module_skips_the_scan(
     tmp_path: Path,
 ) -> None:
     write(
@@ -834,12 +915,32 @@ def test_the_real_binarys_output_still_parses_and_a_never_loaded_module_reads_mo
             "main.go": "package main\n\nfunc main() {}\n",
         },
     )
-    # the toolchain is allowed too, so the recorded build configuration names the real target
+    # both the toolchain and the scanner are allowed: the real `go list` listings decide the
+    # scope, and a module no package imports reads module level without any scan at all
     real = GovulncheckAnalyzer(ProcessRunner(["govulncheck", "go"]), FixedClock(AT))
     found = real.run(AnalysisRequest(query(identifier="CVE-2099-4242", aliases=()), tmp_path), ())
     assert found.evidence.govulncheck is ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED
     assert not_degraded(found.evidence)
     notes = found.evidence.notes or ""
+    assert "no scan run" in notes and re.search(r"target \S+/\S+", notes)
+    assert "scope go.mod" in notes
+
+
+@pytest.mark.skipif(shutil.which("govulncheck") is None, reason="govulncheck is not on PATH")
+def test_the_real_binarys_output_still_parses(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "go.mod": "module example.test/probe\n\ngo 1.21\n",
+            "main.go": 'package main\n\nimport "net/http"\n\nfunc main() { _ = http.Get }\n',
+        },
+    )
+    # the scanner really runs over the probe's own module (a module the database cannot
+    # carry a finding for), so its stream — config, SBOM — parses, and the database gap
+    # reads unobserved rather than clean
+    real = GovulncheckAnalyzer(ProcessRunner(["govulncheck", "go"]), FixedClock(AT))
+    own = query(name="example.test/probe", identifier="CVE-2099-4242", aliases=())
+    found = real.run(AnalysisRequest(own, tmp_path), ())
+    notes = found.evidence.notes or ""
     assert "govulncheck v1." in notes
-    assert re.search(r"Go go\d[^,]* \S+/\S+", notes)
-    assert "build tags none set by the scan" in notes and "scope go.mod" in notes
+    assert "unobserved" in notes

@@ -847,10 +847,32 @@ def test_prepared_go_evidence_records_the_commit_and_module_scope_of_its_analysi
     (tmp_path / "go.mod").write_text("module example.test/app\n")
 
     class ServesTheRecordedRun:
+        GO_ENV = b"linux\narm64\n\n1\n\n"
+        GO_ROOTS = b"example.test/sample\n"
+        GO_GRAPH = (
+            b"google.golang.org/grpc\n"
+            b"example.test/muddle google.golang.org/grpc\n"
+            b"example.test/sample example.test/muddle\n"
+        )
+
         def readiness(self, binary: str) -> Readiness:
             return Readiness(ready=True)
 
-        def run(self, argv: list[str], *, check: bool = True) -> ProcessResult:
+        def run(
+            self,
+            argv: list[str],
+            *,
+            check: bool = True,
+            cwd: Path | None = None,
+            max_output_bytes: int | None = None,
+        ) -> ProcessResult:
+            if argv[0] == "go":
+                if "env" in argv:
+                    out, rc = self.GO_ENV, 0
+                else:
+                    out = self.GO_GRAPH if "-deps" in argv else self.GO_ROOTS
+                    rc = 0
+                return ProcessResult(tuple(argv), rc, out, b"", 0.01)
             return ProcessResult(
                 tuple(argv), 0, (FIXTURES / "govulncheck-sample.jsonl").read_bytes(), b"", 0.1
             )
