@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
+from pydantic import ValidationError as ModelValidationError
 from sqlalchemy.engine import Engine
 
 from tests.v1.repositories.tables.conftest import Seed
@@ -33,6 +34,7 @@ from traust_core.v1.models.dependencies import (
     ImpactAnalysis,
     ImpactFilter,
 )
+from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS
 from traust_core.v1.models.vocabulary import Ecosystem, ImpactClassification, SourceType
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import FixedClock
@@ -237,6 +239,26 @@ def test_summary_narrows_by_advisory_and_ecosystem(engine: Engine) -> None:
         empty = Seed(uow).advisory()
         uow.commit()
     assert exposure.summary(ExposureFilter(advisory_id=empty.id), ExposureDimension.ADVISORY) == []
+
+
+def test_summary_narrows_to_the_repositories_the_caller_named(engine: Engine) -> None:
+    exposure, _, ids = fleet(engine)
+    with SqlTraustUnitOfWork(engine) as uow:
+        repos = {r.id: r.repository_id for r in uow.repository_refs.list_by_ids(ids)}
+
+    [one] = exposure.summary(
+        ExposureFilter(repository_ids=(repos[ids[2]],)), ExposureDimension.CLASSIFICATION
+    )
+    assert one.key == "version_not_in_range" and one.commits == 1
+    both = exposure.summary(
+        ExposureFilter(repository_ids=(repos[ids[0]], repos[ids[1]])),
+        ExposureDimension.CLASSIFICATION,
+    )
+    assert {r.key: r.commits for r in both} == {"affected": 1, "inconclusive": 1}
+    # an explicitly empty scope counts nothing, never everything
+    assert exposure.summary(ExposureFilter(repository_ids=()), ExposureDimension.ADVISORY) == []
+    with pytest.raises(ModelValidationError):
+        ExposureFilter(repository_ids=tuple(uuid4() for _ in range(MAX_ORDER_QUERY_IDS + 1)))
 
 
 def test_an_impact_naming_an_advisory_the_registry_lacks_is_skipped_with_a_warning(

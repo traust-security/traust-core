@@ -24,7 +24,7 @@ from traust_core.v1.models.cvss import cvss_base_score
 from traust_core.v1.models.findings import SkillInput
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import ProductMembership
-from traust_core.v1.models.operations import AssetName, OrderState
+from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS, AssetName, OrderState
 from traust_core.v1.models.vocabulary import (
     DependencyEvidenceLevel,
     Ecosystem,
@@ -745,11 +745,12 @@ class ImpactFilter(Model):
 
 class ExposureFilter(Model):
     """The latest impact analysis per commit and advisory as of `as_of` (else now), narrowed to
-    one advisory or ecosystem."""
+    one advisory or ecosystem, or to the caller's repositories."""
 
     advisory_id: UUID | None = None
     ecosystem: Ecosystem | None = None
     as_of: datetime | None = None
+    repository_ids: tuple[UUID, ...] | None = Field(default=None, max_length=MAX_ORDER_QUERY_IDS)
 
 
 class ExposureDimension(StrEnum):

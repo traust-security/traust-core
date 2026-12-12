@@ -3368,7 +3368,14 @@ class ExposureService:
 
     def _advisory_rows(self, filter: ExposureFilter) -> list[_Recorded]:
         # every ecosystem: a preparation scope is complete only with all its members
-        return self._recorded(ImpactFilter(advisory_id=filter.advisory_id))
+        rows = self._recorded(ImpactFilter(advisory_id=filter.advisory_id))
+        if filter.repository_ids is None:
+            return rows
+        wanted = set(filter.repository_ids)
+        distinct = {r.analysis.repository_ref_id for r in rows}
+        with self._uow as uow:
+            owners = {r.id: r.repository_id for r in uow.repository_refs.list_by_ids(distinct)}
+        return [r for r in rows if owners.get(r.analysis.repository_ref_id) in wanted]
 
     def _exposure_keys(self, row: _Recorded, group_by: ExposureDimension) -> list[str | None]:
         meta = row.doc.metadata

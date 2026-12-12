@@ -30,8 +30,14 @@ def exposure_filter(
     advisory_id: UUID | None = None,
     ecosystem: Ecosystem | None = None,
     as_of: UtcDatetime | None = None,
+    repository_ids: Annotated[list[UUID] | None, Query()] = None,
 ) -> ExposureFilter:
-    return ExposureFilter(advisory_id=advisory_id, ecosystem=ecosystem, as_of=as_of)
+    return ExposureFilter(
+        advisory_id=advisory_id,
+        ecosystem=ecosystem,
+        as_of=as_of,
+        repository_ids=repository_ids,
+    )
 
 
 Filter = Annotated[ExposureFilter, Depends(exposure_filter)]

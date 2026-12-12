@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from uuid import uuid4
 
 import pytest
@@ -7,9 +8,20 @@ from fastapi.testclient import TestClient
 
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.rest.conftest import bearer, same_as_in_process
+from tests.v1.services.test_exposure_impact import Lookup, refs
 from traust_core.v1.context import Context
-from traust_core.v1.models.common import PageRequest, TimeBucket
-from traust_core.v1.models.dependencies import ExposureDimension, ExposureFilter, ImpactFilter
+from traust_core.v1.models.common import PageRequest, Provenance, TimeBucket
+from traust_core.v1.models.dependencies import (
+    AdvisoryIdentifier,
+    AdvisoryRecord,
+    AffectedPackage,
+    AffectedSpan,
+    ExposureDimension,
+    ExposureFilter,
+    ImpactFilter,
+    Version,
+)
+from traust_core.v1.models.vocabulary import Ecosystem, SourceType
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
 
@@ -28,6 +40,64 @@ def test_impacts_summary_and_timeline_match_in_process(
     series = client.get("/v1/exposure/timeline", headers=bearer(context)).json()
     expected = svc.timeline(ExposureFilter(), TimeBucket.MONTH)
     assert series == [p.model_dump(mode="json") for p in expected]
+
+
+def test_the_summary_route_narrows_to_the_callers_repositories(
+    context: Context, client: TestClient
+) -> None:
+    advisory = AdvisoryRecord(
+        identifier=AdvisoryIdentifier("GHSA-nnnn-mmmm-llll"),
+        affected=(
+            AffectedPackage(
+                ecosystem=Ecosystem.NPM,
+                name="lodash",
+                spans=(AffectedSpan(introduced=Version("0"), fixed=Version("4.17.21")),),
+            ),
+        ),
+        source="https://osv.test/fixture",
+    )
+    context.advisories = Lookup(advisory)  # type: ignore[assignment]
+    exposure = context.services().exposure
+    known = exposure.find_advisory(advisory.identifier)
+    assert known is not None and known.advisory_id is not None
+    made = refs(context.database, 2)
+    for ref in made:
+        assert ref.id is not None
+        exposure.ingest_sbom(
+            json.dumps(
+                {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:npm/lodash@9.0.5"}]}
+            ).encode(),
+            ref.id,
+        )
+        [prepared] = exposure.prepare(known.advisory_id, ref.id)
+        exposure.record(
+            ref.id,
+            prepared.document("1.0.0"),
+            Provenance(
+                run_id=uuid4(),
+                source=SourceType("impact_report"),
+                occurred_at=context.clock.now(),
+            ),
+        )
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repos = [r.repository_id for r in uow.repository_refs.list_by_ids([m.id for m in made])]
+
+    unscoped = client.get(
+        "/v1/exposure/summary", params={"group_by": "repository"}, headers=bearer(context)
+    )
+    assert len(unscoped.json()) == 2
+    asked = client.get(
+        "/v1/exposure/summary",
+        params={"group_by": "repository", "repository_ids": str(repos[0])},
+        headers=bearer(context),
+    )
+    assert asked.json() == [
+        r.model_dump(mode="json")
+        for r in exposure.summary(
+            ExposureFilter(repository_ids=(repos[0],)), ExposureDimension.REPOSITORY
+        )
+    ]
+    assert len(asked.json()) == 1
 
 
 def test_a_findings_advisories_canonical_first(context: Context, client: TestClient) -> None:
