@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -1571,3 +1572,64 @@ def test_the_dues_pass_refuses_differing_copies_of_one_advisory(
     service.impact(CVE)  # the advisory is kept once, with its alias row
     with pytest.raises(ValidationError, match="conflicting advisory records"):
         service.evidence_due([head])
+
+
+def test_the_upstream_split_is_one_query_whatever_the_lane_holds(engine: Engine) -> None:
+    """The forked upstreams of the unassigned lane resolve in one query, so the answer's
+    cost doesn't grow with the lane."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    service = exposure(engine, tool, objects)
+    made = count()
+
+    def lane(n: int) -> None:
+        with SqlTraustUnitOfWork(engine) as uow:
+            seed = Seed(uow)
+            for _ in range(n):
+                upstream = seed.repository(url=f"https://github.com/org/up-{next(made)}")
+                fork = seed.repository(
+                    upstream_id=upstream.id, url=f"https://github.com/org/fork-{next(made)}"
+                )
+                seed.repository_ref(upstream, is_default=True)
+                seed.repository_ref(fork, is_default=True)
+                uow.commit()
+
+    def read_cost() -> int:
+        counted: list[str] = []
+
+        def read(dbapi_conn, cursor, statement, parameters, context, executemany) -> None:
+            counted.append(statement)
+
+        sa.event.listen(engine, "before_cursor_execute", read)
+        try:
+            service.impact(CVE)
+            return len(counted)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", read)
+
+    service.impact(CVE)  # keep the advisory once, so both reads start settled
+    lane(2)
+    small = read_cost()
+    lane(3)  # three more upstreams and forks: a wider lane to split
+    assert read_cost() == small
+
+
+def test_release_rows_carry_their_own_answered_counts(engine: Engine, tmp_path: Path) -> None:
+    """Each release row answers how many of its lines carry a judged answer, computed
+    where the answer is: the console renders answered x/y, never derives it."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        judged = seed.repository_ref(name="release-4.16")
+        gap = seed.repository_ref()  # never scanned: a line the release ships, judged nothing
+        product = seed.product(slug="ocp")
+        release = seed.release(product, version="4.16.0")
+        seed.component(release, judged)
+        seed.component(release, gap)
+        uow.commit()
+    ingest(engine, tool, objects, judged.id, AFFECTED, tmp_path / "a", locked=True)
+
+    answer = exposure(engine, tool, objects, findings=True).impact(CVE)
+    [group] = answer.products
+    [row] = group.releases
+    assert (row.version, row.branch_count, row.answered_count) == ("4.16.0", 2, 1)
+    assert row.affected_count == 1

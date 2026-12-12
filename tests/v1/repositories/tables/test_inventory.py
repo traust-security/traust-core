@@ -187,6 +187,19 @@ def test_a_private_mirror_is_a_non_public_fork(seed: Seed) -> None:
     assert seed.uow.repositories.find_private_mirror(mirror.id) is None
 
 
+def test_forks_list_by_upstream_in_one_read(seed: Seed) -> None:
+    u = seed.uow
+    one, two = seed.repository(), seed.repository()
+    fork, mirror = seed.repository(upstream_id=one.id), seed.repository(upstream_id=one.id)
+    second_fork = seed.repository(upstream_id=two.id, archived=True)
+    unrelated = seed.repository()
+    assert same_rows(
+        u.repositories.list_by_upstreams([one.id, two.id]), [fork, mirror, second_fork]
+    )
+    assert u.repositories.list_by_upstreams([unrelated.id]) == []
+    assert u.repositories.list_by_upstreams([]) == []
+
+
 def test_feed_after_reads_releases_by_record_time_and_resumes_after_ties(seed: Seed) -> None:
     releases = seed.uow.releases
     assert releases.feed_after(None, 10) == []

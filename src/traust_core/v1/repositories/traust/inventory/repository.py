@@ -49,6 +49,7 @@ class RepositoryRepository(MutableRecordRepository[Repository], Protocol):
     def lock_url(self, url: str) -> None: ...
     def find_private_mirror(self, upstream_id: UUID) -> Repository | None: ...
     def list_by_upstream(self, upstream_id: UUID) -> list[Repository]: ...
+    def list_by_upstreams(self, upstream_ids: Collection[UUID]) -> list[Repository]: ...
     def list_by_ids(self, repository_ids: Collection[UUID]) -> list[Repository]: ...
     def list_all(self, *, read_budget: RecordBudget | None = None) -> list[Repository]: ...
     def search(
@@ -129,6 +130,13 @@ class SqlRepositoryRepository(SqlMutableRepository[Repository]):
         the repository used to live (the same edge, read whole)."""
         c = self.table.c
         return self._many(f"upstream of {upstream_id}", c.upstream_id == upstream_id)
+
+    def list_by_upstreams(self, upstream_ids: Collection[UUID]) -> list[Repository]:
+        """Every repository whose upstream link points at any of the upstreams: one read of
+        the forks and mirrors of a whole lane."""
+        return self._many_in(
+            f"upstream of {len(upstream_ids)} repositories", self.table.c.upstream_id, upstream_ids
+        )
 
     def find_private_mirror(self, upstream_id: UUID) -> Repository | None:
         """A non-public repository that forks `upstream_id` (the oldest, when several do)."""

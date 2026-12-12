@@ -2235,6 +2235,7 @@ class ExposureService:
             version=version,
             status=max((a.state for a in answers), key=lambda s: _STATE_RANK[s]),
             branch_count=len(answers),
+            answered_count=sum(a.state in _JUDGED for a in answers),
             affected_count=sum(
                 a.state in (ImpactState.AFFECTED, ImpactState.LIKELY_AFFECTED) for a in answers
             ),
@@ -2264,8 +2265,9 @@ class ExposureService:
         no product (its fork ships), so it leaves the assignment gap for the upstream lane."""
         with self._uow as uow:
             upstreams = {
-                rid for rid in unassigned.repository_ids if uow.repositories.list_by_upstream(rid)
-            }
+                row.upstream_id
+                for row in uow.repositories.list_by_upstreams(set(unassigned.repository_ids))
+            } - {None}
         return UnassignedImpact(
             repository_ids=tuple(r for r in unassigned.repository_ids if r not in upstreams),
             upstream_ids=tuple(r for r in unassigned.repository_ids if r in upstreams),

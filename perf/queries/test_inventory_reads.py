@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -206,3 +206,23 @@ def test_the_planners_universe_page_reads_the_disposition_filter_in_budget(
     (statement,) = explained(read)
     assert not statement.seq_scans() or statement.execution_ms < 10, statement.plan
     assert statement.execution_ms < 10, statement.plan
+
+
+def test_a_lanes_upstreams_split_is_one_bounded_read(engine: sa.Engine, explained: Profile) -> None:
+    """The unassigned lane's forks resolve in one read (the small repository table), whatever
+    the lane holds."""
+    with SqlTraustUnitOfWork(engine) as unit:
+        ids = list(unit.connection.scalars(sa.select(unit.repositories.table.c.id).limit(200)))
+    (statement,) = explained(lambda uow: uow.repositories.list_by_upstreams(ids))
+    assert statement.execution_ms < 20, statement.plan
+
+
+def test_a_removed_component_deletes_one_row_by_its_natural_key(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    with SqlTraustUnitOfWork(engine) as unit:
+        release_id = unit.connection.scalar(sa.select(unit.components.table.c.release_id).limit(1))
+        assert release_id is not None
+    (statement,) = explained(lambda uow: uow.components.remove(release_id, uuid4()))
+    assert not statement.seq_scans(), statement.plan
+    assert statement.execution_ms < 20, statement.plan

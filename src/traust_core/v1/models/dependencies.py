@@ -1011,11 +1011,14 @@ class RepositoryImpactGroup(Model):
 
 
 class ReleaseImpactGroup(Model):
-    """One release's slice: repositories by id reference (no nested copies), with rollups."""
+    """One release's slice: repositories by id reference (no nested copies), with rollups.
+    `answered_count` of `branch_count` lines carry a judged answer, so a row reads
+    answered x/y without deriving it client-side."""
 
     version: str
     status: ImpactState
     branch_count: int
+    answered_count: int
     affected_count: int  # affected or likely_affected branches
     repository_ids: tuple[UUID, ...] = ()
     # a shipped commit recorded on a repository's default line: the release may pin what the
