@@ -35,6 +35,7 @@ from traust_core.v1.models.dependencies import (
     DependencyEvidenceLevel,
     DependencyVia,
     ImpactAnswer,
+    ImpactEvidence,
     ImpactGap,
     ImpactState,
     ImpactVerdict,
@@ -44,7 +45,14 @@ from traust_core.v1.models.dependencies import (
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
 from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS, AssetName, OrderRequest
-from traust_core.v1.models.vocabulary import ActorKind, Ecosystem, ImpactGovulncheck, SourceType
+from traust_core.v1.models.vocabulary import (
+    ActorKind,
+    Ecosystem,
+    ImpactGovulncheck,
+    ImpactTier,
+    SourceType,
+)
+from traust_core.v1.providers.analysis import StepResult
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider
@@ -889,17 +897,22 @@ LIB = AdvisoryRecord(
 
 
 class Analyzer:
-    """An analysis tool claiming Go, ready or not as the test says."""
+    """An analysis step claiming Go, ready or not as the test says, reporting nothing."""
 
     name = "govulncheck"
+    tier = ImpactTier.GOVULNCHECK
     ecosystems = frozenset({Ecosystem.GO})
     level = DependencyEvidenceLevel.SYMBOL
+    cost = 1
 
-    def __init__(self, *, ready: bool) -> None:
-        self.ready = ready
+    def __init__(self, *, available: bool) -> None:
+        self.available = available
 
-    def check(self) -> Readiness:
-        return Readiness(ready=self.ready, detail="" if self.ready else "not on PATH")
+    def ready(self) -> Readiness:
+        return Readiness(ready=self.available, detail="" if self.available else "not on PATH")
+
+    def run(self, request, symbols: tuple[str, ...]) -> StepResult:
+        return StepResult(ImpactEvidence(), None, decided=False, note="nothing observed")
 
 
 def test_a_gap_names_what_closes_it_and_keeps_its_reason(engine: Engine, tmp_path: Path) -> None:
@@ -1041,7 +1054,7 @@ def test_the_answer_names_the_tools_claiming_its_ecosystems_never_server_readine
             portfolio=PortfolioService(uow, PortfolioPolicy()),
             sbom_tool=tool,  # type: ignore[arg-type]
             clock=None,
-            analyzers=(Analyzer(ready=False),),  # type: ignore[arg-type]
+            analyzers=(Analyzer(available=False),),  # type: ignore[arg-type]
         )
         return service.impact(record.identifier)
 

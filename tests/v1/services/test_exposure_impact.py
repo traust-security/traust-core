@@ -53,13 +53,13 @@ from traust_core.v1.models.vocabulary import (
     ImpactTier,
     SourceType,
 )
+from traust_core.v1.providers.analysis import AnalysisRequest, StepResult
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider
 from traust_core.v1.providers.impact import SourceScanAnalyzer
 from traust_core.v1.providers.osv import parse_osv
 from traust_core.v1.providers.sources import Commit, CommitFile, SourceError
-from traust_core.v1.providers.tools import ToolRequest
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import (
     InMemoryObjectStore,
@@ -788,22 +788,28 @@ def test_record_retains_supported_l4_evidence_and_legacy_precedence(
 
 
 class Analyzer:
-    """A tier double: reports `found` for Go, and records each checkout it looked at."""
+    """A step double: reports `found` for Go, and records each checkout it looked at."""
 
     name = "govulncheck"
     tier = ImpactTier.GOVULNCHECK
     ecosystems = frozenset({Ecosystem.GO})
     level = DependencyEvidenceLevel.SYMBOL
+    cost = 1
 
-    def __init__(self, found: ImpactEvidence, ready: bool = True) -> None:
-        self.found, self.ready, self.seen = found, ready, []
+    def __init__(self, found: ImpactEvidence, available: bool = True) -> None:
+        self.found, self.available, self.seen = found, available, []
 
-    def check(self) -> Readiness:
-        return Readiness(ready=self.ready, detail="" if self.ready else "not on PATH")
+    def ready(self) -> Readiness:
+        return Readiness(ready=self.available, detail="" if self.available else "not on PATH")
 
-    def evidence(self, query: ImpactQuery, request: ToolRequest) -> Result[ImpactEvidence]:
-        self.seen.append(request.workspace)
-        return Result(self.found, Acquisition(provider=self.name, acquired_at=AT))
+    def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+        self.seen.append(request.checkout)
+        return StepResult(
+            evidence=self.found,
+            level=self.found.observed_level(),
+            decided=self.found.govulncheck is not None,
+            note=self.found.notes,
+        )
 
 
 def analyzing(
@@ -835,7 +841,7 @@ def test_with_a_checkout_the_go_tier_decides(engine: Engine, tmp_path: Path) -> 
 def test_a_tier_that_cant_run_says_so_and_decides_nothing(engine: Engine, tmp_path: Path) -> None:
     [app] = refs(engine, 1)
     assert app.id is not None
-    tier = Analyzer(REACHED, ready=False)
+    tier = Analyzer(REACHED, available=False)
     exposure = analyzing(engine, tier)
     exposure.ingest_sbom(SAMPLE, app.id)
     [prepared] = exposure.prepare(advisory_id(exposure), app.id, tmp_path)
@@ -1240,16 +1246,36 @@ class _Unlevelled:
     tier = ImpactTier.SOURCE_SCAN
     ecosystems = frozenset({Ecosystem.NPM})
 
-    def check(self) -> Readiness:
+    def ready(self) -> Readiness:
         return Readiness(ready=True)
 
-    def evidence(self, query: ImpactQuery, request: ToolRequest) -> Result[ImpactEvidence]:
-        return Result(ImpactEvidence(), Acquisition(provider=self.name, acquired_at=AT))
+    def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+        return StepResult(ImpactEvidence(), None, False)
+
+
+class _Uncosted:
+    """An analyzer missing the protocol's cost."""
+
+    name = "unpriced-tier"
+    tier = ImpactTier.SOURCE_SCAN
+    ecosystems = frozenset({Ecosystem.NPM})
+    level = DependencyEvidenceLevel.SYMBOL_USAGE
+
+    def ready(self) -> Readiness:
+        return Readiness(ready=True)
+
+    def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+        return StepResult(ImpactEvidence(), None, False)
 
 
 def test_an_analyzer_without_an_evidence_level_is_refused_when_wired(engine: Engine) -> None:
     with pytest.raises(ConfigError, match="declares no evidence level"):
         analyzing(engine, _Unlevelled())
+
+
+def test_an_analyzer_without_a_cost_is_refused_when_wired(engine: Engine) -> None:
+    with pytest.raises(ConfigError, match=r"unpriced-tier.*declares no cost"):
+        analyzing(engine, _Uncosted())
 
 
 class _Empty(Analyzer):
@@ -1275,8 +1301,8 @@ def test_a_nuget_scan_with_no_symbols_to_search_grades_nothing(tmp_path: Path) -
     query = ImpactQuery(
         advisory=LODASH, package=AffectedPackage(ecosystem=Ecosystem.NUGET, name="Newtonsoft.Json")
     )
-    found = SourceScanAnalyzer(FixedClock(AT)).evidence(query, ToolRequest(workspace=tmp_path))
-    assert found.data.observed_level() is None
+    found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(query, tmp_path), ())
+    assert found.evidence.observed_level() is None
 
 
 def test_a_query_carries_the_installed_version_it_was_prepared_for(
@@ -1287,9 +1313,9 @@ def test_a_query_carries_the_installed_version_it_was_prepared_for(
     seen: list[ImpactQuery] = []
 
     class Recording(_Empty):
-        def evidence(self, query: ImpactQuery, request: ToolRequest) -> Result[ImpactEvidence]:
-            seen.append(query)
-            return super().evidence(query, request)
+        def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+            seen.append(request.query)
+            return super().run(request, symbols)
 
     exposure = analyzing(engine, Recording(ImpactEvidence()), records=(LODASH,))
     exposure.ingest_sbom(SAMPLE, app.id)
