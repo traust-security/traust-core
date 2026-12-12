@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Self
 from uuid import UUID
 
 from pydantic import (
@@ -14,6 +14,7 @@ from pydantic import (
     SerializeAsAny,
     computed_field,
     field_serializer,
+    model_validator,
 )
 
 from traust_core.v1.models.assessment import (
@@ -27,7 +28,7 @@ from traust_core.v1.models.base import Model
 from traust_core.v1.models.code_facts import LanguageCount
 from traust_core.v1.models.common import TimeBucket, TimeWindow
 from traust_core.v1.models.compliance import ComplianceRollup, DocVariance
-from traust_core.v1.models.cvss import StoredCvssSource
+from traust_core.v1.models.cvss import CvssPublisher, StoredCvssSource, vendor_names_publisher
 from traust_core.v1.models.dependencies import ExposureRollup
 from traust_core.v1.models.detection_quality import ComplianceCalibration, CriticalMiss, Scorecard
 from traust_core.v1.models.findings import (
@@ -252,9 +253,15 @@ class FindingHeadline(Model):
 
 
 class TopFinding(FindingHeadline):
-    """The rollup's top cut, which also says who stated `cvss_score`."""
+    """The rollup's top cut, which also says who stated `cvss_score`, naming a vendor."""
 
     cvss_source: StoredCvssSource | None = None
+    cvss_publisher: CvssPublisher | None = None
+
+    @model_validator(mode="after")
+    def _vendor_named(self) -> Self:
+        vendor_names_publisher(self.cvss_source, self.cvss_publisher)
+        return self
 
 
 class ContainerReport(Model):
@@ -381,6 +388,7 @@ class AcceptedRisk(Model):
     severity: Severity | None  # None: unrated
     cvss_score: Decimal | None = None
     cvss_source: StoredCvssSource | None = None  # who stated `cvss_score`
+    cvss_publisher: CvssPublisher | None = None  # the vendor, when `cvss_source` is one
     accepted_at: datetime | None = None
     accepted_by: str | None = None
     rationale: str | None = None
@@ -388,6 +396,11 @@ class AcceptedRisk(Model):
     @field_serializer("cvss_score", when_used="json")
     def _cvss(self, value: Decimal | None) -> str | None:
         return canonical_decimal(value)
+
+    @model_validator(mode="after")
+    def _vendor_named(self) -> Self:
+        vendor_names_publisher(self.cvss_source, self.cvss_publisher)
+        return self
 
 
 class FindingsTrend(ViewModel):
