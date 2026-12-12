@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -25,7 +25,7 @@ from traust_core.v1.context import (
     Workspace,
     validate_config,
 )
-from traust_core.v1.errors import ConfigError, ValidationError
+from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.findings import RecordDecision
 from traust_core.v1.models.identity import IdentitySource, Principal
 from traust_core.v1.models.operations import BudgetStatus, ConfigDigest, LaneName, OrderRequest
@@ -65,22 +65,24 @@ def test_the_facade_serves_the_checkout_shapes_a_consumer_builds() -> None:
     assert (request.keep, workspace.provider) == (None, "git-mirror")
 
 
-@pytest.mark.parametrize(
-    "origin",
-    [lambda repo: str(repo), lambda repo: "https://github.com/o/r"],
-    ids=["local", "mirror"],
-)
-def test_checkouts_run_only_binaries_the_process_policy_allows(
-    tmp_path: Path, origin: Callable[[Path], str]
+def test_checkouts_run_git_through_the_policy_with_an_empty_config_list(
+    tmp_path: Path,
 ) -> None:
+    # git is a base binary of the derived allowlist: no overlay lists it, and the checkout
+    # seams still run every argv under the process policy (an undeclared binary stays refused)
     repo = tmp_path / "canary"
     repo.mkdir()
     git(repo, "init", "-q")
-    config = Config(home=tmp_path / "home", process=ProcessConfig(allowed_binaries=("wc",)))
-    checkouts = Context(config).services().checkouts
-    request = CheckoutRequest(repo=origin(repo), ref=GitSha.parse("a" * 40))
-    with pytest.raises(ValidationError, match="binary not allowed"):
-        checkouts.checkout(request)
+    git(repo, "commit", "--allow-empty", "-q", "-m", "canary")
+    head = GitSha.parse(git(repo, "rev-parse", "HEAD"))
+    config = Config(home=tmp_path / "home", process=ProcessConfig())
+    ctx = Context(config)
+    checkouts = ctx.services().checkouts
+    workspace = checkouts.checkout(CheckoutRequest(repo=str(repo), ref=head)).data
+    checkouts.release(workspace)
+    assert not workspace.path.exists()
+    assert ctx.process.allows("git")
+    assert not ctx.process.allows("wc")
 
 
 @pytest.fixture(params=SQL_BACKENDS)

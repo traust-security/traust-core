@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -10,7 +10,7 @@ from uuid import UUID
 import pydantic
 import yaml
 
-from traust_core.v1.context.config import Locations
+from traust_core.v1.context.config import SHIPPED_EXTERNAL_TOOLS, Locations
 from traust_core.v1.context.documents import yaml_documents
 from traust_core.v1.context.redaction import load_yaml_config
 from traust_core.v1.errors import ConfigError, ValidationError
@@ -59,6 +59,9 @@ from traust_core.v1.services.provider_catalog import core_version
 
 if TYPE_CHECKING:
     from traust_core.v1.context.context import Context
+
+# binaries the checkout and analysis seams run that no tool declaration names
+_BASE_BINARIES = frozenset({"git", "go"})
 
 
 def scanner_tools(ctx: Context) -> tuple[AdapterTool[Any], ...]:
@@ -250,15 +253,26 @@ def osv_lookup(ctx: Context) -> OsvAdvisoryLookup:
     return ctx.advisories
 
 
-def load_toolchain(path: Path) -> Toolchain:
-    """`external-tools.yaml`'s pins, probed through a runner allowing only the pinned binaries."""
+def _tool_pins(path: Path) -> list[ToolPin]:
+    """external-tools.yaml's rows, parsed once for every consumer of the declaration."""
     try:
-        pins = {
-            pin.name: pin
-            for pin in (ToolPin.model_validate(t) for t in _config(path, "external-tools")["tools"])
-        }
+        return [ToolPin.model_validate(t) for t in _config(path, "external-tools")["tools"]]
     except pydantic.ValidationError as e:
         raise ConfigError(f"{path}: {e}") from e
+
+
+def tool_allowlist(
+    extra: Iterable[str] = (), *, path: Path = SHIPPED_EXTERNAL_TOOLS
+) -> frozenset[str]:
+    """The process allowlist: external-tools.yaml's declared binaries, the base binaries
+    (git, go), and a deployment's own additions."""
+    # owner: analysis-tool-door -- the one door every tool invocation goes through
+    return frozenset({p.name for p in _tool_pins(path)} | _BASE_BINARIES | set(extra))
+
+
+def load_toolchain(path: Path) -> Toolchain:
+    """`external-tools.yaml`'s pins, probed through a runner allowing only the pinned binaries."""
+    pins = {pin.name: pin for pin in _tool_pins(path)}
     allowed = {p.name for p in pins.values()} | {
         Path(p.version_cmd[0]).name for p in pins.values() if p.version_cmd
     }
