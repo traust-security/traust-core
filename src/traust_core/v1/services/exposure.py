@@ -182,7 +182,7 @@ from traust_core.v1.models.vocabulary import (
     ImpactTier,
     ScannerSeverity,
 )
-from traust_core.v1.providers.analysis import ImpactAnalyzer
+from traust_core.v1.providers.analysis import AnalysisRequest, Step, analyze
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import Clock, SystemClock
 from traust_core.v1.providers.feeds import (
@@ -371,14 +371,6 @@ _EMPTY_SCOPE = "no repositories in scope: nothing here is judged"
 _UNCHECKED = "coverage unknown: the manifest scan predates a rule for this ecosystem"
 _DOCUMENT = "coverage unknown: the SBOM was given as a document, and no scan replaces one"
 _TICK = timedelta(microseconds=1)
-# The evidence ladder's order: symbol > symbol-usage > binary > manifest > none.
-_LEVEL_RANK = {
-    DependencyEvidenceLevel.NONE: 0,
-    DependencyEvidenceLevel.MANIFEST: 1,
-    DependencyEvidenceLevel.BINARY: 2,
-    DependencyEvidenceLevel.SYMBOL_USAGE: 3,
-    DependencyEvidenceLevel.SYMBOL: 4,
-}
 _SURFACES = frozenset({Ecosystem.ACTIONS, Ecosystem.DOCKER, Ecosystem.HELM})
 # Ecosystems whose evidence stops at the pin (no reachability tool): the SBOM is the manifest tier.
 _MANIFEST_TIER = _SURFACES | {
@@ -446,7 +438,7 @@ class ExposureService:
         advisories: AdvisoryLookup | None = None,
         portfolio: PortfolioService | None = None,
         clock: Clock | None = None,
-        analyzers: Sequence[ImpactAnalyzer] = (),
+        analyzers: Sequence[Step] = (),
         sources: SourceProvider | None = None,
         hosts: Mapping[str, str] = DEFAULT_FORGE_HOSTS,
         sbom_tool: ToolProvider[bytes] | None = None,
@@ -468,11 +460,17 @@ class ExposureService:
         self._portfolio = portfolio
         self._clock = clock or SystemClock()
         for analyzer in analyzers:
-            # its ceiling grades what it observes; one without it would fail mid-preparation
+            # its ceiling grades what it observes and its cost orders it; a step without
+            # either would fail mid-preparation
             if not isinstance(getattr(analyzer, "level", None), DependencyEvidenceLevel):
                 raise ConfigError(
                     f"impact analyzer {getattr(analyzer, 'name', analyzer)!r} declares no "
                     "evidence level"
+                )
+            cost = getattr(analyzer, "cost", None)
+            if isinstance(cost, bool) or not isinstance(cost, int):
+                raise ConfigError(
+                    f"impact analyzer {getattr(analyzer, 'name', analyzer)!r} declares no cost"
                 )
         self._analyzers = tuple(analyzers)
         self._sources = sources
@@ -1127,43 +1125,25 @@ class ExposureService:
     def _analyze(
         self, query: ImpactQuery, checkout: Path, evidence: ImpactEvidence
     ) -> tuple[ImpactEvidence, list[ImpactTier]]:
-        """Each analyzer for the ecosystem adds what it observed; one that can't run says so in
-        the notes, never as a finding of nothing."""
-        ran: list[ImpactTier] = []
-        levels: list[DependencyEvidenceLevel] = []
-        notes = [evidence.notes]
-        for analyzer in self._analyzers:
-            if query.package.ecosystem not in analyzer.ecosystems:
-                continue
-            ready = analyzer.check()
-            if not ready.ready:
-                notes.append(f"{analyzer.name} skipped: {ready.detail}")
-                continue
-            found = analyzer.evidence(query, ToolRequest(workspace=checkout)).data
-            observed = found.model_dump(exclude_none=True, exclude={"notes"})
-            evidence = evidence.model_copy(update=observed)
-            notes.append(found.notes)
-            # a tier counts when it stated something; notes alone (a capped or empty run)
-            # contribute nothing, so the recorded run never claims a tier it did not finish
-            if observed:
-                ran.append(analyzer.tier)
-            # The ladder, not tool order: the highest level it actually observed (an explicit
-            # negative counts), capped at its declared one. Running and finding nothing to
-            # measure (no symbols to search, an empty document) grades nothing.
-            seen = found.observed_level()
-            if seen is not None:
-                levels.append(min(seen, analyzer.level, key=evidence_rank))
+        """The pipeline runs its cheapest ready steps for the ecosystem and reports what they
+        observed; one that can't run says so in the notes, never as a finding of nothing."""
+        outcome = analyze(AnalysisRequest(query, checkout), self._analyzers)
+        observed = outcome.evidence.model_dump(exclude_none=True, exclude={"notes"})
+        merged = evidence.model_copy(update=observed)
+        levels = list(outcome.levels)
         # Evidence carried in (the L1 read's manifest fields) floors the grade.
-        if evidence.manifest_scan or evidence.source_import_scan == (
+        if merged.manifest_scan or merged.source_import_scan == (
             ImpactSourceImportScan.IMPORTS_FOUND
         ):
             levels.append(DependencyEvidenceLevel.MANIFEST)
         level = max(
             levels or [DependencyEvidenceLevel.NONE],
-            key=lambda grade: _LEVEL_RANK[grade],
+            key=evidence_rank,
         )
-        joined = "; ".join(n for n in notes if n) or None
-        return evidence.model_copy(update={"evidence_level": level, "notes": joined}), ran
+        joined = "; ".join(n for n in (evidence.notes, *outcome.notes) if n) or None
+        return merged.model_copy(update={"evidence_level": level, "notes": joined}), list(
+            outcome.tiers
+        )
 
     def record(
         self,

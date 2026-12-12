@@ -102,6 +102,7 @@ from traust_core.v1.models.cloud_config import CHECKOV
 from traust_core.v1.models.compliance import DocsTarget
 from traust_core.v1.models.insight import SlaPolicy, ViewName
 from traust_core.v1.models.operations import IMPACT_INVESTIGATE, Invoice, Requirement
+from traust_core.v1.providers.analysis import Step
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.clock import Clock, SystemClock
@@ -131,7 +132,7 @@ from traust_core.v1.providers.identity import (
     OidcLogin,
     TokenIdentityProvider,
 )
-from traust_core.v1.providers.impact import GovulncheckAnalyzer, SourceScanAnalyzer
+from traust_core.v1.providers.impact import pipeline
 from traust_core.v1.providers.llm_app import LlmAppDetector
 from traust_core.v1.providers.local import LocalCheckout
 from traust_core.v1.providers.mirror import (
@@ -1068,12 +1069,13 @@ class Context:
     def services(self) -> Services:
         return self._wire(SqlTraustUnitOfWork(self.database), PortfolioPolicy())
 
-    def _impact_analyzers(self) -> tuple[GovulncheckAnalyzer | SourceScanAnalyzer, ...]:
-        """Every registered analyzer: each declares the ecosystems it claims and its level in
-        code, and its readiness (a binary on PATH) decides whether it runs — a missing tool is
-        a note on the row, never an empty finding. Which tools exist is the project's choice,
-        not a deployment's: `traust.yaml`'s `impact` section is ignored."""
-        return (GovulncheckAnalyzer(self.process, self.clock), SourceScanAnalyzer(self.clock))
+    def _impact_analyzers(self) -> tuple[Step, ...]:
+        """Every registered analysis step, cheapest first; each declares its ecosystems,
+        ceiling and cost in code and its readiness (a binary on PATH) decides whether it
+        runs — a missing tool is a note on the row, never an empty finding. Which tools
+        exist is the project's choice, not a deployment's: `traust.yaml`'s `impact` section
+        is ignored."""
+        return pipeline(self.process, self.clock)
 
     def _wire(self, uow: SqlTraustUnitOfWork, policy: PortfolioPolicy) -> Services:
         hosts = self.config.forge_hosts

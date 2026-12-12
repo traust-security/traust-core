@@ -25,10 +25,10 @@ from traust_core.v1.models.vocabulary import (
     ImpactClassification,
     ImpactGovulncheck,
 )
+from traust_core.v1.providers.analysis import AnalysisRequest
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.impact import GovulncheckAnalyzer
 from traust_core.v1.providers.process import ProcessResult, ProcessRunner
-from traust_core.v1.providers.tools import ToolRequest
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "dependencies"
 AT = datetime(2026, 12, 11, tzinfo=UTC)
@@ -88,7 +88,7 @@ def analysis(
     stderr: bytes = b"",
 ) -> ImpactEvidence:
     runner = Runner(stream, returncode, stderr)
-    return analyzer(runner).evidence(looked_for, ToolRequest(workspace=tree)).data
+    return analyzer(runner).run(AnalysisRequest(looked_for, tree), ()).evidence
 
 
 def with_a_pinned_dependence(found: ImpactEvidence) -> ImpactClassification:
@@ -430,8 +430,8 @@ def test_a_multi_module_workspace_root_fails_closed_never_clean(tmp_path: Path) 
         b"Otherwise, run go mod init to make your project a module.\n"
     )
     with pytest.raises(ServiceError) as raised:
-        analyzer(Runner(recorded("workspace-failure"), 1, stderr)).evidence(
-            query(), ToolRequest(workspace=tmp_path)
+        analyzer(Runner(recorded("workspace-failure"), 1, stderr)).run(
+            AnalysisRequest(query(), tmp_path), ()
         )
     assert "did not finish" in str(raised.value) and "no go.mod file" in str(raised.value)
 
@@ -443,8 +443,8 @@ def test_a_scan_that_cannot_load_packages_fails_closed(tmp_path: Path) -> None:
         b"/sample/main.go:4:2: undefined: undefinedSymbol\n"
     )
     with pytest.raises(ServiceError) as raised:
-        analyzer(Runner(recorded("load-failure"), 1, stderr)).evidence(
-            query(), ToolRequest(workspace=tmp_path)
+        analyzer(Runner(recorded("load-failure"), 1, stderr)).run(
+            AnalysisRequest(query(), tmp_path), ()
         )
     assert "did not finish" in str(raised.value) and "undefinedSymbol" in str(raised.value)
 
@@ -482,8 +482,6 @@ def test_the_real_binarys_output_still_parses_and_a_never_loaded_module_reads_mo
         },
     )
     real = GovulncheckAnalyzer(ProcessRunner(["govulncheck"]), FixedClock(AT))
-    found = real.evidence(
-        query(identifier="CVE-2099-4242", aliases=()), ToolRequest(workspace=tmp_path)
-    )
-    assert found.data.govulncheck is ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED
-    assert not_degraded(found.data)
+    found = real.run(AnalysisRequest(query(identifier="CVE-2099-4242", aliases=()), tmp_path), ())
+    assert found.evidence.govulncheck is ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED
+    assert not_degraded(found.evidence)

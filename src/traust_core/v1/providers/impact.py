@@ -1,10 +1,11 @@
-"""Impact analysis tiers over a checkout: govulncheck reachability for Go, and source scans
-(imports, includes, the advisory's symbols) for the ecosystems with no reachability tool."""
+"""The impact analysis steps over a checkout — govulncheck reachability for Go, and source
+scans (imports, includes, the advisory's symbols) for the ecosystems with no reachability
+tool — and the pipeline registry they register into."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +23,10 @@ from traust_core.v1.models.vocabulary import (
     ImpactSymbolUsageScan,
     ImpactTier,
 )
-from traust_core.v1.providers.base import Acquisition, Readiness, Result, argv_digest
+from traust_core.v1.providers.analysis import AnalysisRequest, Step, StepResult
+from traust_core.v1.providers.base import Readiness
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.process import ProcessMemoryCap, ProcessRunner
-from traust_core.v1.providers.tools import ToolRequest
 from traust_core.v1.providers.tools.govulncheck import (
     REACH_ORDER,
     classify,
@@ -291,24 +292,26 @@ class GovulncheckAnalyzer:
     tier = ImpactTier.GOVULNCHECK
     ecosystems = frozenset({Ecosystem.GO})
     level = DependencyEvidenceLevel.SYMBOL
+    cost = 1  # spawns the scanner over the whole checkout
 
     def __init__(self, process: ProcessRunner, clock: Clock) -> None:
         self._process = process
         self._clock = clock
 
-    def check(self) -> Readiness:
+    def ready(self) -> Readiness:
         return self._process.readiness(self.name)
 
-    def evidence(self, query: ImpactQuery, request: ToolRequest) -> Result[ImpactEvidence]:
-        workspace = request.checkout()
+    def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+        workspace, query = request.checkout, request.query
         try:
             run = self._process.run(
                 [self.name, "-json", "-C", str(workspace), "./..."], check=False
             )
         except ProcessMemoryCap as e:
             # a run the cap killed read nothing: a note naming the cap, never a clean absence
-            note = ImpactEvidence(notes=str(e))
-            return Result(note, Acquisition(provider=self.name, acquired_at=self._clock.now()))
+            return StepResult(
+                evidence=ImpactEvidence(notes=str(e)), level=None, decided=False, note=str(e)
+            )
         records = list(govulncheck_records(run.stdout.decode(errors="replace")))
         stderr = run.stderr.decode(errors="replace")
         findings = any(
@@ -318,75 +321,80 @@ class GovulncheckAnalyzer:
         if failure := scan_failure(run.returncode, stderr, findings=findings):
             # The config record alone is not a scan: a run that did not finish is no evidence.
             raise ServiceError(failure)
+        degraded: str | None = None
+        manual_trace = False
         if not _is_object_stream(records):
             # a record the scanner never writes means the stream is not its output
-            note = ImpactEvidence(
-                notes=(
-                    "govulncheck emitted a record that is not a JSON object: its output is "
-                    "not a scan result; reachability unobserved"
-                )
+            degraded = (
+                "govulncheck emitted a record that is not a JSON object: its output is not "
+                "a scan result; reachability unobserved"
             )
-            return Result(note, Acquisition(provider=self.name, acquired_at=self._clock.now()))
-        if not _scan_config(records):
+        elif not _scan_config(records):
             # exit 0 without a config record is not a scan: its silence is attributable to
             # no database snapshot, so it decides nothing
-            note = ImpactEvidence(
-                notes=(
-                    "govulncheck finished with no config record: its output is not "
-                    "attributable to a database snapshot; reachability unobserved"
-                )
+            degraded = (
+                "govulncheck finished with no config record: its output is not attributable "
+                "to a database snapshot; reachability unobserved"
             )
-            return Result(note, Acquisition(provider=self.name, acquired_at=self._clock.now()))
-        if not (
+        elif not (
             findings
             or any("SBOM" in record for record in records)
             or any("osv" in record for record in records)
         ):
             # a completed source-mode scan always prints its SBOM record: a config with
             # neither that nor a finding watched no graph
-            note = ImpactEvidence(
-                notes=(
-                    "config without its SBOM or findings: not attributable to a completed "
-                    "scan; reachability unobserved"
-                )
+            degraded = (
+                "config without its SBOM or findings: not attributable to a completed scan; "
+                "reachability unobserved"
             )
-            return Result(note, Acquisition(provider=self.name, acquired_at=self._clock.now()))
-        reach, trace = govulncheck_reach(records, query)
-        acquisition = Acquisition(
-            provider=self.name, acquired_at=self._clock.now(), argv_sha256=argv_digest(run.argv)
-        )
-        if reach != ImpactGovulncheck.SYMBOL_REACHABLE:
-            tags = _excluded_build_tags(workspace)
-            skipped = _unpacked_directories(workspace)
-            if tags or skipped:
-                # files and directories the scan's pattern and configuration never
-                # analyzed: their silence is unobserved, never proof the symbol is uncalled
-                return Result(
-                    ImpactEvidence(needs_manual_trace=True, notes=_unscanned_note(tags, skipped)),
-                    acquisition,
+        else:
+            reach, trace = govulncheck_reach(records, query)
+            if reach != ImpactGovulncheck.SYMBOL_REACHABLE:
+                tags = _excluded_build_tags(workspace)
+                skipped = _unpacked_directories(workspace)
+                if tags or skipped:
+                    # files and directories the scan's pattern and configuration never
+                    # analyzed: their silence is unobserved, never proof the symbol is
+                    # uncalled
+                    degraded = _unscanned_note(tags, skipped)
+                    manual_trace = True
+                elif _replaced_in(workspace, query.package.name):
+                    # the scan read other code than the advisory's module: its silence has
+                    # no author, so it cannot clear the module
+                    degraded = (
+                        f"govulncheck reported nothing for {query.package.name}: a go.mod "
+                        "or go.work replace directive points the scan at other code, so its "
+                        "silence is unattributable; reachability unobserved"
+                    )
+                elif note := _silent_scan_note(records, query):
+                    # a negative the scanner never actually asserted is worse than none
+                    degraded = note
+            if degraded is None:
+                hidden = reach != ImpactGovulncheck.SYMBOL_REACHABLE and any_file_matches(
+                    workspace, (".go",), _HIDDEN_EDGES
                 )
-            if _replaced_in(workspace, query.package.name):
-                # the scan read other code than the advisory's module: its silence has no
-                # author, so it cannot clear the module
-                note = (
-                    f"govulncheck reported nothing for {query.package.name}: a go.mod or "
-                    "go.work replace directive points the scan at other code, so its silence "
-                    "is unattributable; reachability unobserved"
+                evidence = ImpactEvidence(
+                    govulncheck=reach,
+                    govulncheck_trace=trace or None,
+                    needs_manual_trace=hidden or None,
+                    notes="unsafe/reflect/cgo usage detected; manual trace advised"
+                    if hidden
+                    else None,
                 )
-                return Result(ImpactEvidence(notes=note), acquisition)
-            if note := _silent_scan_note(records, query):
-                # a negative the scanner never actually asserted is worse than none
-                return Result(ImpactEvidence(notes=note), acquisition)
-        hidden = reach != ImpactGovulncheck.SYMBOL_REACHABLE and any_file_matches(
-            workspace, (".go",), _HIDDEN_EDGES
+                return StepResult(
+                    evidence=evidence,
+                    level=evidence.observed_level(),
+                    # a stated govulncheck level — reachable, or a named negative — settles
+                    # the read
+                    decided=evidence.govulncheck is not None,
+                    note=evidence.notes,
+                )
+        return StepResult(
+            evidence=ImpactEvidence(needs_manual_trace=manual_trace or None, notes=degraded),
+            level=None,
+            decided=False,
+            note=degraded,
         )
-        evidence = ImpactEvidence(
-            govulncheck=reach,
-            govulncheck_trace=trace or None,
-            needs_manual_trace=hidden or None,
-            notes="unsafe/reflect/cgo usage detected; manual trace advised" if hidden else None,
-        )
-        return Result(evidence, acquisition)
 
 
 def govulncheck_reach(
@@ -456,15 +464,17 @@ class SourceScanAnalyzer:
     tier = ImpactTier.SOURCE_SCAN
     ecosystems = frozenset(_IMPORTS) | frozenset(_SYMBOLS_ONLY)
     level = DependencyEvidenceLevel.SYMBOL_USAGE
+    cost = 0  # reads the checkout's own files; no subprocess
 
     def __init__(self, clock: Clock) -> None:
         self._clock = clock
 
-    def check(self) -> Readiness:
+    def ready(self) -> Readiness:
         return Readiness(ready=True)
 
-    def evidence(self, query: ImpactQuery, request: ToolRequest) -> Result[ImpactEvidence]:
-        ecosystem, root = query.package.ecosystem, request.checkout()
+    def run(self, request: AnalysisRequest, symbols: tuple[str, ...]) -> StepResult:
+        query, root = request.query, request.checkout
+        ecosystem = query.package.ecosystem
         if ecosystem in _IMPORTS:
             suffixes, pattern = _IMPORTS[ecosystem]
             imported = any_file_matches(
@@ -478,7 +488,8 @@ class SourceScanAnalyzer:
         else:
             suffixes, imports = _SYMBOLS_ONLY[ecosystem], None
         usage = None
-        if names := sorted({re.split(r"[.:#]+", s)[-1] for s in query.symbols if s}):
+        looked_for = symbols or query.symbols
+        if names := sorted({re.split(r"[.:#]+", s)[-1] for s in looked_for if s}):
             called = re.compile(r"\b(" + "|".join(map(re.escape, names)) + r")\s*\(")
             usage = (
                 ImpactSymbolUsageScan.SYMBOLS_USED
@@ -486,4 +497,29 @@ class SourceScanAnalyzer:
                 else ImpactSymbolUsageScan.SYMBOLS_NOT_FOUND
             )
         evidence = ImpactEvidence(source_import_scan=imports, symbol_usage_scan=usage)
-        return Result(evidence, Acquisition(provider=self.name, acquired_at=self._clock.now()))
+        # a stated import or call settles what source analysis can tell; a negative leaves
+        # the pipeline open for a stronger step
+        decided = (
+            imports == ImpactSourceImportScan.IMPORTS_FOUND
+            or usage == ImpactSymbolUsageScan.SYMBOLS_USED
+        )
+        return StepResult(
+            evidence=evidence,
+            level=evidence.observed_level(),
+            decided=decided,
+            note=evidence.notes,
+        )
+
+
+# The registry: every step the analysis dispatches through, cheapest first. The runner still
+# sorts by (cost, name), so a step's cost decides where it runs; this tuple is the readable
+# claim of that order, and adding a step here is a reviewed change.
+PIPELINE: tuple[Callable[[ProcessRunner, Clock], Step], ...] = (
+    lambda process, clock: SourceScanAnalyzer(clock),
+    lambda process, clock: GovulncheckAnalyzer(process, clock),
+)
+
+
+def pipeline(process: ProcessRunner, clock: Clock) -> tuple[Step, ...]:
+    """Every registered step, built for this process and clock, cheapest first."""
+    return tuple(build(process, clock) for build in PIPELINE)
