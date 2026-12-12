@@ -1143,7 +1143,10 @@ class ExposureService:
             observed = found.model_dump(exclude_none=True, exclude={"notes"})
             evidence = evidence.model_copy(update=observed)
             notes.append(found.notes)
-            ran.append(analyzer.tier)
+            # a tier counts when it stated something; notes alone (a capped or empty run)
+            # contribute nothing, so the recorded run never claims a tier it did not finish
+            if observed:
+                ran.append(analyzer.tier)
             # The ladder, not tool order: the highest level it actually observed (an explicit
             # negative counts), capped at its declared one. Running and finding nothing to
             # measure (no symbols to search, an empty document) grades nothing.

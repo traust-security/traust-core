@@ -22,7 +22,11 @@ from traust_core.v1.providers.impact import (
     govulncheck_reach,
     source_files,
 )
-from traust_core.v1.providers.process import ProcessResult, ProcessRunner
+from traust_core.v1.providers.process import (
+    ProcessMemoryCap,
+    ProcessResult,
+    ProcessRunner,
+)
 from traust_core.v1.providers.tools import ToolRequest
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "dependencies"
@@ -158,6 +162,26 @@ def test_govulncheck_the_allowlist_doesnt_grant_is_not_ready(
     monkeypatch.setattr("shutil.which", lambda _: "/bin/govulncheck")
     ready = GovulncheckAnalyzer(ProcessRunner(["syft"]), FixedClock(AT)).check()
     assert ready.ready is False and "process.allowed_binaries" in ready.detail
+
+
+class CappedRunner:
+    """Every run dies at the cap, as a tool the runner killed for its memory would."""
+
+    def __init__(self, cap_bytes: int) -> None:
+        self._cap = cap_bytes
+
+    def run(self, argv: list[str], *, check: bool = True) -> ProcessResult:
+        raise ProcessMemoryCap(ProcessResult(tuple(argv), -9, b"", b"", 0.5), self._cap)
+
+
+def test_a_run_killed_at_the_cap_is_degraded_evidence_not_an_absence(
+    tmp_path: Path,
+) -> None:
+    analyzer = GovulncheckAnalyzer(CappedRunner(3 << 30), FixedClock(AT))  # type: ignore[arg-type]
+    found = analyzer.evidence(query(), ToolRequest(workspace=tmp_path))
+    assert found.data.govulncheck is None
+    assert found.data.notes is not None
+    assert "memory cap" in found.data.notes and "3 GiB" in found.data.notes
 
 
 @pytest.mark.parametrize(
