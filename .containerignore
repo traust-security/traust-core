@@ -1,8 +1,10 @@
-# Keep the build context to what the image build reads: the dependency
-# manifests, the installed source tree, and the license. Tests, docs,
-# benchmarks and agent/tooling state never enter the image.
+# Keep the build context to what the image builds read: the dependency
+# manifests, the installed source tree, the license, and the tools
+# image's generated install list + release metadata. Tests, docs,
+# benchmarks and agent/tooling state never enter an image.
 *
 !src
+!tools
 !LICENSE
 !pyproject.toml
 !uv.lock
