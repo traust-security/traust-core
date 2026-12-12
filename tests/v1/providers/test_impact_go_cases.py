@@ -3,6 +3,7 @@ needs no binary; every incomplete case must read degraded, never as a clean not-
 
 from __future__ import annotations
 
+import re
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +44,9 @@ CLEAN = (
 )
 
 
+HELPERS = 'package main\n\nimport "google.golang.org/grpc"\n\nfunc h() { _ = grpc.NewServer() }\n'
+
+
 def recorded(name: str) -> bytes:
     return (FIXTURES / f"govulncheck-{name}.jsonl").read_bytes()
 
@@ -63,14 +67,26 @@ def query(
 
 
 class Runner:
-    """Serves one recorded stream for whatever the analyzer runs."""
+    """Serves the recorded stream for the scan and a canned `go env` (the target the
+    toolchain reports: GOOS, GOARCH, GOFLAGS, CGO_ENABLED, GOWORK)."""
 
-    def __init__(self, stdout: bytes = b"", returncode: int = 0, stderr: bytes = b"") -> None:
+    GO_ENV = b"linux\narm64\n\n1\n\n"
+
+    def __init__(
+        self,
+        stdout: bytes = b"",
+        returncode: int = 0,
+        stderr: bytes = b"",
+        go_env: bytes | None = None,
+    ) -> None:
         self.result = (stdout, returncode, stderr)
+        self.go_env = go_env
         self.argv: list[str] = []
 
     def run(self, argv: list[str], *, check: bool = True) -> ProcessResult:
         self.argv = argv
+        if argv[0] == "go":
+            return ProcessResult(tuple(argv), 0, self.go_env or self.GO_ENV, b"", 0.01)
         out, code, err = self.result
         return ProcessResult(tuple(argv), code, out, err, 0.1)
 
@@ -86,9 +102,16 @@ def analysis(
     *,
     returncode: int = 0,
     stderr: bytes = b"",
+    commit: str | None = None,
+    go_env: bytes | None = None,
 ) -> ImpactEvidence:
-    runner = Runner(stream, returncode, stderr)
-    return analyzer(runner).run(AnalysisRequest(looked_for, tree), ()).evidence
+    runner = Runner(stream, returncode, stderr, go_env)
+    return analyzer(runner).run(AnalysisRequest(looked_for, tree, commit), ()).evidence
+
+
+def target(goos: str, goarch: str, *, cgo: str = "1", gowork: str = "") -> bytes:
+    """The 'go env' lines a scan on that target answers with."""
+    return f"{goos}\n{goarch}\n\n{cgo}\n{gowork}\n".encode()
 
 
 def with_a_pinned_dependence(found: ImpactEvidence) -> ImpactClassification:
@@ -300,7 +323,9 @@ def test_files_excluded_by_build_tags_read_unobserved_never_clean(tmp_path: Path
     assert found.govulncheck is None
     assert found.needs_manual_trace is True
     notes = found.notes or ""
+    # the degraded reason and the build-config note say the same thing about tags
     assert "unobserved" in notes and "guarded by acmetag" in notes
+    assert "build tags none set by the scan" in notes
     assert with_a_pinned_dependence(found) not in CLEAN
 
 
@@ -325,6 +350,37 @@ def test_a_legacy_plus_build_constraint_line_still_reads_unobserved(
     assert with_a_pinned_dependence(found) not in CLEAN
 
 
+def test_an_os_arch_suffixed_file_the_target_never_builds_reads_unobserved(
+    tmp_path: Path,
+) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "helper_windows.go": HELPERS,
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path)
+    assert found.govulncheck is None
+    assert "guarded by windows" in (found.notes or "")
+    assert with_a_pinned_dependence(found) not in CLEAN
+
+
+def test_an_os_arch_suffixed_file_matching_the_target_stays_scanned(
+    tmp_path: Path,
+) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "helper_linux_arm64.go": HELPERS,
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path)
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
+    assert not_degraded(found)
+
+
 @pytest.mark.parametrize(
     "garbage",
     [
@@ -341,6 +397,169 @@ def test_a_stream_with_non_object_records_fails_closed(garbage: bytes, tmp_path:
     found = analysis(query(), recorded("imported-only") + garbage, tmp_path)
     assert found.govulncheck is None
     assert "not a scan result" in (found.notes or "")
+
+
+def test_a_credentialed_database_url_records_only_its_identity(tmp_path: Path) -> None:
+    stream = recorded("imported-only").replace(
+        b'"db": "https://vuln.go.dev"', b'"db": "https://reader:hunter2@vuln.mirror.test/db"'
+    )
+    assert b"hunter2" in stream
+    found = analysis(query(), stream, tmp_path)
+    notes = found.notes or ""
+    assert "hunter2" not in notes and "reader:hunter2" not in notes
+    assert "db https://vuln.mirror.test/db (snapshot" in notes
+
+
+def test_a_build_constraint_excluding_the_target_reads_unobserved(
+    tmp_path: Path,
+) -> None:
+    # the calling file is never compiled for linux/arm64: its absence cannot prove the
+    # symbol uncalled
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "notbuilt.go": (
+                "//go:build !linux\n\npackage main\n\n"
+                'import (\n\t"net"\n\n\t"google.golang.org/grpc"\n)\n\n'
+                "func init() {\n\ts := grpc.NewServer()\n"
+                '\tl, _ := net.Listen("tcp", "127.0.0.1:0")\n\t_ = s.Serve(l)\n}\n'
+            ),
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path)
+    assert found.govulncheck is None
+    notes = found.notes or ""
+    assert "unobserved" in notes and "guarded by !linux" in notes
+    assert with_a_pinned_dependence(found) not in CLEAN
+
+
+def test_a_unix_constraint_on_a_non_unix_target_reads_unobserved(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "portable.go": (
+                "//go:build unix\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func u() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    found = analysis(
+        query(), recorded("imported-only"), tmp_path, go_env=target("windows", "amd64")
+    )
+    assert found.govulncheck is None
+    assert "guarded by unix" in (found.notes or "")
+    assert with_a_pinned_dependence(found) not in CLEAN
+
+
+def test_a_js_or_wasm_constraint_on_linux_reads_unobserved(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "browser.go": (
+                "//go:build js && wasm\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func b() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+            "browsers.go": (
+                "//go:build js || wasm\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func b2() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path)
+    assert found.govulncheck is None
+    notes = found.notes or ""
+    assert "guarded by js && wasm" in notes and "js || wasm" in notes
+    assert with_a_pinned_dependence(found) not in CLEAN
+
+
+def test_a_cgo_constraint_on_a_cgo_disabled_scan_reads_unobserved(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "native.go": (
+                "//go:build cgo\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func n() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    found = analysis(
+        query(), recorded("imported-only"), tmp_path, go_env=target("linux", "arm64", cgo="0")
+    )
+    assert found.govulncheck is None
+    assert "guarded by cgo" in (found.notes or "")
+    assert with_a_pinned_dependence(found) not in CLEAN
+
+
+def test_a_cgo_constraint_on_a_scan_with_cgo_stays_scanned(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "native.go": (
+                "//go:build cgo\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func n() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path)
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
+    assert not_degraded(found)
+
+
+def test_a_legacy_negated_target_constraint_reads_unobserved(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "untagged.go": (
+                "// +build !linux\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func u() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path)
+    assert found.govulncheck is None
+    assert "guarded by !linux" in (found.notes or "")
+    assert with_a_pinned_dependence(found) not in CLEAN
+
+
+def test_a_replace_in_the_go_work_the_env_names_outside_the_checkout_reads_unobserved(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "app"
+    workspace.mkdir()
+    write(
+        workspace,
+        {
+            "go.mod": (
+                "module example.test/nested\n\ngo 1.21\n\nrequire google.golang.org/grpc v1.56.2\n"
+            ),
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+        },
+    )
+    go_work = tmp_path / "ws" / "go.work"
+    go_work.parent.mkdir()
+    go_work.write_text("go 1.21\n\nreplace google.golang.org/grpc => /elsewhere/grpcsrc\n")
+    found = analysis(
+        query(),
+        recorded("replaced"),
+        workspace,
+        go_env=target("linux", "arm64", gowork=str(go_work)),
+    )
+    assert found.govulncheck is None
+    notes = found.notes or ""
+    assert "unobserved" in notes and "replace" in notes and "(go.work)" in notes
+    assert with_a_pinned_dependence(found) not in CLEAN
 
 
 def test_a_buildable_package_in_a_dot_or_underscore_named_directory_reads_unobserved(
@@ -423,6 +642,113 @@ def test_an_indented_or_bom_prefixed_go_build_line_still_binds(tmp_path: Path) -
     assert with_a_pinned_dependence(found) not in CLEAN
 
 
+def test_a_wasip2_or_big_endian_arch_named_file_the_target_never_builds_reads_unobserved(
+    tmp_path: Path,
+) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "helper_wasip2.go": (
+                "package main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func w2() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+            "helper_armbe.go": (
+                "package main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func be() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path)
+    assert found.govulncheck is None
+    notes = found.notes or ""
+    assert "unobserved" in notes and "wasip2" in notes and "armbe" in notes
+    assert with_a_pinned_dependence(found) not in CLEAN
+
+
+def test_a_unix_constraint_on_wasip1_reads_unobserved(tmp_path: Path) -> None:
+    # go/build's UnixOS does not answer "unix" for wasip1: the file is never compiled here
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "wasiserve.go": (
+                "//go:build unix\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func s() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path, go_env=target("wasip1", "wasm"))
+    assert found.govulncheck is None
+    notes = found.notes or ""
+    assert "unobserved" in notes and "guarded by unix" in notes
+    assert with_a_pinned_dependence(found) not in CLEAN
+
+
+def test_a_legacy_plus_build_line_ors_its_space_separated_options(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "either.go": (
+                "// +build linux darwin\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func e() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    on_linux = analysis(query(), recorded("imported-only"), tmp_path)
+    assert on_linux.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
+    assert not_degraded(on_linux)
+    on_windows = analysis(
+        query(), recorded("imported-only"), tmp_path, go_env=target("windows", "amd64")
+    )
+    assert on_windows.govulncheck is None
+    assert "guarded by linux darwin" in (on_windows.notes or "")
+    assert with_a_pinned_dependence(on_windows) not in CLEAN
+
+
+def test_a_legacy_plus_build_line_ands_its_comma_joined_tags(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "both.go": (
+                "// +build linux,windows\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func b() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path)
+    assert found.govulncheck is None
+    notes = found.notes or ""
+    assert "unobserved" in notes and "guarded by linux,windows" in notes
+    assert with_a_pinned_dependence(found) not in CLEAN
+
+
+def test_a_negated_legacy_constraint_on_a_satisfying_target_stays_scanned(
+    tmp_path: Path,
+) -> None:
+    write(
+        tmp_path,
+        {
+            "main.go": 'package main\n\nimport "google.golang.org/grpc"\n',
+            "elsewhere.go": (
+                "// +build !linux\n\npackage main\n\n"
+                'import "google.golang.org/grpc"\n\n'
+                "func w() { _ = grpc.NewServer().Serve(nil) }\n"
+            ),
+        },
+    )
+    found = analysis(query(), recorded("imported-only"), tmp_path, go_env=target("darwin", "arm64"))
+    assert found.govulncheck == ImpactGovulncheck.PACKAGE_IMPORTED_NOT_OBSERVED
+    assert not_degraded(found)
+
+
 def test_a_multi_module_workspace_root_fails_closed_never_clean(tmp_path: Path) -> None:
     stderr = (
         b"govulncheck: no go.mod file\n\n"
@@ -470,6 +796,33 @@ def test_a_module_the_scan_never_loaded_still_reads_module_level_unless_the_data
     assert not_degraded(found)
 
 
+def test_each_go_analysis_records_its_build_configuration(tmp_path: Path) -> None:
+    write(tmp_path, {"go.mod": "module example.test/stub\n"})
+    found = analysis(query(), recorded("imported-only"), tmp_path, commit="deadbee0")
+    notes = found.notes or ""
+    # what scanned, on which toolchain, for which target and tags, against which database
+    assert "govulncheck v1.9.0" in notes
+    assert "Go go1.26.8 linux/arm64" in notes
+    assert "build tags none set by the scan" in notes
+    assert "db https://vuln.go.dev (snapshot 2026-12-11T21:51:05Z)" in notes
+    # over which module scope, at which commit
+    assert "scope go.mod" in notes
+    assert "commit deadbee0" in notes
+
+
+def test_a_multi_module_scope_and_a_go_work_are_named(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        {
+            "go.work": "go 1.21\n\nuse (\n\t./alpha\n\t./beta\n)\n",
+            "alpha/go.mod": "module example.test/alpha\n",
+            "beta/go.mod": "module example.test/beta\n",
+        },
+    )
+    found = analysis(query(), recorded("module-required"), tmp_path)
+    assert "scope alpha/go.mod, beta/go.mod (go.work)" in (found.notes or "")
+
+
 @pytest.mark.skipif(shutil.which("govulncheck") is None, reason="govulncheck is not on PATH")
 def test_the_real_binarys_output_still_parses_and_a_never_loaded_module_reads_module_level(
     tmp_path: Path,
@@ -481,7 +834,12 @@ def test_the_real_binarys_output_still_parses_and_a_never_loaded_module_reads_mo
             "main.go": "package main\n\nfunc main() {}\n",
         },
     )
-    real = GovulncheckAnalyzer(ProcessRunner(["govulncheck"]), FixedClock(AT))
+    # the toolchain is allowed too, so the recorded build configuration names the real target
+    real = GovulncheckAnalyzer(ProcessRunner(["govulncheck", "go"]), FixedClock(AT))
     found = real.run(AnalysisRequest(query(identifier="CVE-2099-4242", aliases=()), tmp_path), ())
     assert found.evidence.govulncheck is ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED
     assert not_degraded(found.evidence)
+    notes = found.evidence.notes or ""
+    assert "govulncheck v1." in notes
+    assert re.search(r"Go go\d[^,]* \S+/\S+", notes)
+    assert "build tags none set by the scan" in notes and "scope go.mod" in notes

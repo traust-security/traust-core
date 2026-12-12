@@ -35,10 +35,11 @@ class DependencyExtractor(Protocol):
 @dataclass(frozen=True)
 class AnalysisRequest:
     """What the pipeline analyzes: the advisory's package question, over the commit's
-    checkout."""
+    checkout; the commit's sha is the provenance a step records with its evidence."""
 
     query: ImpactQuery
     checkout: Path
+    commit: str | None = None
 
 
 @dataclass(frozen=True)

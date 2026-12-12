@@ -1013,6 +1013,7 @@ class ExposureService:
                         judged,
                         prepared_at,
                         gaps[package.ecosystem],
+                        ref.sha,
                     )
                 )
         members = tuple(item.scope_member for item in prepared)
@@ -1039,6 +1040,7 @@ class ExposureService:
         judged: Sequence[str],
         prepared_at: datetime,
         gaps: tuple[UnresolvedManifest, ...] | None,
+        sha: str | None = None,
     ) -> ImpactInput:
         portfolio = self._require_portfolio()
         with self._uow as uow:
@@ -1107,7 +1109,7 @@ class ExposureService:
                 version=Version(installed[0].version) if installed else None,
                 symbols=tuple(s.symbol for s in symbols.symbols) if symbols else (),
             )
-            evidence, ran = self._analyze(query, checkout, evidence)
+            evidence, ran = self._analyze(query, checkout, evidence, sha)
             tiers += ran
         return ImpactInput(
             subject=subject,
@@ -1123,11 +1125,15 @@ class ExposureService:
         )
 
     def _analyze(
-        self, query: ImpactQuery, checkout: Path, evidence: ImpactEvidence
+        self,
+        query: ImpactQuery,
+        checkout: Path,
+        evidence: ImpactEvidence,
+        sha: str | None = None,
     ) -> tuple[ImpactEvidence, list[ImpactTier]]:
         """The pipeline runs its cheapest ready steps for the ecosystem and reports what they
         observed; one that can't run says so in the notes, never as a finding of nothing."""
-        outcome = analyze(AnalysisRequest(query, checkout), self._analyzers)
+        outcome = analyze(AnalysisRequest(query, checkout, sha), self._analyzers)
         observed = outcome.evidence.model_dump(exclude_none=True, exclude={"notes"})
         merged = evidence.model_copy(update=observed)
         levels = list(outcome.levels)
