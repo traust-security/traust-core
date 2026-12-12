@@ -13,13 +13,14 @@ from tests.v1.providers.tools.opengrep_fixtures import write_rule
 from traust_core.v1.context import Config, Context
 from traust_core.v1.context import context as context_module
 from traust_core.v1.context import tools as context_tools
-from traust_core.v1.context.config import Locations
+from traust_core.v1.context.config import Locations, ProcessConfig
 from traust_core.v1.context.tools import (
     gitleaks_config,
     load_rule_allowlist,
     load_safe_exec,
     load_toolchain,
     scanner_tools,
+    tool_allowlist,
 )
 from traust_core.v1.errors import (
     ConfigError,
@@ -183,6 +184,45 @@ def test_gitleaks_is_not_ready_without_the_rules_the_pack_configures(
 
 def test_the_gitleaks_rules_are_the_local_file_locations_names(tmp_path: Path) -> None:
     assert gitleaks_config(Locations(gitleaks_config=f"file://{GITLEAKS_RULES}")) == GITLEAKS_RULES
+
+
+def test_the_allowlist_derives_from_the_tool_declaration_and_can_only_gain_extras() -> None:
+    allowed = tool_allowlist(("deploy-only",), path=EXTERNAL_TOOLS)
+    # a representative declared pair, not a hand-synced copy of the fixture
+    assert allowed >= {"syft", "govulncheck", "git", "go", "deploy-only"}
+    assert "whoami" not in allowed
+
+
+def test_process_allowed_binaries_refuses_anything_but_a_bare_name() -> None:
+    # the allowlist matches on the bare name: a path never widens, so refuse it at load
+    with pytest.raises(ConfigError, match="bare name"):
+        ProcessConfig(allowed_binaries=("/usr/bin/syft",))
+    with pytest.raises(ConfigError, match="bare name"):
+        ProcessConfig(allowed_binaries=("sy ft",))
+    with pytest.raises(ConfigError, match="bare name"):
+        ProcessConfig(allowed_binaries=("",))
+    assert ProcessConfig(allowed_binaries=["syft"]).allowed_binaries == ("syft",)
+
+
+def test_the_process_door_allows_declared_tools_with_an_empty_config(tmp_path: Path) -> None:
+    ctx = Context(Config(home=tmp_path))
+    assert ctx.process.allows("syft") and ctx.process.allows("govulncheck")
+    assert ctx.process.allows("git") and ctx.process.allows("go")
+    assert not ctx.process.allows("whoami")
+
+
+def test_process_allowed_binaries_is_an_optional_extra_that_can_only_add(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "traust.yaml").write_text(
+        f"home: {tmp_path / 'store'}\nprocess:\n  allowed_binaries: [whoami]\n"
+    )
+    ctx = Context(Config.from_home(home))
+    assert ctx.process.allows("whoami")
+    assert ctx.process.allows("syft")
+    assert not ctx.process.allows("nc")
 
 
 def test_the_toolchain_reads_every_pin_and_allows_only_pinned_binaries(

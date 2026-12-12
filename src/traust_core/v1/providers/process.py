@@ -274,7 +274,13 @@ class ProcessRunner:
     def readiness(self, binary: str) -> Readiness:
         """Ready when the allowlist grants `binary`, capping is possible, and it is on PATH."""
         if not self.allows(binary):
-            return Readiness(ready=False, detail=f"{binary} is not in process.allowed_binaries")
+            return Readiness(
+                ready=False,
+                detail=(
+                    f"{binary} is not in the tool allowlist (a declaration in "
+                    "external-tools.yaml, a base binary, or process.allowed_binaries)"
+                ),
+            )
         if self._watchable is None:
             self._watchable = _process_table() is not None
             if not self._watchable:

@@ -49,6 +49,7 @@ from traust_core.v1.context.tools import (
     load_safe_exec,
     load_toolchain,
     scanner_tools,
+    tool_allowlist,
 )
 from traust_core.v1.contracts import MigrationError
 from traust_core.v1.errors import (
@@ -439,12 +440,18 @@ class Context:
             raise ConfigError("artifacts.s3 requires traust-core[s3]") from e
 
     @cached_property
+    def process_allowlist(self) -> frozenset[str]:
+        """The runners' shared allowlist: the shipped tool declaration plus this deployment's
+        extras, derived once per Context."""
+        return tool_allowlist(self.config.process.allowed_binaries)
+
+    @cached_property
     def process(self) -> ProcessRunner:
         if self._process is not None:
             return self._process
         cfg = self.config.process
         return ProcessRunner(
-            cfg.allowed_binaries,
+            self.process_allowlist,
             keep_env=cfg.keep_env,
             timeout_seconds=cfg.timeout_seconds,
             go_cache=GoCache(),
@@ -471,7 +478,7 @@ class Context:
             ),
             MirrorCheckout(
                 ProcessRunner(
-                    self.config.process.allowed_binaries,
+                    self.process_allowlist,
                     keep_env=self.config.process.keep_env,
                     timeout_seconds=min(FETCH_TIMEOUT_SECONDS, self.config.process.timeout_seconds),
                 ),

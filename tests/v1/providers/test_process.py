@@ -17,6 +17,15 @@ def test_process_runner_rejects(argv: list[str]) -> None:
         ProcessRunner(["wc", "bash", "sh", "env"]).run(argv)
 
 
+def test_a_refused_binary_names_the_allowlists_sources() -> None:
+    ready = ProcessRunner(["git", "go"]).readiness("syft")
+    assert not ready.ready
+    assert ready.detail == (
+        "syft is not in the tool allowlist (a declaration in external-tools.yaml, "
+        "a base binary, or process.allowed_binaries)"
+    )
+
+
 def test_process_runner_scrubs_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "secret")
     out = ProcessRunner(["printenv"]).run(["printenv"])
