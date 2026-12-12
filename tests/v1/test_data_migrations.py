@@ -514,17 +514,84 @@ def test_a_store_lacking_a_0012_guard_with_0013_partly_present_is_refused(
 
 
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
-def test_a_store_without_0013s_move_audit_column_is_refused(backend: str, tmp_path: Path) -> None:
-    # every other 0013 object present, its move_assessment_id under another name: 0013 isn't
-    # carried whole and can't run again, so the store is refused, never stamped
+@pytest.mark.parametrize(
+    "column",
+    [
+        "from_fingerprint_algo",
+        "from_fingerprint",
+        "to_fingerprint_algo",
+        "to_fingerprint",
+        "move_assessment_id",
+    ],
+)
+def test_a_store_without_one_of_0013s_move_columns_is_refused(
+    backend: str, column: str, tmp_path: Path
+) -> None:
+    # every other 0013 object present, one move column under another name (the guards follow
+    # a rename): 0013 isn't carried whole and can't run again, so the store is refused
     from traust_core.v1.errors import StoreRefused
 
     with contract_db(backend, tmp_path) as engine:
         table = "decision" if engine.dialect.name == "sqlite" else "traust.decision"
         with engine.begin() as conn:
-            conn.exec_driver_sql(f"ALTER TABLE {table} RENAME COLUMN move_assessment_id TO audit")
+            conn.exec_driver_sql(f"ALTER TABLE {table} RENAME COLUMN {column} TO renamed")
         with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
             data_migrations.plan_channel(engine)
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_store_carrying_0011_without_the_artifact_table_is_refused_not_a_traceback(
+    backend: str, tmp_path: Path
+) -> None:
+    # 0009's role column is missing with its table, and the look past it reads 0010's guard on
+    # that table: the plan names the gap instead of failing on a table that isn't there
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db(backend, tmp_path) as engine:
+        table = "artifact" if engine.dialect.name == "sqlite" else "traust.artifact CASCADE"
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"DROP TABLE {table}")
+        with pytest.raises(StoreRefused, match="lacks 0009_artifact_role"):
+            data_migrations.plan_channel(engine)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not PG_URL, reason="TRAUST_TEST_DATABASE_URL not set")
+def test_a_postgres_store_with_part_of_0012_and_no_0013_is_refused(tmp_path: Path) -> None:
+    # PostgreSQL's 0012 creates each guard unconditionally, so replaying it over a guard
+    # that survived fails mid-apply: the plan names the gap instead
+    from traust_core.v1.errors import StoreRefused
+
+    with contract_db("postgres", tmp_path) as engine:
+        with engine.begin() as conn:  # the store before 0013, then one 0012 guard dropped
+            for statement in (
+                "DROP TRIGGER decision_reject_delete ON traust.decision",
+                "DROP TRIGGER decision_reject_mutation ON traust.decision",
+                "ALTER TABLE traust.decision DROP COLUMN move_assessment_id, "
+                "DROP COLUMN to_fingerprint, DROP COLUMN to_fingerprint_algo, "
+                "DROP COLUMN from_fingerprint, DROP COLUMN from_fingerprint_algo",
+                "DROP TRIGGER advisory_package_reject_mutation ON traust.advisory_package",
+            ):
+                conn.exec_driver_sql(statement)
+        with pytest.raises(StoreRefused, match="carries part of 0012_advisory_append_only"):
+            data_migrations.plan_channel(engine)
+
+
+def test_a_sqlite_store_with_part_of_0012_and_no_0013_replays_it(tmp_path: Path) -> None:
+    # SQLite's 0012 creates only the guards a store lacks, so replaying it is safe: the twin
+    # of the PostgreSQL refusal, planned rather than refused
+    from tests.v1.conftest import drop_since_rebaseline_move
+
+    with contract_db("sqlite", tmp_path) as engine:
+        with engine.begin() as conn:
+            drop_since_rebaseline_move(conn)
+            conn.exec_driver_sql("DROP TRIGGER advisory_package_reject_delete")
+        plan = data_migrations.plan_channel(engine)
+    assert [u.name for u in plan.verified][-1] == "0011_finding_package"
+    assert [u.name for u in plan.remainder] == [
+        "0012_advisory_append_only",
+        "0013_decision_rebaseline_move",
+    ]
 
 
 def test_a_sqlite_store_without_0013s_reused_id_guard_is_refused(tmp_path: Path) -> None:

@@ -37,6 +37,7 @@ import contextlib
 import hashlib
 import inspect
 import logging
+import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -46,6 +47,7 @@ from sqlalchemy.engine import Engine
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import ConfigError, StoreRefused
+from traust_core.v1.models.findings import MOVE_FIELDS
 from traust_core.v1.repositories.sql import Dialect, on_driver_connection
 
 if TYPE_CHECKING:
@@ -379,6 +381,8 @@ def _column(table: str, column: str, ops: bool = False) -> _Sentinel:
 def _object(table: str, constraint: str, triggers: tuple[str, ...]) -> _Sentinel:
     def carries(inspector: sa.Inspector, postgres: bool) -> bool:
         if postgres:
+            if not inspector.has_table(table, schema="traust"):
+                return False
             checks = inspector.get_check_constraints(table, schema="traust")
             return any(c["name"] == constraint for c in checks)
         # every trigger the script installs, each on its table: one name alone
@@ -396,33 +400,45 @@ def _object(table: str, constraint: str, triggers: tuple[str, ...]) -> _Sentinel
     return carries
 
 
-def _triggers(postgres: Sequence[tuple[str, str]], sqlite: Sequence[tuple[str, str]]) -> _Sentinel:
+_PG_TRIGGERS = (
+    "SELECT c.relname, t.tgname, t.tgenabled FROM pg_trigger t "
+    "JOIN pg_class c ON c.oid = t.tgrelid "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'traust'"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Triggers:
     """Every one of a script's guards, by (table, trigger), each on its own table (and, on
     PostgreSQL, firing for ordinary sessions: enabled, never replica-only): one name alone
     would stamp a script the runner never finished."""
 
-    def carries(inspector: sa.Inspector, postgres_store: bool) -> bool:
+    postgres: tuple[tuple[str, str], ...]
+    sqlite: tuple[tuple[str, str], ...]
+
+    def __call__(self, inspector: sa.Inspector, postgres_store: bool) -> bool:
         with inspector.bind.connect() as connection:
             if postgres_store:
-                found = {
-                    (table, name)
-                    for table, name in connection.exec_driver_sql(
-                        "SELECT c.relname, t.tgname FROM pg_trigger t "
-                        "JOIN pg_class c ON c.oid = t.tgrelid "
-                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                        "WHERE n.nspname = 'traust' AND t.tgenabled IN ('O', 'A')"
-                    )
-                }
-                return set(postgres) <= found
-            found = {
-                (table, name)
-                for name, table in connection.exec_driver_sql(
-                    "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'"
-                )
-            }
-            return set(sqlite) <= found
+                rows = connection.exec_driver_sql(_PG_TRIGGERS)
+                found = {(table, name) for table, name, enabled in rows if enabled in ("O", "A")}
+                return set(self.postgres) <= found
+            rows = connection.exec_driver_sql(
+                "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'"
+            )
+            return set(self.sqlite) <= {(table, name) for name, table in rows}
 
-    return carries
+    def partly(self, inspector: sa.Inspector, postgres_store: bool) -> bool:
+        """Whether a PostgreSQL store has any of the guards, enabled or not: its script creates
+        each unconditionally, so it can't run over one (SQLite's creates only those missing)."""
+        if not postgres_store:
+            return False
+        with inspector.bind.connect() as connection:
+            found = {(table, name) for table, name, _ in connection.exec_driver_sql(_PG_TRIGGERS)}
+        return bool(set(self.postgres) & found)
+
+
+def _triggers(postgres: Sequence[tuple[str, str]], sqlite: Sequence[tuple[str, str]]) -> _Triggers:
+    return _Triggers(tuple(postgres), tuple(sqlite))
 
 
 def _guarding(table: str, triggers: tuple[str, str], column: str) -> _Sentinel:
@@ -448,7 +464,7 @@ def _guarding(table: str, triggers: tuple[str, str], column: str) -> _Sentinel:
                     "AND tbl_name = ? AND name = ?",
                     (table, sqlite_trigger),
                 ).scalar()
-        return found is not None and column in str(found)
+        return found is not None and re.search(rf"\b{column}\b", str(found)) is not None
 
     return carries
 
@@ -476,7 +492,9 @@ def _some(carries: _Sentinel, inspector: sa.Inspector, postgres_store: bool) -> 
     proved by several."""
     if isinstance(carries, _Every):
         return carries.partly(inspector, postgres_store)
-    return carries(inspector, postgres_store)
+    return carries(inspector, postgres_store) or (
+        isinstance(carries, _Triggers) and carries.partly(inspector, postgres_store)
+    )
 
 
 _ADVISORY_GUARDS = ("advisory", "advisory_package")
@@ -523,8 +541,7 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
     (
         "0013_decision_rebaseline_move",
         _every(
-            _column("decision", "from_fingerprint"),
-            _column("decision", "move_assessment_id"),
+            *(_column("decision", column) for column in MOVE_FIELDS),
             _guarding(
                 "decision",
                 ("decision_reject_mutation", "decision_reject_update"),
@@ -568,8 +585,8 @@ def _verified_prefix(engine: Engine, shipped: list[contracts.Upgrade]) -> list[c
             # lacks an earlier script's objects (dropped or disabled since): refused, never
             # half-replayed
             later = [n for n, c in sentinels if n in by_name and _some(c, inspector, postgres)]
-            if isinstance(carries, _Every) and _some(carries, inspector, postgres):
-                later = [name, *later]
+            if isinstance(carries, (_Every, _Triggers)) and _some(carries, inspector, postgres):
+                later = [*later, name]
             if later:
                 carried = f"part of {name}" if later[0] == name else later[0]
                 log.error("store refused: it carries %s but lacks %s's objects", carried, name)
