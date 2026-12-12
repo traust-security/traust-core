@@ -816,6 +816,14 @@ class Decision(AppendOnly):
     # an admitted challenged vector (D13): a machine's proposal, a person's countersign of a
     # pending one (D17) or core's re-application on a new published Base vector (D18)
     challenged_cvss_vector: str | None = None
+    # a settled rebaseline's move (contracts 0013), on core's own `baseline_rewrite`: the
+    # identity the finding left and the one it took
+    from_fingerprint_algo: str | None = None
+    from_fingerprint: str | None = None
+    to_fingerprint_algo: str | None = None
+    to_fingerprint: str | None = None
+    # the move's audit: the assessment it was settled from, which orders it against reports
+    move_assessment_id: UUID | None = None
 
     # The state projection: stamped at insert, never updated, storage only
     # (serialization-excluded; the repository writes them at insert).
@@ -961,6 +969,13 @@ class Restatement(Model):
 RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
 # core's own actor for a D18 re-application of an admitted challenged vector
 REAPPLIER = "machine:traust-core-rating"
+MOVE_FIELDS = (
+    "from_fingerprint_algo",
+    "from_fingerprint",
+    "to_fingerprint_algo",
+    "to_fingerprint",
+    "move_assessment_id",
+)
 _JUDGED = (
     "finding_id",
     "assessment_id",

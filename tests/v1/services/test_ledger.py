@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
+from traust_ledger.integrity import canonical_event_bytes
 from traust_ledger.integrity import signing as ledger_signing
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
@@ -30,7 +31,7 @@ from traust_core.v1.errors import (
     ValidationError,
 )
 from traust_core.v1.models.common import Cursor, PageRequest
-from traust_core.v1.models.findings import Decision
+from traust_core.v1.models.findings import MOVE_FIELDS, Decision
 from traust_core.v1.models.identity import IdentitySource, Principal, Role
 from traust_core.v1.models.ledger import Event, Signing
 from traust_core.v1.models.vocabulary import ActorKind
@@ -136,6 +137,19 @@ def test_appends_take_the_next_seq_and_advance_the_root(engine: Engine) -> None:
     assert final.merkle_size == 3
     assert final.id is not None
     assert service.verify(final.id).passed
+
+
+def test_a_decision_recording_no_move_appends_the_bytes_it_did_before_0013(
+    engine: Engine,
+) -> None:
+    # the five move columns are null on every decision but a settled move's: its event carries
+    # none of them, so a chain recorded before 0013 verifies and appends byte for byte
+    repo_id, (decision,) = decisions(engine, 1)
+    receipt = ledger(SqlTraustUnitOfWork(engine)).append_decision(decision, repo_id)
+    moves = set(MOVE_FIELDS)
+    before = decision.model_dump(mode="json", exclude={*moves, "challenged_cvss_vector"})
+    assert json.loads(receipt.event.event_payload) == before
+    assert receipt.event.event_payload == canonical_event_bytes(before)
 
 
 def test_append_is_idempotent_per_decision(engine: Engine) -> None:
