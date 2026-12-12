@@ -14,6 +14,7 @@ from tests.v1.rest.ops.conftest import runner
 from traust_core.v1.context import Context
 from traust_core.v1.models.common import PageRequest
 from traust_core.v1.models.operations import (
+    IMPACT_INVESTIGATE,
     OrderFilter,
     OrderQueryPage,
     OrderQueryRequest,
@@ -276,6 +277,28 @@ def test_a_door_only_asset_refuses_a_direct_submit(context: Context, client: Tes
     refused = client.post("/v1/orders", json={"order": order}, headers=bearer(context))
     assert refused.status_code == 403, refused.text
     assert "POST /v1/remediations" in refused.json()["detail"]
+    assert (
+        context.services().ops.list(OrderFilter(states=tuple(OrderState)), PageRequest()).items
+        == ()
+    )
+
+
+def test_the_orders_door_refuses_a_forged_investigate_attach(
+    context: Context, client: TestClient
+) -> None:
+    """An investigation's batch is joined through the Investigate door alone: naming it on a
+    plain submit — or a batch core doesn't know — forges an order's provenance and is
+    refused."""
+    with SqlTraustUnitOfWork(context.database) as uow:
+        batch = Seed(uow).run_batch(kind=IMPACT_INVESTIGATE, period="CVE-2026-0001/1")
+        uow.commit()
+    order = {"asset": "command_result", "priority": 1, "run_batch_id": str(batch.id)}
+    refused = client.post("/v1/orders", json={"order": order}, headers=bearer(context))
+    assert refused.status_code == 403, refused.text
+    assert "Investigate door" in refused.json()["detail"]
+    order["run_batch_id"] = str(uuid4())
+    unknown = client.post("/v1/orders", json={"order": order}, headers=bearer(context))
+    assert unknown.status_code == 422, unknown.text
     assert (
         context.services().ops.list(OrderFilter(states=tuple(OrderState)), PageRequest()).items
         == ()

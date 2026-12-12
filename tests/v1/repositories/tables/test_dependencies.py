@@ -40,6 +40,8 @@ def test_dependencies_by_sbom_and_by_package(seed: Seed) -> None:
     d2 = seed.dependency(s2, pkg, version="1.2.0", direct=False)
     d3 = seed.dependency(s1, other)
     assert same_rows(u.dependencies.list_for_sbom(s1.id), [d1, d3])
+    assert same_rows(u.dependencies.list_for_sboms([s1.id, s2.id]), [d1, d3, d2])
+    assert same_rows(u.dependencies.list_for_sboms([]), [])
     assert same_rows(u.dependencies.list_for_package(pkg.id), [d1, d2])
     assert d2.direct is False
 
@@ -108,6 +110,29 @@ def test_advisory_aliases_and_affected_packages(seed: Seed) -> None:
     assert u.advisory_packages.find(cve.id, pkg.id) == hit
     assert u.advisory_packages.list_for_advisory(cve.id) == [hit]
     assert u.advisory_packages.list_for_package(pkg.id) == [hit]
+
+
+def test_advisory_package_links_list_batched_both_ways(seed: Seed) -> None:
+    u = seed.uow
+    cve, other = seed.advisory(identifier="CVE-2026-1001"), seed.advisory()
+    lodash, left_pad, go = seed.package(), seed.package(), seed.package()
+    by_cve = seed.advisory_package(cve, lodash)
+    also_cve = seed.advisory_package(cve, go)
+    by_other = seed.advisory_package(other, left_pad)
+    assert {
+        link.package_id
+        for link in u.advisory_packages.list_for_packages([lodash.id, left_pad.id, go.id])
+    } == {by_cve.package_id, also_cve.package_id, by_other.package_id}
+    assert {
+        link.package_id for link in u.advisory_packages.list_for_packages([lodash.id, go.id])
+    } == {by_cve.package_id, also_cve.package_id}  # only the asked packages' links
+    assert {
+        link.package_id for link in u.advisory_packages.list_for_advisories([other.id, cve.id])
+    } == {by_cve.package_id, also_cve.package_id, by_other.package_id}
+    assert [link.package_id for link in u.advisory_packages.list_for_advisories([other.id])] == [
+        by_other.package_id
+    ]
+    assert u.advisory_packages.list_for_packages([]) == []
 
 
 def test_get_or_add_returns_the_existing_row(seed: Seed) -> None:

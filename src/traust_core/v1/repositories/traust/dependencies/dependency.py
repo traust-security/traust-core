@@ -32,6 +32,7 @@ DEPENDENCY = TableSpec(
 
 class DependencyRepository(RecordRepository[Dependency], Protocol):
     def list_for_sbom(self, sbom_id: UUID) -> list[Dependency]: ...
+    def list_for_sboms(self, sbom_ids: Collection[UUID]) -> list[Dependency]: ...
     def package_ids_for_sboms(self, sbom_ids: Collection[UUID]) -> list[tuple[UUID, UUID]]: ...
     def list_for_package(self, package_id: UUID) -> list[Dependency]: ...
     def list_for_packages(self, package_ids: Collection[UUID]) -> list[Dependency]: ...
@@ -48,6 +49,9 @@ class SqlDependencyRepository(SqlAppendOnlyRepository[Dependency]):
 
     def list_for_sbom(self, sbom_id: UUID) -> list[Dependency]:
         return self._many(f"list for sbom {sbom_id}", self.table.c.sbom_id == sbom_id)
+
+    def list_for_sboms(self, sbom_ids: Collection[UUID]) -> list[Dependency]:
+        return self._many_in("list for sboms", self.table.c.sbom_id, sbom_ids)
 
     def package_ids_for_sboms(self, sbom_ids: Collection[UUID]) -> list[tuple[UUID, UUID]]:
         """Each (sbom, package) the SBOMs hold, once whatever the versions, in bounded batches."""

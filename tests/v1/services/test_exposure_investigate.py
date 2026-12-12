@@ -465,7 +465,7 @@ def test_a_fixed_version_still_chains_but_its_analysis_finds_nothing_due(
     # the hook reads only what core keeps (no ranges): the evidence asset's gate decides
     service, batch_id, repo_id, head = scanned_by_investigate(engine, tmp_path, FIXED)
     assert ("impact_evidence", repo_id, "planned") in batch_orders(engine, batch_id)
-    assert service.evidence_due(head) == ()
+    assert service.evidence_due([head]) == {head: ()}
 
 
 @pytest.mark.parametrize(("hooked", "sbom"), [(True, OTHER_NPM), (False, AFFECTED)])
@@ -534,3 +534,57 @@ def test_the_answer_counts_the_investigations_people_asked_for(engine: Engine) -
     assert exposure(engine, tool, objects).impact(CVE).manual_investigations is None  # no ops door
     # fleet-wide, so never told to a scoped caller
     assert service.impact(CVE, repository_ids=[repo.id]).manual_investigations is None
+
+
+def test_an_investigate_forces_a_head_the_pass_would_skip(engine: Engine, tmp_path: Path) -> None:
+    """The hourly pass doesn't retry a head the tools left inconclusive; an Investigate
+    is the click that names the work, so its repository plans the analysis again."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        uow.commit()
+        head = default_ref(uow, seed, repository=repo)
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+
+    service = filled(engine, tool, objects)
+    recorded_inconclusive(service, head)
+    assert service.evidence_due([head])[head] == ()  # the pass's gate skips it
+
+    plan = service.investigate(CVE, OPERATOR, [repo.id])
+    assert plan.batch is not None and plan.batch.id is not None
+    assert planned(plan) == {repo.id: (InvestigateAction.ANALYSIS, InvestigateReason.EVIDENCE_DUE)}
+    assert ("impact_evidence", repo.id, "planned") in batch_orders(engine, plan.batch.id)
+
+
+def test_only_an_investigates_order_reopens_a_degraded_head(engine: Engine, tmp_path: Path) -> None:
+    """A degraded head is not due again whoever runs the analysis: a scheduled order never
+    reopens it, and the Investigate re-queueing it names the work, so its order does."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        uow.commit()
+        head = default_ref(uow, seed, repository=repo)
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+
+    service = filled(engine, tool, objects)
+    recorded_inconclusive(service, head)
+    assert service.evidence_due([head])[head] == ()  # the pass's gate skips it
+
+    plan = service.investigate(CVE, OPERATOR, [repo.id])
+    assert plan.batch is not None and plan.batch.id is not None
+    with SqlTraustUnitOfWork(engine) as uow:
+        [evidence] = [
+            o for o in uow.run_orders.list_for_batch(plan.batch.id) if o.asset == "impact_evidence"
+        ]
+    # the analysis an Investigate queued is named work: its order reopens the degraded head
+    assert service.evidence_due([head], run_order_id=evidence.id)[head] == (CVE,)
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        scheduled = Seed(uow).run_order(
+            repository_id=repo.id, asset="impact_evidence", state="queued"
+        )
+        uow.commit()
+    # a scheduled order carries no batch: it never forces a degraded head
+    assert service.evidence_due([head], run_order_id=scheduled.id)[head] == ()

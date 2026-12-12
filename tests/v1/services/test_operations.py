@@ -32,6 +32,7 @@ from traust_core.v1.models.artifacts import RunManifestArtifact
 from traust_core.v1.models.common import Cursor, PageRequest, TimeWindow
 from traust_core.v1.models.identity import IdentitySource, Principal
 from traust_core.v1.models.operations import (
+    IMPACT_INVESTIGATE,
     MAX_ORDER_QUERY_IDS,
     OPEN_ORDER_STATES,
     AssetName,
@@ -227,6 +228,35 @@ def test_submit_refuses_a_door_only_asset(engine: Engine) -> None:
         ops(engine).submit(OrderRequest(asset="remediate_finding", priority=1), OPERATOR)
     with SqlTraustUnitOfWork(engine) as uow:
         assert uow.run_orders.search(asset="remediate_finding", limit=10) == []
+
+
+def test_submit_refuses_joining_an_investigates_batch(engine: Engine) -> None:
+    """An order joins an impact_investigate batch through the Investigate door alone, which
+    passes its own batch; a caller naming one is refused, and so is a batch core doesn't
+    know — the orders door never forges an order's provenance."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        investigation = seed.run_batch(kind=IMPACT_INVESTIGATE, period="CVE-2026-0001/1")
+        tranche = seed.run_batch(kind="drain_tranche", period="2026-W50")
+        uow.commit()
+    assert investigation.id is not None and tranche.id is not None
+    service = ops(engine)
+    with pytest.raises(ForbiddenError, match="Investigate door"):
+        service.submit(
+            OrderRequest(asset="feeds_cache", priority=3, run_batch_id=investigation.id),
+            OPERATOR,
+        )
+    with pytest.raises(ValidationError, match="no such batch"):
+        service.submit(
+            OrderRequest(asset="feeds_cache", priority=3, run_batch_id=uuid4()), OPERATOR
+        )
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert uow.run_orders.search(asset="feeds_cache", limit=10) == []
+    # another kind's batch is nobody's provenance: door-supervised work still joins it
+    attached = service.submit(
+        OrderRequest(asset="feeds_cache", priority=3, run_batch_id=tranche.id), OPERATOR
+    )
+    assert attached.run_batch_id == tranche.id
 
 
 def test_submit_refuses_an_order_both_routed_and_injected(engine: Engine) -> None:

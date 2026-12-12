@@ -37,6 +37,7 @@ from traust_core.v1.models.operations import (
     DOOR_ONLY_ASSETS,
     FEED_ORDER_STATES,
     FINISHED_ORDER_STATES,
+    IMPACT_INVESTIGATE,
     MAX_ORDER_QUERY_IDS,
     REMEDIATE_FINDING,
     SPEND_UNPRICED,
@@ -304,13 +305,41 @@ class OpsService:
         self._completion_hooks: dict[str, list[CompletionHook]] = defaultdict(list)
 
     def submit(
-        self, request: OrderRequest, principal: Principal, config: Sequence[ConfigDigest] = ()
+        self,
+        request: OrderRequest,
+        principal: Principal,
+        config: Sequence[ConfigDigest] = (),
+        *,
+        batch: RunBatch | None = None,
     ) -> RunOrder:
         """Store the order a person asked for as planned, with the config it must run under in
-        its run manifest; the engine's admission (pack menu, approval holds, budget) queues it."""
+        its run manifest; the engine's admission (pack menu, approval holds, budget) queues it.
+        A batch the caller names may not be an investigation's — only the Investigate door
+        joins those, passing its own `batch` — and must exist."""
         self._check_request(request, principal)
         _refuse_door_only(request.asset)
+        if batch is not None:
+            request = request.model_copy(update={"run_batch_id": batch.id})
+        else:
+            self._check_named_batch(request)
         return self._store(request, principal, config, OrderState.PLANNED)
+
+    def _check_named_batch(self, request: OrderRequest) -> None:
+        """A caller-named batch must exist and not be an investigation's: run_batch_id is an
+        order's provenance, and an impact_investigate batch is joined through the Investigate
+        door alone (core-verified-actor-and-domain-authority)."""
+        if request.run_batch_id is None:
+            return
+        try:
+            with self._uow as uow:
+                named = uow.run_batches.get(request.run_batch_id)
+        except NotFoundError as e:
+            raise ValidationError(f"batch {request.run_batch_id}: no such batch") from e
+        if named.kind == IMPACT_INVESTIGATE:
+            raise ForbiddenError(
+                f"batch {named.id}: an impact_investigate batch joins through the Investigate "
+                "door alone"
+            )
 
     def schedule_fix(
         self, request: OrderRequest, principal: Principal, fork_url: str, fork_branch: str
@@ -1863,6 +1892,12 @@ class OpsService:
     def get(self, order_id: UUID) -> RunOrder:
         with self._uow as uow:
             return uow.run_orders.get(order_id)
+
+    def batch_of(self, order_id: UUID) -> RunBatch | None:
+        """The order's batch; scheduler-planned orders carry none."""
+        with self._uow as uow:
+            order = uow.run_orders.get(order_id)
+            return None if order.run_batch_id is None else uow.run_batches.get(order.run_batch_id)
 
     def order_for_work_item(self, work_item_id: UUID) -> RunOrder | None:
         """The order running a work item, if any (remediate_finding orders name theirs)."""

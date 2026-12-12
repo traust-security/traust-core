@@ -10,6 +10,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from tests.v1.repositories.tables.conftest import Seed, apart
@@ -17,8 +18,12 @@ from tests.v1.services.findings.test_reads import service as finding_service
 from tests.v1.services.test_exposure_impact import AT, Lookup, engine
 from tests.v1.services.test_operations import LEASE, W1
 from tests.v1.services.test_recording_authority import MovingClock
-from traust_core.v1.errors import ConflictError, NotFoundError
-from traust_core.v1.models.artifacts import ManifestCoverageArtifact, RunManifestArtifact
+from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
+from traust_core.v1.models.artifacts import (
+    ImpactAnalysisArtifact,
+    ManifestCoverageArtifact,
+    RunManifestArtifact,
+)
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.dependencies import (
@@ -36,7 +41,7 @@ from traust_core.v1.models.dependencies import (
     Version,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
-from traust_core.v1.models.operations import AssetName, OrderRequest
+from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS, AssetName, OrderRequest
 from traust_core.v1.models.vocabulary import ActorKind, Ecosystem, ImpactGovulncheck, SourceType
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.clock import FixedClock
@@ -1144,12 +1149,15 @@ def test_evidence_due_names_the_advisories_a_head_still_needs_a_verdict_for(
 
     service = exposure(engine, tool, objects, findings=True)
     service.impact(CVE)  # the advisory is kept once read
-    assert service.evidence_due(held) == (CVE,)  # in range on the manifest alone
-    assert service.evidence_due(fixed) == ()  # out of range: nothing to deepen
-    assert service.evidence_due(unscanned) == ()  # no SBOM: a scan comes first
+    due = service.evidence_due([held, fixed, unscanned])  # one pass over the repository
+    assert due[held] == (CVE,)  # in range on the manifest alone
+    assert due[fixed] == ()  # out of range: nothing to deepen
+    assert due[unscanned] == ()  # no SBOM: a scan comes first
 
     recorded_inconclusive(service, held)
-    assert service.evidence_due(held) == (CVE,)  # a verdict the read can't use stays due
+    # the tools left this head inconclusive — the pass doesn't retry it (no retry storm);
+    # what reopens such a head is order provenance: only an Investigate's order does
+    assert service.evidence_due([held])[held] == ()
 
     [prepared] = service.prepare(service.impact(CVE).advisory_id, held)  # type: ignore[arg-type]
     doc = prepared.model_copy(
@@ -1160,7 +1168,7 @@ def test_evidence_due_names_the_advisories_a_head_still_needs_a_verdict_for(
         }
     ).document("4.17.20")
     service.record(held, doc, provenance())
-    assert service.evidence_due(held) == ()  # a reachability verdict at the head: done
+    assert service.evidence_due([held])[held] == ()  # a reachability verdict at the head: done
 
 
 def test_an_unorderable_pin_is_decided_only_by_a_reachability_verdict(
@@ -1183,7 +1191,7 @@ def test_an_unorderable_pin_is_decided_only_by_a_reachability_verdict(
     [group] = service.impact(GRPC.identifier).repositories
     [row] = group.branches
     assert (row.state, row.gap) == (ImpactState.UNDETERMINED, ImpactGap.ANALYSIS)
-    assert service.evidence_due(head) == (GRPC.identifier,)
+    assert service.evidence_due([head])[head] == (GRPC.identifier,)
 
     answer = service.impact(GRPC.identifier)
     [prepared] = service.prepare(answer.advisory_id, head)  # type: ignore[arg-type]
@@ -1212,7 +1220,7 @@ def test_an_unorderable_pin_is_decided_only_by_a_reachability_verdict(
         DependencyEvidenceLevel.SYMBOL,
         None,
     )
-    assert service.evidence_due(head) == ()
+    assert service.evidence_due([head])[head] == ()
 
 
 def registry(tmp_path: Path, document: Any) -> ProductDefinitionsCache:
@@ -1348,3 +1356,218 @@ def test_an_impact_record_after_lease_loss_is_refused(engine: Engine, tmp_path: 
         lease_generation=reclaimed.lease_generation,
     )
     assert recorded.repository_ref_id == head
+
+
+def test_a_degraded_analysis_at_a_head_is_not_due_again(engine: Engine, tmp_path: Path) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        uow.commit()
+        head = default_ref(uow, seed, repository=repo)
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+
+    service = exposure(engine, tool, objects)
+    answer = service.impact(CVE)
+    assert answer.advisory_id is not None
+    [prepared] = service.prepare(answer.advisory_id, head)
+    doc = prepared.document("4.17.20")
+    payload = json.loads(doc.payload)
+    payload["repos"][0]["classification"] = "not_imported"  # recorded, but the read can't use it
+    with SqlTraustUnitOfWork(engine) as uow:
+        degraded = Seed(uow).assessment(
+            uow.repository_refs.get(head),
+            kind="impact",
+            status="degraded",
+            assessor="impact-analysis",
+            occurred_at=AT,
+        )
+        service._attach_document(uow, degraded, ImpactAnalysisArtifact.from_document(payload))
+        uow.commit()
+
+    # the run degraded: the pass doesn't retry this head; only an Investigate's order reopens it
+    assert service.evidence_due([head])[head] == ()
+
+
+def test_evidence_dues_read_count_is_constant_per_pass(engine: Engine, tmp_path: Path) -> None:
+    """One batched read separates the due verdicts from the corpus: a pass over two commits
+    holding three pins of two advisories costs evidence_due as many statements as one over a
+    single pin (the hourly pass pays per repository pass, not per commit or link)."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        small, big = default_ref(uow, seed), default_ref(uow, seed)
+
+    service = exposure(engine, tool, objects, LODASH, GRPC)
+    npm_and_go = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [
+                {"purl": "pkg:npm/lodash@4.17.20"},
+                {"purl": "pkg:npm/left-pad@1.3.0"},
+                {"purl": "pkg:golang/google.golang.org/grpc@1.56.2"},
+            ],
+        }
+    ).encode()
+
+    def tree(root: Path, npm: bool, go: bool) -> Path:
+        root.mkdir(parents=True)
+        if npm:
+            (root / "ui").mkdir()
+            (root / "ui" / "package.json").write_text(
+                json.dumps({"dependencies": {"lodash": "^4"}})
+            )
+            (root / "ui" / "package-lock.json").write_text('{"lockfileVersion": 3}')
+        if go:
+            (root / "go.mod").write_text(
+                "module x\n\ngo 1.21\n\nrequire google.golang.org/grpc v1.56.2\n"
+            )
+        return root
+
+    tool.raw = AFFECTED
+    service.ingest_dependencies(small, tree(tmp_path / "a", npm=True, go=False))
+    tool.raw = npm_and_go
+    service.ingest_dependencies(big, tree(tmp_path / "b", npm=True, go=True))
+    service.impact(CVE)  # the advisories are kept with their package links
+    service.impact(GRPC.identifier)
+
+    counted: list[str] = []
+
+    def read(dbapi_conn, cursor, statement, parameters, context, executemany) -> None:
+        counted.append(statement)
+
+    sa.event.listen(engine, "before_cursor_execute", read)
+    try:
+        counted.clear()
+        assert service.evidence_due([small]) == {small: (CVE,)}
+        small_count = len(counted)
+        counted.clear()
+        assert service.evidence_due([small, big]) == {small: (CVE,), big: (CVE, GRPC.identifier)}
+        assert len(counted) == small_count
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", read)
+
+
+class Counting(Lookup):
+    """The advisory lookup, counting what each pass reaches the source for."""
+
+    def __init__(self, *records: AdvisoryRecord) -> None:
+        super().__init__(*records)
+        self.reads: list[str] = []
+
+    def record(self, identifier: AdvisoryIdentifier) -> Result[AdvisoryRecord | None]:
+        self.reads.append(str(identifier))
+        return super().record(identifier)
+
+
+def test_a_pass_reads_each_advisory_once(engine: Engine, tmp_path: Path) -> None:
+    """Commits sharing an advisory cost the source one read: whatever a pass holds, each
+    advisory is looked up once (memoized through the gate's alias checks), not per commit."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        held, other = default_ref(uow, seed), default_ref(uow, seed)
+    ingest(engine, tool, objects, held, AFFECTED, tmp_path / "a", locked=True)
+    ingest(engine, tool, objects, other, AFFECTED, tmp_path / "b", locked=True)
+
+    service = exposure(engine, tool, objects)
+    service._advisories = counting = Counting(LODASH)  # type: ignore[assignment]
+    service.impact(CVE)  # the advisory is kept once read
+    counting.reads.clear()
+    assert service.evidence_due([held, other]) == {held: (CVE,), other: (CVE,)}
+    assert counting.reads == [str(CVE)]
+
+
+def test_the_dues_pass_answers_in_chunks_of_the_query_cap(engine: Engine, tmp_path: Path) -> None:
+    """A repository pass may hold more traced commits than one bounded query names: the pass
+    answers them all in chunks of MAX_ORDER_QUERY_IDS, an advisory still reaching the source
+    once per call."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        heads = [default_ref(uow, seed) for _ in range(MAX_ORDER_QUERY_IDS + 1)]
+        uow.commit()
+    ingest(engine, tool, objects, heads[0], AFFECTED, tmp_path / "first", locked=True)
+    ingest(engine, tool, objects, heads[-1], AFFECTED, tmp_path / "last", locked=True)
+
+    service = exposure(engine, tool, objects)
+    service._advisories = counting = Counting(LODASH)  # type: ignore[assignment]
+    service.impact(CVE)  # the advisory is kept once read
+    counting.reads.clear()
+    due = service.evidence_due(heads)
+    assert set(due) == set(heads) and len(due) == MAX_ORDER_QUERY_IDS + 1
+    assert {due[heads[0]], due[heads[-1]]} == {(CVE,)}  # both chunks read the same pin
+    assert set(due.values()) == {(), (CVE,)}
+    assert counting.reads == [str(CVE)]
+
+
+def test_a_source_disagreeing_with_itself_fails_the_pass_and_the_read(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """A source may hand back a differing copy of the record it was asked for under the same
+    identifier (a stale pull-through cache entry): neither the due gate nor the answer's own
+    read takes such a copy silently."""
+    stale = AdvisoryRecord(identifier=CVE, source="osv-pull-through", affected=())
+
+    class Sources(Lookup):
+        """`related` names a differing copy of the record it was given."""
+
+        def related(self, record: AdvisoryRecord) -> Result[tuple[AdvisoryRecord, ...]]:
+            if record.identifier != CVE:
+                return super().related(record)
+            return Result((stale,), Acquisition(provider="osv", acquired_at=AT))
+
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        head = default_ref(uow, seed)
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+
+    service = exposure(engine, tool, objects)
+    service.impact(CVE)  # the advisory is kept once read
+    service._advisories = Sources(LODASH)  # type: ignore[assignment]
+    with pytest.raises(ValidationError, match="conflicting advisory records"):
+        service.evidence_due([head])
+    with pytest.raises(ValidationError, match="conflicting advisory records"):
+        service.impact(CVE)
+
+
+def test_the_dues_pass_refuses_differing_copies_of_one_advisory(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """The gate reads each advisory as its source states it, refusing two differing copies
+    of one record like the answer's read does."""
+    alias = AdvisoryIdentifier("GHSA-2026-0009")
+    canonical = AdvisoryRecord(
+        identifier=CVE, source="osv", aliases=(alias,), affected=LODASH.affected
+    )
+
+    class Sources(Lookup):
+        """The alias's fresh record differs from the copy the canonical's relations returned."""
+
+        def record(self, identifier: AdvisoryIdentifier) -> Result[AdvisoryRecord | None]:
+            if identifier == alias:
+                return Result(
+                    AdvisoryRecord(identifier=alias, source="github", affected=()),
+                    Acquisition(provider="osv", acquired_at=AT),
+                )
+            return super().record(identifier)
+
+        def related(self, record: AdvisoryRecord) -> Result[tuple[AdvisoryRecord, ...]]:
+            if record.identifier != CVE:
+                return super().related(record)
+            return Result(
+                (AdvisoryRecord(identifier=alias, source="osv", affected=LODASH.affected),),
+                Acquisition(provider="osv", acquired_at=AT),
+            )
+
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        head = default_ref(uow, seed)
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+    service = exposure(engine, tool, objects)
+    service._advisories = Sources(canonical)  # type: ignore[assignment]
+    service.impact(CVE)  # the advisory is kept once, with its alias row
+    with pytest.raises(ValidationError, match="conflicting advisory records"):
+        service.evidence_due([head])

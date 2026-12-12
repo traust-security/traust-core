@@ -414,3 +414,34 @@ def test_every_linked_advisorys_names_read_in_bounded_batches(
         "refresh_advisory_documents names", lambda uow: _exposure(uow).refresh_advisory_documents()
     )
     assert whole < 2_000, whole
+
+
+def test_a_commits_link_reads_walk_both_indexes_in_one_pass(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    """The due gate's batched reads: the pins of a pass's SBOMs, the advisories of its
+    packages, and the packages of its advisories — each one indexed pass under the pass."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        sbom_ids = list(
+            uow.connection.scalars(
+                sa.select(uow.dependencies.table.c.sbom_id).distinct().limit(500)
+            )
+        )
+        package_ids = list(
+            uow.connection.scalars(sa.select(uow.advisory_packages.table.c.package_id).limit(500))
+        )
+        advisory_ids = list(
+            uow.connection.scalars(sa.select(uow.advisory_packages.table.c.advisory_id).limit(500))
+        )
+    assert len(sbom_ids) > 1 and len(package_ids) > 1 and len(advisory_ids) > 1
+    (pins,) = explained(lambda uow: uow.dependencies.list_for_sboms(sbom_ids))
+    assert not pins.seq_scans(), pins.plan
+    assert pins.execution_ms < 25, pins.plan
+    (by_packages,) = explained(lambda uow: uow.advisory_packages.list_for_packages(package_ids))
+    assert by_packages.uses_index("idx_advisory_package_package"), by_packages.plan
+    assert not by_packages.seq_scans() and by_packages.execution_ms < 25, by_packages.plan
+    (by_advisories,) = explained(
+        lambda uow: uow.advisory_packages.list_for_advisories(advisory_ids)
+    )
+    assert not by_advisories.seq_scans(), by_advisories.plan
+    assert by_advisories.execution_ms < 25, by_advisories.plan

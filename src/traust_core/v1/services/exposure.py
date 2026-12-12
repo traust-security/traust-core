@@ -7,7 +7,7 @@ import logging
 import re
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -33,6 +33,7 @@ from traust_core.v1.models.artifacts import (
 )
 from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
+    ASSESSMENT_DEGRADED,
     Artifact,
     Assessment,
     AssessmentKind,
@@ -154,7 +155,7 @@ from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, RepositoryRef
 from traust_core.v1.models.operations import (
     IMPACT_INVESTIGATE,
-
+    MAX_ORDER_QUERY_IDS,
     AssetName,
     FeedSnapshot,
     InvestigateAction,
@@ -1612,7 +1613,9 @@ class ExposureService:
                     *uow.advisories.list_aliases(advisory_id),
                 )
             }
-        seen = {r.identifier: r for r in records}
+        seen: dict[AdvisoryIdentifier, AdvisoryRecord] = {}
+        for candidate in records:
+            _merge_record(seen, candidate)
         queried = {name for r in records for name in (r.identifier, *r.aliases)}
         for identifier in sorted(identifiers - queried):
             if not is_advisory_identifier(identifier):
@@ -1621,33 +1624,13 @@ class ExposureService:
             if found is None:
                 continue
             for candidate in (found, *lookup.related(found).data):
-                prior = seen.get(candidate.identifier)
-                if prior is not None:
-                    excluded = {"source", "advisory_id"}
-                    if prior.model_dump(exclude=excluded) != candidate.model_dump(exclude=excluded):
-                        raise ValidationError(
-                            f"{prior.source} and {candidate.source}: conflicting advisory records"
-                        )
-                    continue
-                records.append(candidate)
-                seen[candidate.identifier] = candidate
+                if _merge_record(seen, candidate):
+                    records.append(candidate)
         return records
 
     def _with_alias_packages(self, record: AdvisoryRecord) -> AdvisoryRecord:
         records = self._source_records(record)
         named = [r for r in records if r.affected and not r.withdrawn]
-        packages: dict[tuple[Ecosystem, str], AffectedPackage] = {}
-        for alias in named:
-            for p in alias.affected:
-                cited = (
-                    p
-                    if alias == record
-                    else p.model_copy(
-                        update={"symbol_sources": dict.fromkeys(p.symbols, alias.source)}
-                    )
-                )
-                kept = packages.get((p.ecosystem, p.name))
-                packages[(p.ecosystem, p.name)] = cited if kept is None else _joined(kept, cited)
         return record.model_copy(
             update={
                 "aliases": tuple(
@@ -1658,7 +1641,7 @@ class ExposureService:
                         if name != record.identifier
                     )
                 ),
-                "affected": tuple(packages.values()),
+                "affected": _joined_packages(record, named),
                 "package_sources": tuple(
                     dict.fromkeys(alias.source for alias in named if alias != record)
                 ),
@@ -2975,35 +2958,232 @@ class ExposureService:
             )
         return tuple(plans)
 
-    def evidence_due(self, repository_ref_id: UUID) -> tuple[AdvisoryIdentifier, ...]:
-        """The advisories this commit still needs an analysis verdict for — what the
-        `impact_evidence` asset deepens at the head: its manifest SBOM holds one of their
-        packages and the read rests on the manifest alone (`likely_affected`, no verdict
-        recorded at this commit) or on a recorded verdict it can't use (an analysis gap). A
-        commit with no SBOM has nothing due (a scan comes first)."""
-        ref = self._inventory.get_ref(repository_ref_id)
-        if ref.manifest_sbom_id is None:
-            return ()
-        with self._uow as uow:
-            held = {d.package_id for d in uow.dependencies.list_for_sbom(ref.manifest_sbom_id)}
-            linked = {
-                link.advisory_id
-                for package_id in held
-                for link in uow.advisory_packages.list_for_package(package_id)
+    def evidence_due(
+        self,
+        repository_ref_ids: Collection[UUID],
+        *,
+        run_order_id: UUID | None = None,
+    ) -> dict[UUID, tuple[AdvisoryIdentifier, ...]]:
+        """Per commit, the advisories it still needs a verdict for — what the `impact_evidence`
+        asset deepens: a degraded or inconclusive verdict is never due again until the
+        Investigate running the given order reopens it. However many commits the pass holds,
+        the source is read once per advisory and the rows in chunks of MAX_ORDER_QUERY_IDS."""
+        asked = list(dict.fromkeys(repository_ref_ids))
+        force = False
+        if run_order_id is not None:
+            batch = self._require_ops().batch_of(run_order_id)
+            force = batch is not None and batch.kind == IMPACT_INVESTIGATE
+        lookup = self._require_lookup()
+        records: dict[AdvisoryIdentifier, AdvisoryRecord | None] = {}
+        relations: dict[AdvisoryIdentifier, tuple[AdvisoryRecord, ...]] = {}
+
+        def source_record(identifier: AdvisoryIdentifier) -> AdvisoryRecord | None:
+            if identifier not in records:
+                records[identifier] = lookup.record(identifier).data
+            return records[identifier]
+
+        def relations_of(record: AdvisoryRecord) -> tuple[AdvisoryRecord, ...]:
+            if record.identifier not in relations:
+                relations[record.identifier] = lookup.related(record).data
+            return relations[record.identifier]
+
+        return {
+            ref_id: found
+            for start in range(0, len(asked), MAX_ORDER_QUERY_IDS)
+            for ref_id, found in self._dues_of(
+                asked[start : start + MAX_ORDER_QUERY_IDS],
+                force=force,
+                source_record=source_record,
+                relations_of=relations_of,
+            ).items()
+        }
+
+    def _dues_of(
+        self,
+        repository_ref_ids: Sequence[UUID],
+        *,
+        force: bool,
+        source_record: Callable[[AdvisoryIdentifier], AdvisoryRecord | None],
+        relations_of: Callable[[AdvisoryRecord], tuple[AdvisoryRecord, ...]],
+    ) -> dict[UUID, tuple[AdvisoryIdentifier, ...]]:
+        """One bounded chunk of the gate's pass, read in one batch whatever it holds."""
+        refs = {
+            ref.id: ref
+            for ref in self._inventory.list_refs_by_ids(repository_ref_ids)
+            if ref.id is not None
+        }
+        due: dict[UUID, tuple[AdvisoryIdentifier, ...]] = {ref_id: () for ref_id in refs}
+        sboms = {ref.manifest_sbom_id for ref in refs.values() if ref.manifest_sbom_id is not None}
+        if not sboms:
+            return due  # a commit with no SBOM has nothing due (a scan comes first)
+        with self._uow as uow:  # one batched read, so the pass pays once whatever it holds
+            held_of: defaultdict[UUID, list[Dependency]] = defaultdict(list)
+            for dep in uow.dependencies.list_for_sboms(sboms):
+                held_of[dep.sbom_id].append(dep)
+            held = [dep for deps in held_of.values() for dep in deps]
+            packages = {p.id: p for p in uow.packages.list_by_ids({d.package_id for d in held})}
+            linked = (
+                [
+                    a
+                    for a in uow.advisories.list_by_ids(
+                        {
+                            link.advisory_id
+                            for link in uow.advisory_packages.list_for_packages(set(packages))
+                        }
+                    )
+                    if a.id is not None
+                ]
+                if held
+                else []
+            )
+            links = (
+                uow.advisory_packages.list_for_advisories({a.id for a in linked}) if linked else []
+            )
+            packages |= {
+                p.id: p for p in uow.packages.list_by_ids({link.package_id for link in links})
             }
-            advisories = uow.advisories.list_by_ids(linked) if linked else []
-        due = []
-        for advisory in sorted(advisories, key=lambda a: a.identifier):
-            if advisory.alias_of_id is not None or advisory.id is None:
+            by_name: dict[str, UUID] = {a.identifier: a.id for a in linked}
+            aliases: defaultdict[UUID, list[Advisory]] = defaultdict(list)
+            for row in uow.advisories.list_aliases_of({a.id for a in linked}) if linked else []:
+                aliases[row.alias_of_id].append(row)
+                by_name[row.identifier] = row.alias_of_id
+            identifiers = {a.id: a.identifier for a in linked}
+            named_ids: defaultdict[UUID, set[UUID]] = defaultdict(set)
+            for link in links:
+                named_ids[link.advisory_id].add(link.package_id)
+            statements: dict[UUID, dict[tuple[Ecosystem, str], AffectedPackage]] = {}
+            for advisory in sorted(linked, key=lambda a: a.identifier):
+                if advisory.alias_of_id is not None:
+                    continue  # an alias rides its canonical advisory's report
+                record = source_record(parse_advisory_identifier(advisory.identifier))
+                if record is None:
+                    raise NotFoundError(
+                        f"advisory {advisory.identifier}: its source doesn't know it"
+                    )
+                if record.withdrawn:
+                    continue
+                named = [
+                    r
+                    for r in self._gate_records(
+                        record, aliases[advisory.id], source_record, relations_of
+                    )
+                    if r.affected
+                ]
+                wanted = _statements(
+                    record.model_copy(update={"affected": _joined_packages(record, named)})
+                )
+                if wanted:
+                    statements[advisory.id] = wanted
+            verdicts_at: defaultdict[UUID, dict[UUID, dict[_Member, _Recorded]]] = defaultdict(dict)
+            last: defaultdict[UUID, dict[UUID, tuple[_Recorded, str, ImpactClassification]]] = (
+                defaultdict(dict)
+            )
+            for assessment, artifact in self._log.documents(
+                self._log.list_of(AssessmentKind.IMPACT, list(refs)),
+                [ImpactAnalysisArtifact.schema],
+            ):
+                document = ImpactAnalysisArtifact.parse(stored_bytes(self._objects, artifact))
+                advisory_id = by_name.get(document.metadata.cve)
+                if advisory_id is None or advisory_id not in named_ids:
+                    continue  # an analysis of an advisory this commit holds nothing of
+                classification = ImpactClassification(document.repos[0].classification)
+                assert assessment.id is not None and artifact.id is not None
+                row = _Recorded(
+                    (assessment.occurred_at, assessment.id),
+                    AdvisoryIdentifier(document.metadata.cve),
+                    document,
+                    ImpactAnalysis(
+                        assessment_id=assessment.id,
+                        artifact_id=artifact.id,
+                        repository_ref_id=assessment.repository_ref_id,
+                        advisory_id=advisory_id,
+                        classification=classification,
+                    ),
+                )
+                by_member = verdicts_at[assessment.repository_ref_id].setdefault(advisory_id, {})
+                member = _verdict_member(row)
+                known = by_member.get(member)
+                if known is None or row.at > known.at:
+                    by_member[member] = row
+                newest = last[assessment.repository_ref_id]
+                if advisory_id not in newest or row.at > newest[advisory_id][0].at:
+                    newest[advisory_id] = (row, assessment.status, classification)
+        stated = {
+            advisory_id: {
+                pid: wanted[(package.ecosystem, package.name)]
+                for pid, package in packages.items()
+                if (package.ecosystem, package.name) in wanted
+            }
+            for advisory_id, wanted in statements.items()
+        }
+        carriers: defaultdict[UUID, list[Dependency]] = defaultdict(list)
+        for dep, ref_id, _ in self._reach({pid for wanted in stated.values() for pid in wanted}):
+            if ref_id is not None:
+                carriers[ref_id].append(dep)
+        for ref_id, ref in refs.items():
+            if ref.manifest_sbom_id is None:
                 continue
-            record = self._impact_record(advisory.id)
-            ecosystems = tuple(dict.fromkeys(p.ecosystem for p in record.affected))
-            if not ecosystems:
+            pins = held_of.get(ref.manifest_sbom_id, [])
+            newest = last[ref_id]
+            still_due: list[AdvisoryIdentifier] = []
+            for advisory_id, found in stated.items():
+                if not force and (gone := newest.get(advisory_id)) is not None:
+                    _, status, classification = gone
+                    if (
+                        status == ASSESSMENT_DEGRADED
+                        or classification is ImpactClassification.INCONCLUSIVE
+                    ):
+                        continue  # the tools left this head undecidable: a retry changes nothing
+                direct = [d for d in pins if d.package_id in found]
+                direct_pins = {(d.package_id, d.version) for d in direct}
+                for dep in (
+                    *direct,
+                    *(
+                        d
+                        for d in carriers.get(ref_id, [])
+                        if d.package_id in found and (d.package_id, d.version) not in direct_pins
+                    ),
+                ):
+                    package = packages[dep.package_id]
+                    state, _, evidence = self._pin_outcome(
+                        Ecosystem(package.ecosystem),
+                        package.name,
+                        dep.version,
+                        found[dep.package_id].affects(Version(dep.version)),
+                        verdicts_at[ref_id].get(advisory_id, {}),
+                    )
+                    if _deepens(
+                        state,
+                        evidence,
+                        ImpactGap.ANALYSIS if state is ImpactState.UNDETERMINED else None,
+                    ):
+                        still_due.append(identifiers[advisory_id])
+                        break
+            due[ref_id] = tuple(still_due)
+        return due
+
+    def _gate_records(
+        self,
+        record: AdvisoryRecord,
+        aliases: Sequence[Advisory],
+        source_record: Callable[[AdvisoryIdentifier], AdvisoryRecord | None],
+        relations_of: Callable[[AdvisoryRecord], tuple[AdvisoryRecord, ...]],
+    ) -> list[AdvisoryRecord]:
+        """`_source_records` for the due gate: the record and every alias record its group
+        names, each as its source states it, every read coming through the pass's memos —
+        and two differing copies of one record still raise."""
+        seen: dict[AdvisoryIdentifier, AdvisoryRecord] = {}
+        for candidate in (record, *relations_of(record)):
+            _merge_record(seen, candidate)
+        for row in aliases:
+            if not is_advisory_identifier(row.identifier):
                 continue
-            answers, _ = self._answers(record, ecosystems, [ref])
-            if any(_deepens(a.state, a.row and a.row.evidence, a.gap) for a in answers):
-                due.append(record.identifier)
-        return tuple(due)
+            found = source_record(parse_advisory_identifier(row.identifier))
+            if found is None:
+                continue
+            for candidate in (found, *relations_of(found)):
+                _merge_record(seen, candidate)
+        return list(seen.values())
 
     def _queue(
         self,
@@ -3034,9 +3214,9 @@ class ExposureService:
                             asset=asset,
                             priority=priority,
                             repository_id=repository_id,
-                            run_batch_id=batch.id,
                         ),
                         principal,
+                        batch=batch,
                     )
                 except PolicyDenied as e:
                     # a gate can move between preflight and submit; the rest still queue
@@ -3825,6 +4005,27 @@ def _of(row: _Recorded, filter: ExposureFilter) -> bool:
 _Member = tuple[str, str, str | None]
 
 
+_RECORD_COMPARE_EXCLUDE = {"source", "advisory_id"}
+
+
+def _merge_record(
+    seen: dict[AdvisoryIdentifier, AdvisoryRecord], candidate: AdvisoryRecord
+) -> bool:
+    """One source's copy of a record: a differing copy of one already seen raises; True when
+    it was new."""
+    prior = seen.get(candidate.identifier)
+    if prior is not None:
+        if prior.model_dump(exclude=_RECORD_COMPARE_EXCLUDE) != candidate.model_dump(
+            exclude=_RECORD_COMPARE_EXCLUDE
+        ):
+            raise ValidationError(
+                f"{prior.source} and {candidate.source}: conflicting advisory records"
+            )
+        return False
+    seen[candidate.identifier] = candidate
+    return True
+
+
 def _verdict_member(row: _Recorded) -> _Member:
     """The package and version a recorded verdict analysed, in the stored package spelling."""
     ecosystem = Ecosystem(row.doc.metadata.ecosystem or Ecosystem.GO.value)
@@ -4101,6 +4302,24 @@ def _version_token(version: str, ecosystem: Ecosystem) -> str:
 def _same_version(a: Version, b: Version, ecosystem: Ecosystem) -> bool:
     """The same installed release (Go's `v` either way)."""
     return _version_token(a, ecosystem) == _version_token(b, ecosystem)
+
+
+def _joined_packages(
+    record: AdvisoryRecord, named: Iterable[AdvisoryRecord]
+) -> tuple[AffectedPackage, ...]:
+    """What the named records say about each package, every statement of one joined; an
+    alias's symbols cite the source that named them."""
+    packages: dict[tuple[Ecosystem, str], AffectedPackage] = {}
+    for alias in named:
+        for p in alias.affected:
+            cited = (
+                p
+                if alias == record
+                else p.model_copy(update={"symbol_sources": dict.fromkeys(p.symbols, alias.source)})
+            )
+            kept = packages.get((p.ecosystem, p.name))
+            packages[(p.ecosystem, p.name)] = cited if kept is None else _joined(kept, cited)
+    return tuple(packages.values())
 
 
 def _statements(record: AdvisoryRecord) -> dict[tuple[Ecosystem, str], AffectedPackage]:
