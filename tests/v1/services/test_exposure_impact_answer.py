@@ -15,7 +15,9 @@ from sqlalchemy.engine import Engine
 from tests.v1.repositories.tables.conftest import Seed, apart
 from tests.v1.services.findings.test_reads import service as finding_service
 from tests.v1.services.test_exposure_impact import AT, Lookup, engine
-from traust_core.v1.errors import NotFoundError
+from tests.v1.services.test_operations import LEASE, W1
+from tests.v1.services.test_recording_authority import MovingClock
+from traust_core.v1.errors import ConflictError, NotFoundError
 from traust_core.v1.models.artifacts import ManifestCoverageArtifact, RunManifestArtifact
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.common import Provenance
@@ -34,6 +36,7 @@ from traust_core.v1.models.dependencies import (
     Version,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal
+from traust_core.v1.models.operations import AssetName, OrderRequest
 from traust_core.v1.models.vocabulary import ActorKind, Ecosystem, ImpactGovulncheck, SourceType
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.clock import FixedClock
@@ -1275,3 +1278,73 @@ def test_a_slug_tier_match_is_never_a_suggested_product(engine: Engine, tmp_path
     answer = exposure(engine, tool, objects, product_definitions=cache).impact(CVE)
     [group] = answer.repositories
     assert group.suggested_products == ()
+
+
+def test_an_impact_record_after_lease_loss_is_refused(engine: Engine, tmp_path: Path) -> None:
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repo = seed.repository()
+        uow.commit()
+        head = default_ref(uow, seed, repository=repo)
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+
+    # the worker's record door and its ops share one unit of work (an order-bound transaction)
+    uow = SqlTraustUnitOfWork(engine)
+    clock = MovingClock(AT)
+    ops = OpsService(
+        uow,
+        clock,
+        ArtifactPublisher(PublishSpecs(PublishSpec(RunManifestArtifact)), objects, uow),
+        inventory=Inventory(SqlTraustUnitOfWork(engine)),
+    )
+    service = ExposureService(
+        uow,
+        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),
+        feeds=ProviderRegistry[FeedProvider]("feed"),
+        objects=objects,
+        advisories=Lookup(LODASH),  # type: ignore[arg-type]
+        portfolio=PortfolioService(uow, PortfolioPolicy()),
+        sbom_tool=tool,  # type: ignore[arg-type]
+        clock=None,
+        ops=ops,
+        findings=finding_service(engine),
+    )
+    answer = service.impact(CVE)
+    assert answer.advisory_id is not None
+    held = ops.start(
+        OrderRequest(asset=AssetName("impact_evidence"), priority=30, repository_id=repo.id),
+        OPERATOR,
+        W1,
+        LEASE,
+    )
+    [prepared] = service.prepare(answer.advisory_id, head)
+    doc = prepared.document("4.17.20")
+
+    clock.at += LEASE  # the lease dies while the worker analyses; requeue takes the order back
+    assert ops.requeue_expired() == 1
+    reclaimed = ops.claim(W1, LEASE, order_id=held.id)
+    assert reclaimed is not None
+    assert reclaimed.lease_generation == held.lease_generation + 1
+
+    with pytest.raises(ConflictError, match="stale lease generation"):
+        service.record(
+            head,
+            doc,
+            provenance(),
+            run_order_id=held.id,
+            worker=W1,
+            lease_generation=held.lease_generation,
+        )
+    with SqlTraustUnitOfWork(engine) as check:
+        assert check.assessments.list_for_run_order(held.id) == []
+
+    recorded = service.record(
+        head,
+        doc,
+        provenance(),
+        run_order_id=held.id,
+        worker=W1,
+        lease_generation=reclaimed.lease_generation,
+    )
+    assert recorded.repository_ref_id == head

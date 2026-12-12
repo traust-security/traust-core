@@ -1173,11 +1173,19 @@ class ExposureService:
         return evidence.model_copy(update={"evidence_level": level, "notes": joined}), ran
 
     def record(
-        self, repository_ref_id: UUID, doc: ImpactAnalysisArtifact, provenance: Provenance
+        self,
+        repository_ref_id: UUID,
+        doc: ImpactAnalysisArtifact,
+        provenance: Provenance,
+        *,
+        run_order_id: UUID | None = None,
+        worker: WorkerId | None = None,
+        lease_generation: int | None = None,
     ) -> ImpactAnalysis:
         """One commit's impact analysis as an `impact` assessment with its document; an
         `affected` commit also gets its dependency finding, owned and on the SLA clock from now.
-        Recording the same document again changes nothing."""
+        Recording the same document again changes nothing. An order-bound record (a worker's
+        `impact_evidence` lease) is refused once the lease is lost, like a manifest scan."""
         doc = ImpactAnalysisArtifact.parse(doc.payload)
         if len(doc.repos) != 1:
             raise ValidationError(f"impact analysis covers {len(doc.repos)} commits, not one")
@@ -1207,8 +1215,19 @@ class ExposureService:
         record = self.find_advisory(AdvisoryIdentifier(doc.metadata.cve))
         if record is None or record.advisory_id is None:
             raise NotFoundError(f"advisory {doc.metadata.cve}: unknown to its source")
-        with self._uow as uow:
-            ref, repository = self._inventory.resolve(repository_ref_id)
+        ref, repository = self._inventory.resolve(repository_ref_id)
+        guard = order_binding(
+            self._ops,
+            self._uow,
+            run_order_id,
+            ref.repository_id,
+            worker,
+            lease_generation,
+            lock_at_commit=True,
+        )
+        if run_order_id is not None and self._intake._uow is not self._uow:
+            raise ConfigError("order-bound impact records need a shared findings transaction")
+        with guard, self._uow as uow:
             if entry.repo != repo_label(repository.url):
                 raise ValidationError(f"impact analysis of {entry.repo}, not {repository.url}")
             assessment, artifact, created = self._record_document(
