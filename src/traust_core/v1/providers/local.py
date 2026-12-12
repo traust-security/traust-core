@@ -21,6 +21,7 @@ from traust_core.v1.providers.base import Acquisition, Readiness, Result
 from traust_core.v1.providers.checkout import HARDENED, GitCheckout
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.process import ProcessRunner
+from traust_core.v1.providers.scratch import ProcessScratch
 from traust_core.v1.providers.sources import CheckoutRequest, Workspace
 
 
@@ -30,10 +31,17 @@ class LocalCheckout:
 
     name = "git-local"
 
-    def __init__(self, runner: ProcessRunner, clock: Clock, shared_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        runner: ProcessRunner,
+        clock: Clock,
+        shared_dir: Path | None = None,
+        scratch: ProcessScratch | None = None,
+    ) -> None:
         self._runner, self._clock = runner, clock
         self._reader = GitCheckout(runner)
         self._shared_dir = shared_dir
+        self._scratch = scratch or ProcessScratch()
         self._lock = threading.Lock()
 
     def check(self) -> Readiness:
@@ -134,7 +142,7 @@ class LocalCheckout:
                         provider=self.name, acquired_at=self._clock.now(), source=str(repo)
                     ),
                 )
-        worktree = Path(tempfile.mkdtemp(prefix="checkout-")).resolve()
+        worktree = self._scratch.checkout().resolve()
         try:
             self._git(repo.path, "worktree", "add", "--quiet", "--detach", str(worktree), sha)
         except BaseException:

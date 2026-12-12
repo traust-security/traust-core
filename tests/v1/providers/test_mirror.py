@@ -132,13 +132,12 @@ def worktrees(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     workers' checkouts (several suites now check out through the mirror in parallel)."""
     root = tmp_path / "checkouts"
     root.mkdir()
-    real = tempfile.mkdtemp
-    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": real(prefix=prefix, dir=root))
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
     return root
 
 
 def leftovers(root: Path) -> set[str]:
-    return {p.name for p in root.glob("checkout-*")}
+    return {str(p.relative_to(root)) for p in root.glob("traust-checkouts-*/checkout-*")}
 
 
 def object_bytes(path: Path) -> int:
@@ -505,7 +504,7 @@ def test_refresh_fetches_a_moved_head_without_a_worktree(tmp_path: Path, worktre
     p.release(p.checkout(CheckoutRequest(repo=REPO, ref=head)).data)
     moved = forge.commit("b.txt", b"two\n")
     p.refresh(URL, moved)
-    assert list(worktrees.iterdir()) == []
+    assert leftovers(worktrees) == set()
     workspace = p.checkout(CheckoutRequest(repo=REPO, ref=moved)).data
     assert (workspace.path / "b.txt").read_bytes() == b"two\n"
     p.release(workspace)
