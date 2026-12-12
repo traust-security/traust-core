@@ -43,8 +43,9 @@ _SEVERITY = {
 
 def classify(finding: dict[str, Any]) -> ImpactGovulncheck:
     """One govulncheck finding record's reachability level, from its innermost frame."""
-    trace = finding.get("trace") or []
-    frame = trace[0] if trace else {}
+    trace = finding.get("trace")
+    trace = trace if isinstance(trace, list) else []
+    frame = trace[0] if trace and isinstance(trace[0], dict) else {}
     if frame.get("function"):
         return ImpactGovulncheck.SYMBOL_REACHABLE
     if frame.get("package"):
@@ -55,6 +56,8 @@ def classify(finding: dict[str, Any]) -> ImpactGovulncheck:
 def trace_symbols(trace: list[dict[str, Any]]) -> list[str]:
     """A govulncheck trace as compact call-path strings, caller first."""
     out = []
+    if not isinstance(trace, list):
+        return out
     for frame in reversed(trace):
         fn = frame.get("function")
         if not fn:

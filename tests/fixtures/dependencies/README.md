@@ -1,6 +1,18 @@
 OSV records fetched from the public `https://api.osv.dev/v1/vulns/<id>` on 2026-10-23, unchanged (public advisory data, no estate data): GHSA-m425-mq94-257g (grpc, three affected entries for one package) and GHSA-jfh8-c2jp-5v3q (Log4Shell, Maven, ranges plus listed versions). Fetched 2026-11-03, unchanged: CVE-2023-39325 (the CVE record, which names no package) and its aliases GO-2023-2102 (stdlib and golang.org/x/net, with symbols) and GHSA-4374-p667-p6c8 (golang.org/x/net, no symbols).
 syft-sample.cdx.json and syft-sample.spdx.json: `syft 1.51.1 dir:<sample>` over a synthetic sample (go.mod requiring grpc 1.56.2, a requirements.txt pinning Django 4.2.0, a package-lock.json pinning lodash 4.17.20), recorded 2026-10-23; the scan path is replaced by `/sample`.
 govulncheck-sample.jsonl: `govulncheck v1.9.0 -json ./...` over a synthetic module whose `main` calls `grpc.NewServer().Serve` at grpc v1.56.2, recorded 2026-10-23; trimmed to the config, the GO-2023-2153 (GHSA-m425-mq94-257g) and GO-2024-2687 records and their distinct findings; paths replaced by `/sample`.
+
+The `govulncheck-<case>.jsonl` set below was recorded 2026-12-11 with the same binary
+(govulncheck v1.9.0, toolchain go1.26.8, db snapshot 2026-12-11T21:51:05Z) over synthetic
+modules holding grpc v1.56.2, trimmed to the config, the SBOM record and the case's records;
+module paths under `/tmp` are left as the tool printed them (`../lib`, `../grpcsrc`).
+`module-required` (a local module requires grpc but no package of it loads, so the scan
+says nothing; its GO-2026-6599/CVE-2026-94448 stdlib findings are kept as the standard-library
+fixture), `imported-only` (imports grpc, calls no vulnerable symbol), `interface-call`
+(`Serve` reached through an interface), `vendored` (the same tree after `go mod vendor`),
+`replaced` (`replace google.golang.org/grpc => $GOPATH source`, no finding emitted),
+`workspace-failure` and `load-failure` (config-only stdout of a run that could not scan: a
+go.work root with no root go.mod, and a package with an undefined symbol).
 syft-npm-alias.cdx.json: `syft 1.51.1 dir:<sample>` over a synthetic package.json/package-lock.json declaring `"legacy-swc-helpers": "npm:@swc/helpers@0.4.14"` (the npm-alias false positive dependency-watch used to refute by hand) and lodash 4.17.20, recorded 2026-10-23; the scan path is replaced by `/sample`.
 feeds/: public feed payloads fetched 2026-10-23, trimmed (public data, no estate data). `epss_scores-current.csv` is the EPSS CSV's header lines plus four rows (gzipped by the tests); `known_exploited_vulnerabilities.json` is the CISA KEV catalog's header plus two entries (one with known ransomware use); `rh_cve_page.json` is one page (`per_page=3`) of `https://access.redhat.com/hydra/rest/securitydata/cve.json`.
 osv-scanner-candidates.json: the shape `traust adapters osv` writes (osv-scanner 2.7.0 reduced to candidates), synthetic: package names and advisory ids are made up; the CVE aliases are the ones the feeds/ fixtures score, so the EPSS and KEV joins have something to find.

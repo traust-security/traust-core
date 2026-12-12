@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.v1.providers.conftest import write
 from traust_core.v1.errors import ServiceError, ValidationError
 from traust_core.v1.models.candidate_formats import govulncheck_records
 from traust_core.v1.models.dependencies import (
@@ -63,15 +64,17 @@ class Runner:
         return ProcessResult(tuple(argv), code, out, err, 0.1)
 
 
+# a real source-mode run always prints its config and SBOM records; findings are optional
+CONFIG_RECORD = b'{"config": {"scanner_name": "govulncheck", "scanner_version": "v1.9.0"}}\n'
+SCAN_WITHOUT_FINDINGS = (
+    CONFIG_RECORD + b'{"SBOM": {"go_version": "go1.26.8", "modules": ['
+    b'{"path": "example.test/probe"}, {"path": "stdlib", "version": "v1.26.8"}],'
+    b' "roots": ["example.test/probe"]}}\n'
+)
+
+
 def govulncheck(runner: Runner) -> GovulncheckAnalyzer:
     return GovulncheckAnalyzer(runner, FixedClock(AT))  # type: ignore[arg-type]
-
-
-def write(root: Path, files: dict[str, str]) -> Path:
-    for rel, text in files.items():
-        (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text(text)
-    return root
 
 
 def test_a_real_run_finds_the_advisorys_symbol_called_by_alias(tmp_path: Path) -> None:
@@ -106,15 +109,53 @@ def test_reach_is_the_strongest_finding_for_this_advisory_only() -> None:
 def test_unsafe_reflect_or_cgo_asks_for_a_manual_trace(tmp_path: Path) -> None:
     write(tmp_path, {"pkg/a.go": 'import "unsafe"\nvar p = unsafe.Pointer(nil)\n'})
     write(tmp_path, {"vendor/x/b.go": "reflect.ValueOf(x)"})
-    found = govulncheck(Runner(b"")).evidence(query(), ToolRequest(workspace=tmp_path)).data
+    found = (
+        govulncheck(Runner(SCAN_WITHOUT_FINDINGS))
+        .evidence(query(), ToolRequest(workspace=tmp_path))
+        .data
+    )
     assert (found.govulncheck, found.needs_manual_trace) == ("module_required_not_observed", True)
     assert found.notes is not None and "manual trace" in found.notes
 
 
 def test_vendored_unsafe_doesnt_count(tmp_path: Path) -> None:
     write(tmp_path, {"vendor/x/b.go": "reflect.ValueOf(x)", "main.go": "package main"})
-    found = govulncheck(Runner(b"")).evidence(query(), ToolRequest(workspace=tmp_path)).data
+    found = (
+        govulncheck(Runner(SCAN_WITHOUT_FINDINGS))
+        .evidence(query(), ToolRequest(workspace=tmp_path))
+        .data
+    )
     assert found.needs_manual_trace is None
+
+
+def test_an_exit_zero_stream_without_its_config_record_is_not_a_scan(
+    tmp_path: Path,
+) -> None:
+    # exit 0 and an empty stream is the runner trusting silence: without the config record
+    # there is no snapshot to hold the silence to, so the run decides nothing
+    found = govulncheck(Runner(b"")).evidence(query(), ToolRequest(workspace=tmp_path)).data
+    assert found.govulncheck is None
+    assert "not attributable to a database snapshot" in (found.notes or "")
+
+
+def test_a_config_record_without_its_sbom_or_findings_is_not_a_scan(
+    tmp_path: Path,
+) -> None:
+    # the config record names the snapshot but nothing watched the graph: a completed
+    # source-mode scan always prints its SBOM record, and this has neither that nor findings
+    found = (
+        govulncheck(Runner(CONFIG_RECORD)).evidence(query(), ToolRequest(workspace=tmp_path)).data
+    )
+    assert found.govulncheck is None
+    note = found.notes or ""
+    assert "not attributable to a completed scan" in note and "unobserved" in note
+
+
+def test_reach_ignores_records_that_are_not_objects() -> None:
+    assert govulncheck_reach([None, [1], "junk", {"osv": "bogus"}], query()) == (
+        "module_required_not_observed",
+        (),
+    )
 
 
 def test_a_run_that_printed_its_config_but_did_not_finish_is_no_evidence(tmp_path: Path) -> None:
