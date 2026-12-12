@@ -57,8 +57,9 @@ from traust_core.v1.providers.analysis import AnalysisRequest, StepResult
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider
-from traust_core.v1.providers.impact import SourceScanAnalyzer
+from traust_core.v1.providers.impact import GovulncheckAnalyzer, SourceScanAnalyzer
 from traust_core.v1.providers.osv import parse_osv
+from traust_core.v1.providers.process import ProcessResult
 from traust_core.v1.providers.sources import Commit, CommitFile, SourceError
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import (
@@ -836,6 +837,35 @@ def test_with_a_checkout_the_go_tier_decides(engine: Engine, tmp_path: Path) -> 
     assert prepared.tiers == ("L1", "govulncheck")
     doc = prepared.document("1")
     assert (doc.repos[0].classification, doc.metadata.options.govulncheck) == ("affected", True)
+
+
+def test_prepared_go_evidence_records_the_commit_and_module_scope_of_its_analysis(
+    engine: Engine, tmp_path: Path
+) -> None:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    (tmp_path / "go.mod").write_text("module example.test/app\n")
+
+    class ServesTheRecordedRun:
+        def readiness(self, binary: str) -> Readiness:
+            return Readiness(ready=True)
+
+        def run(self, argv: list[str], *, check: bool = True) -> ProcessResult:
+            return ProcessResult(
+                tuple(argv), 0, (FIXTURES / "govulncheck-sample.jsonl").read_bytes(), b"", 0.1
+            )
+
+    exposure = service(
+        engine,
+        GRPC,
+        analyzers=(  # type: ignore[arg-type]
+            GovulncheckAnalyzer(ServesTheRecordedRun(), FixedClock(AT)),
+        ),
+    )
+    exposure.ingest_sbom(SAMPLE, app.id)
+    [prepared] = exposure.prepare(advisory_id(exposure), app.id, tmp_path)
+    assert f"commit {app.sha}" in (prepared.evidence.notes or "")
+    assert "scope go.mod" in (prepared.evidence.notes or "")
 
 
 def test_a_tier_that_cant_run_says_so_and_decides_nothing(engine: Engine, tmp_path: Path) -> None:
