@@ -98,6 +98,26 @@ def test_the_summary_route_narrows_to_the_callers_repositories(
         )
     ]
     assert len(asked.json()) == 1
+    # scoped with no repositories is the empty scope: zero counts where the same fixture
+    # holds a two-group fleet (asserted above), never the fleet
+    empty = client.get(
+        "/v1/exposure/summary",
+        params={"group_by": "repository", "scoped": "true"},
+        headers=bearer(context),
+    )
+    assert empty.json() == []
+    fleet_default = client.get(
+        "/v1/exposure/summary",
+        params={"group_by": "repository", "scoped": "false"},
+        headers=bearer(context),
+    )
+    assert fleet_default.json() == unscoped.json()
+    scoped_ids = client.get(
+        "/v1/exposure/summary",
+        params={"group_by": "repository", "scoped": "true", "repository_ids": str(repos[0])},
+        headers=bearer(context),
+    )
+    assert scoped_ids.json() == asked.json()
 
 
 def test_a_findings_advisories_canonical_first(context: Context, client: TestClient) -> None:

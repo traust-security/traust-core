@@ -62,9 +62,17 @@ def list_impacts(
 
 @router.get("/v1/exposure/summary", responses=PROBLEMS(401, 422))
 def summarize_exposure(
-    filter: Filter, exposure: Exposure, _: Caller, group_by: ExposureDimension
+    filter: Filter,
+    exposure: Exposure,
+    _: Caller,
+    group_by: ExposureDimension,
+    scoped: bool = False,
 ) -> list[ExposureRollup]:
-    """The latest analysis of each commit per advisory, counted per group, largest first."""
+    """The latest analysis of each commit per advisory, counted per group, largest first.
+    `scoped=true` makes `repository_ids` the whole scope even when none are given: an empty
+    scope counts nothing, never the fleet."""
+    if scoped and not filter.repository_ids:
+        filter = filter.model_copy(update={"repository_ids": ()})
     return exposure.summary(filter, group_by)
 
 
