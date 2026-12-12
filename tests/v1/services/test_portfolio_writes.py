@@ -14,15 +14,35 @@ import sqlalchemy as sa
 
 from tests.v1.repositories.tables import conftest as table_fixtures
 from tests.v1.repositories.tables.conftest import SHA, T0, Seed
-from traust_core.v1.errors import ConflictError, RepositoryError, ValidationError
+from traust_core.v1.errors import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    RepositoryError,
+    ValidationError,
+)
 from traust_core.v1.models.base import Entity
+from traust_core.v1.models.identity import IdentitySource, Principal, Role
 from traust_core.v1.models.inventory import ProductSlug, RefName, VersionLabel
 from traust_core.v1.models.values import GitSha, HttpsRepoUrl
-from traust_core.v1.models.vocabulary import RefKind
+from traust_core.v1.models.vocabulary import ActorKind, RefKind
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.portfolio import Inventory, PortfolioPolicy, PortfolioService
 
 engine, uow, seed = table_fixtures.engine, table_fixtures.uow, table_fixtures.seed
+
+
+def _person(*roles: Role) -> Principal:
+    return Principal(
+        identity="prodsec@example.com",
+        kind=ActorKind.HUMAN,
+        display="Prod Sec",
+        verified_by=IdentitySource.LOCAL_USER,
+        roles=frozenset(roles),
+    )
+
+
+_ADMIN, _NO_ROLE = _person(Role.ADMIN), _person()
 
 
 def portfolio(uow: SqlTraustUnitOfWork) -> PortfolioService:
@@ -153,6 +173,114 @@ def test_add_component_is_idempotent_within_its_release(
     assert service.add_component(release.id, ref.id) == component
     assert service.add_component(other.id, ref.id).id != component.id
     assert commits.call_count == 3
+
+
+def test_set_component_re_points_the_releases_component_and_keeps_its_id(
+    service: PortfolioService,
+    uow: SqlTraustUnitOfWork,
+    seed: Seed,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repo, other_repo = seed.repository(), seed.repository()
+    wrong = seed.repository_ref(repository=repo)  # the default line, imported with the release
+    line = seed.repository_ref(repository=repo, name="release-4.19", sha="b" * 40)
+    keeping = seed.repository_ref(repository=other_repo)
+    release = seed.release()
+    seed.component(release, wrong)
+    seed.component(release, keeping)
+    uow.commit()
+
+    with caplog.at_level(logging.INFO, logger="traust_core.v1.services.portfolio"):
+        moved = service.set_component(
+            release.id, repo.id, RefName("release-4.19"), GitSha.parse("b" * 40), _ADMIN
+        )
+    assert moved.repository_ref_id == line.id
+    with uow:
+        assert {c.repository_ref_id for c in uow.components.list_for_release(release.id)} == {
+            line.id,
+            keeping.id,
+        }
+    [change] = (r for r in caplog.records if "main@" in r.getMessage())
+    assert "release-4.19@bbbbbbb" in change.getMessage() and _ADMIN.ref in change.getMessage()
+
+
+def test_set_component_adds_the_repository_the_release_ships_none_of(
+    service: PortfolioService, uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    repo = seed.repository()
+    line = seed.repository_ref(repository=repo, name="release-4.19", sha="b" * 40)
+    release = seed.release()
+    uow.commit()
+
+    added = service.set_component(
+        release.id, repo.id, RefName("release-4.19"), GitSha.parse("b" * 40), _ADMIN
+    )
+    assert added.repository_ref_id == line.id
+    with uow:
+        assert [c.repository_ref_id for c in uow.components.list_for_release(release.id)] == [
+            line.id
+        ]
+
+
+def test_set_component_without_the_admin_role_is_refused(
+    service: PortfolioService, uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    repo = seed.repository()
+    line = seed.repository_ref(repository=repo, name="release-4.19", sha="b" * 40)
+    release = seed.release()
+    seed.component(release, line)
+    uow.commit()
+
+    with pytest.raises(ForbiddenError, match=_NO_ROLE.ref):
+        service.set_component(
+            release.id, repo.id, RefName("release-4.19"), GitSha.parse("b" * 40), _NO_ROLE
+        )
+    with uow:
+        assert [c.repository_ref_id for c in uow.components.list_for_release(release.id)] == [
+            line.id
+        ]
+
+
+@pytest.mark.parametrize(
+    ("branch", "sha", "match"),
+    [
+        ("release-4.19", "c" * 40, "not a recorded commit"),  # never a head of the line
+        ("release-4.20", "b" * 40, "keeps no branch named"),  # the sha names another line
+    ],
+)
+def test_set_component_refuses_a_sha_the_branch_never_had(
+    service: PortfolioService,
+    uow: SqlTraustUnitOfWork,
+    seed: Seed,
+    branch: str,
+    sha: str,
+    match: str,
+) -> None:
+    repo = seed.repository()
+    line = seed.repository_ref(repository=repo, name="release-4.19", sha="b" * 40)
+    release = seed.release()
+    seed.component(release, line)
+    uow.commit()
+
+    with pytest.raises(ValidationError, match=match):
+        service.set_component(release.id, repo.id, RefName(branch), GitSha.parse(sha), _ADMIN)
+    with uow:
+        assert [c.repository_ref_id for c in uow.components.list_for_release(release.id)] == [
+            line.id
+        ]
+
+
+def test_set_component_names_a_release_core_doesnt_know(
+    service: PortfolioService, uow: SqlTraustUnitOfWork, seed: Seed
+) -> None:
+    repo = seed.repository()
+    seed.repository_ref(repository=repo, name="release-4.19", sha="b" * 40)
+    seed.release()
+    uow.commit()
+    with pytest.raises(NotFoundError, match="release"):
+        service.set_component(
+            uuid4(), repo.id, RefName("release-4.19"), GitSha.parse("b" * 40), _ADMIN
+        )
 
 
 def test_assign_owner_preserves_first_observation_and_other_teams(

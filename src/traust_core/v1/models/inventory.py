@@ -16,7 +16,7 @@ from uuid import UUID
 from pydantic import AwareDatetime, ConfigDict, Field, field_serializer, model_validator
 
 from traust_core.v1.models.artifacts import RepoLivenessArtifact
-from traust_core.v1.models.base import Entity, Model
+from traust_core.v1.models.base import Dto, Entity, Model
 from traust_core.v1.models.values import GitSha, HttpsRepoUrl
 from traust_core.v1.models.values import ProductSlug as ProductSlug
 from traust_core.v1.models.vocabulary import ComparisonStatus, LivenessStatus, RefKind
@@ -285,6 +285,13 @@ class ReleaseCommit:
     url: HttpsRepoUrl
     sha: GitSha
     branch: RefName | None = None
+
+
+class ComponentRef(Dto):
+    """A release component's ref as an admin names it: the branch, the commit on it."""
+
+    branch: RefName
+    sha: str
 
 
 class ReleaseBump(StrEnum):

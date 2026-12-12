@@ -76,6 +76,19 @@ def test_releases_and_components_list_by_parent(seed: Seed) -> None:
     assert u.components.find(r2.id, ref.id) == c2
 
 
+def test_component_remove_deletes_one_release_component_only(seed: Seed) -> None:
+    u = seed.uow
+    product = seed.product()
+    release, other = seed.release(product), seed.release(product)
+    keeping, gone_ref = seed.repository_ref(), seed.repository_ref()
+    kept, removed = seed.component(release, keeping), seed.component(release, gone_ref)
+    apart = seed.component(other, gone_ref)
+    u.components.remove(release.id, gone_ref.id)
+    assert u.components.list_for_release(release.id) == [kept]
+    assert u.components.list_for_ref(gone_ref.id) == [apart]
+    assert u.components.find(release.id, removed.repository_ref_id) is None
+
+
 def test_ref_lookup_separates_named_and_bare_commits(seed: Seed) -> None:
     u = seed.uow
     repo = seed.repository()
