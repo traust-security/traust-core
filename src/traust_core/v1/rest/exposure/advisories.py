@@ -18,7 +18,7 @@ from traust_core.v1.models.dependencies import (
     ImpactInput,
     parse_advisory_identifier,
 )
-from traust_core.v1.models.operations import ResolvePlan, ResolveRequest
+from traust_core.v1.models.operations import InvestigateRequest, InvestigationPlan
 from traust_core.v1.rest.common.deps import Caller
 from traust_core.v1.rest.common.problems import PROBLEMS
 from traust_core.v1.rest.exposure.service import Exposure
@@ -79,18 +79,20 @@ def advisory_impact(
     return exposure.impact(_advisory(identifier), group_by=group_by, repository_ids=scope)
 
 
-@router.post("/v1/advisories/{identifier}/impact/resolve", responses=PROBLEMS(401, 403, 404, 422))
-def resolve_advisory_impact(
+@router.post(
+    "/v1/advisories/{identifier}/impact/investigate", responses=PROBLEMS(401, 403, 404, 422)
+)
+def investigate_advisory_impact(
     identifier: str,
     exposure: Exposure,
     caller: Caller,
-    request: Annotated[ResolveRequest, Body(default_factory=ResolveRequest)],
-) -> ResolvePlan:
+    request: Annotated[InvestigateRequest, Body(default_factory=InvestigateRequest)],
+) -> InvestigationPlan:
     """The one request door: core plans each repository (a scan when one is due, else the
     analysis when evidence is due, else nothing, saying why) and queues the orders in one
     batch a poll watches (`ListOrders(run_batch_id)`). Without `repository_ids` (or a body),
     every repository in the answer with a gap or evidence due; ids outside it are ignored."""
-    return exposure.resolve(_advisory(identifier), caller, request.repository_ids)
+    return exposure.investigate(_advisory(identifier), caller, request.repository_ids)
 
 
 def _advisory(identifier: str) -> AdvisoryIdentifier | UUID:

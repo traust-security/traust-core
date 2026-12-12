@@ -940,7 +940,7 @@ def test_an_empty_scope_is_never_complete_nor_not_affected(engine: Engine) -> No
         assert answer.complete is False
         assert answer.verdict is ImpactVerdict.UNDER_INVESTIGATION
         assert any("no repositories in scope" in c for c in answer.caveats)
-        assert answer.manual_resolves is None  # the fleet-wide count is not the scope's
+        assert answer.manual_investigations is None  # the fleet-wide count is not the scope's
 
 
 def test_an_unassigned_upstream_rides_its_own_lane_and_the_fork_names_it(

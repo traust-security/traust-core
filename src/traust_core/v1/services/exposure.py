@@ -153,15 +153,17 @@ from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, RepositoryRef
 from traust_core.v1.models.operations import (
+    IMPACT_INVESTIGATE,
+
     AssetName,
     FeedSnapshot,
+    InvestigateAction,
+    InvestigateReason,
+    InvestigationPlan,
     OrderRequest,
     OrderState,
     PreflightRequest,
     RepositoryPlan,
-    ResolveAction,
-    ResolvePlan,
-    ResolveReason,
     RunBatch,
     RunOrder,
     WorkerId,
@@ -288,14 +290,13 @@ _IMPACT_RANK = {
     ImpactClassification.NOT_IMPORTED: 0,
 }
 MAX_FIX_COMMITS = 4  # backports repeat the same change; more commits only add API calls
-IMPACT_RESOLVE = "impact_resolve"
 # The security pack's priorities (traust/packs/security/assets.yaml); a person's ask keeps
 # them. impact_evidence orders carry no advisory: core says what each head needs.
-_RESOLVE_ASSETS = {
-    ResolveAction.SCAN: ((AssetName("repo_state"), 20), (AssetName("manifest_sbom"), 25)),
-    ResolveAction.ANALYSIS: ((AssetName("impact_evidence"), 30),),
+_INVESTIGATE_ASSETS = {
+    InvestigateAction.SCAN: ((AssetName("repo_state"), 20), (AssetName("manifest_sbom"), 25)),
+    InvestigateAction.ANALYSIS: ((AssetName("impact_evidence"), 30),),
 }
-_RESOLVE_ASSET_NAMES = frozenset(a for work in _RESOLVE_ASSETS.values() for a, _ in work)
+_INVESTIGATE_ASSET_NAMES = frozenset(a for work in _INVESTIGATE_ASSETS.values() for a, _ in work)
 REACHED_THROUGH = "reached through a base image or an internal library; not listed itself"
 SURFACE = "{} surface: manifest-level, no reachability"
 UNRESOLVED = "not in the SBOM, but these manifests could not be resolved: {}"
@@ -1960,19 +1961,19 @@ class ExposureService:
         # the count is fleet-wide: a scoped caller learns nothing beyond its repositories
         manual = None
         if self._ops is not None and repository_ids is None:
-            manual = self._ops.batches_by_people(IMPACT_RESOLVE, str(record.advisory_id))
+            manual = self._ops.batches_by_people(IMPACT_INVESTIGATE, str(record.advisory_id))
         return answer.model_copy(
             update={
                 "repositories": self._with_pending(answer.repositories),
-                "manual_resolves": manual,
+                "manual_investigations": manual,
             }
         )
 
     def _answer(
         self, record: AdvisoryRecord, repository_ids: Collection[UUID] | None
     ) -> ImpactAnswer:
-        """The answer without the order reads (open work, manual resolves) a planner has no
-        use for."""
+        """The answer without the order reads (open work, manual investigations) a planner has
+        no use for."""
         portfolio = self._require_portfolio()
         ecosystems = tuple(dict.fromkeys(p.ecosystem for p in record.affected))
         tracked = portfolio.tracked_refs()
@@ -2075,7 +2076,7 @@ class ExposureService:
             return groups
         pending: defaultdict[UUID | None, list[PendingWork]] = defaultdict(list)
         repository_ids = [g.repository_id for g in groups]
-        for o in self._ops.open_work(repository_ids, _RESOLVE_ASSET_NAMES):
+        for o in self._ops.open_work(repository_ids, _INVESTIGATE_ASSET_NAMES):
             pending[o.repository_id].append(
                 PendingWork(asset=AssetName(o.asset), state=o.state, queued_at=o.created_at)
             )
@@ -2863,12 +2864,12 @@ class ExposureService:
             raise NotFoundError(f"advisory {advisory}: its source doesn't know it")
         return record
 
-    def resolve(
+    def investigate(
         self,
         advisory: AdvisoryIdentifier | UUID,
         principal: Principal,
         repository_ids: Collection[UUID] | None = None,
-    ) -> ResolvePlan:
+    ) -> InvestigationPlan:
         """Queue what closes this advisory's gaps, core picking per repository: a scan when one
         is due, else the analysis when evidence is due, else nothing (the plan says why).
         Without `repository_ids`, every repository in the answer with a gap or evidence due;
@@ -2887,13 +2888,15 @@ class ExposureService:
         ]
         # a repository the caller may not ask about is absent from the plan, learning nothing
         plans = tuple(p for p in self._plans(groups) if _may_ask(ops, principal, p))
-        return ResolvePlan(batch=self._queue(record, plans, principal, ops), repositories=plans)
+        return InvestigationPlan(
+            batch=self._queue(record, plans, principal, ops), repositories=plans
+        )
 
     def chain(self, order: RunOrder, batch: RunBatch) -> None:
-        """The `impact_resolve` completion hook: a finished scan queues the analysis into its
-        batch when the repository's SBOMs hold a package the stored advisory names. It reads
-        only what core keeps (no source fetch, no write): any version qualifies, and the
-        analysis' own evidence_due gate decides whether a head is checked out."""
+        """The `impact_investigate` completion hook: a finished scan queues the analysis into
+        its batch when the repository's SBOMs hold a package the stored advisory names. It
+        reads only what core keeps (no source fetch, no write): any version qualifies, and
+        the analysis' own evidence_due gate decides whether a head is checked out."""
         if (
             order.asset != "manifest_sbom"
             or order.repository_id is None
@@ -2909,7 +2912,7 @@ class ExposureService:
             named = {link.package_id for link in links}
             held = {package_id for _, package_id in uow.dependencies.package_ids_for_sboms(sboms)}
         if named & held:
-            [(asset, priority)] = _RESOLVE_ASSETS[ResolveAction.ANALYSIS]
+            [(asset, priority)] = _INVESTIGATE_ASSETS[InvestigateAction.ANALYSIS]
             self._require_ops().follow_up(order, asset, priority)
 
     def _plans(self, groups: Sequence[RepositoryImpactGroup]) -> tuple[RepositoryPlan, ...]:
@@ -2921,15 +2924,15 @@ class ExposureService:
         for group in groups:
             gaps = {b.gap for b in group.branches}
             if group.repository_id in scan_due:
-                action, reason = ResolveAction.SCAN, ResolveReason.SCAN_DUE
+                action, reason = InvestigateAction.SCAN, InvestigateReason.SCAN_DUE
             elif any(_deepens(b.state, b.evidence, b.gap) for b in group.branches):
-                action, reason = ResolveAction.ANALYSIS, ResolveReason.EVIDENCE_DUE
+                action, reason = InvestigateAction.ANALYSIS, InvestigateReason.EVIDENCE_DUE
             elif ImpactGap.TOOL in gaps:
-                action, reason = ResolveAction.NONE, ResolveReason.TOOL_GAP
+                action, reason = InvestigateAction.NONE, InvestigateReason.TOOL_GAP
             elif ImpactGap.REPOSITORY in gaps:
-                action, reason = ResolveAction.NONE, ResolveReason.REPOSITORY_GAP
+                action, reason = InvestigateAction.NONE, InvestigateReason.REPOSITORY_GAP
             else:
-                action, reason = ResolveAction.NONE, ResolveReason.UP_TO_DATE
+                action, reason = InvestigateAction.NONE, InvestigateReason.UP_TO_DATE
             plans.append(
                 RepositoryPlan(repository_id=group.repository_id, action=action, reason=reason)
             )
@@ -2973,19 +2976,21 @@ class ExposureService:
         ops: OpsService,
     ) -> RunBatch | None:
         work = {
-            p.repository_id: _RESOLVE_ASSETS[p.action] for p in plans if p.action in _RESOLVE_ASSETS
+            p.repository_id: _INVESTIGATE_ASSETS[p.action]
+            for p in plans
+            if p.action in _INVESTIGATE_ASSETS
         }
         if not work:
             return None
         series = str(record.advisory_id)
-        batch = ops.running_batch(IMPACT_RESOLVE, series)
+        batch = ops.running_batch(IMPACT_INVESTIGATE, series)
         for repository_id in sorted(work, key=str):
             for asset, priority in work[repository_id]:
                 # an open order anywhere (another batch, the scheduler) already does this work
                 if ops.find_open(asset, repository_id) is not None:
                     continue
                 # started on the first order to submit
-                batch = batch or ops.start_batch(IMPACT_RESOLVE, series)
+                batch = batch or ops.start_batch(IMPACT_INVESTIGATE, series)
                 try:
                     ops.submit(
                         OrderRequest(
@@ -2999,14 +3004,17 @@ class ExposureService:
                 except PolicyDenied as e:
                     # a gate can move between preflight and submit; the rest still queue
                     log.warning(
-                        "resolve of %s skips repository %s: %s", record.identifier, repository_id, e
+                        "investigate of %s skips repository %s: %s",
+                        record.identifier,
+                        repository_id,
+                        e,
                     )
                     break
         return batch
 
     def _require_ops(self) -> OpsService:
         if self._ops is None:
-            raise ConfigError("resolve needs the ops service (Context wires one)")
+            raise ConfigError("investigate needs the ops service (Context wires one)")
         return self._ops
 
     def _classified_row(
@@ -3800,9 +3808,9 @@ class _Answer:
 
 def _may_ask(ops: OpsService, principal: Principal, plan: RepositoryPlan) -> bool:
     """Whether the caller may ask for the plan's work, or, with nothing planned, for any
-    resolve work on its repository."""
-    work = _RESOLVE_ASSETS.get(plan.action)
-    options = [work] if work else _RESOLVE_ASSETS.values()
+    investigate work on its repository."""
+    work = _INVESTIGATE_ASSETS.get(plan.action)
+    options = [work] if work else _INVESTIGATE_ASSETS.values()
     return any(_may_queue(ops, principal, plan.repository_id, o) for o in options)
 
 

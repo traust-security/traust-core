@@ -575,7 +575,7 @@ def test_a_batch_start_racing_another_returns_the_winners_batch(
     engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with SqlTraustUnitOfWork(engine) as uow:
-        winner = Seed(uow).run_batch(kind="impact_resolve", period="a/1")
+        winner = Seed(uow).run_batch(kind="impact_investigate", period="a/1")
         uow.commit()
     real, stale = SqlRunBatchRepository.list_series, [[]]
     monkeypatch.setattr(
@@ -583,50 +583,50 @@ def test_a_batch_start_racing_another_returns_the_winners_batch(
         "list_series",
         lambda self, kind, series: stale.pop() if stale else real(self, kind, series),
     )
-    assert ops(engine).start_batch("impact_resolve", "a") == winner
+    assert ops(engine).start_batch("impact_investigate", "a") == winner
 
 
 def test_a_running_batch_is_the_highest_numbered_with_open_orders(engine: Engine) -> None:
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
-        older = seed.run_batch(kind="impact_resolve", period="a/9")
+        older = seed.run_batch(kind="impact_investigate", period="a/9")
         seed.run_order(run_batch_id=older.id, state="queued")
-        newest = seed.run_batch(kind="impact_resolve", period="a/10")
+        newest = seed.run_batch(kind="impact_investigate", period="a/10")
         seed.run_order(run_batch_id=newest.id, state="succeeded")
         uow.commit()
     service = ops(engine)
-    assert service.running_batch("impact_resolve", "a") is None  # a/10 is finished
-    assert service.start_batch("impact_resolve", "a").period == "a/11"
+    assert service.running_batch("impact_investigate", "a") is None  # a/10 is finished
+    assert service.start_batch("impact_investigate", "a").period == "a/11"
 
 
 def test_complete_calls_the_hook_registered_for_its_batch_kind(engine: Engine) -> None:
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
-        resolve, drain = seed.run_batch(kind="impact_resolve"), seed.run_batch(kind="drain")
+        investigate, drain = seed.run_batch(kind="impact_investigate"), seed.run_batch(kind="drain")
         uow.commit()
     seen: list[tuple[UUID | None, str]] = []
     service = ops(engine)
-    service.on_complete("impact_resolve", lambda o, b: seen.append((o.id, b.kind)))
-    for batch in (resolve, drain, None):
+    service.on_complete("impact_investigate", lambda o, b: seen.append((o.id, b.kind)))
+    for batch in (investigate, drain, None):
         seeded(engine, run_batch_id=batch.id if batch else None)
         order = service.claim(W1, LEASE)
         assert order is not None
         service.complete(order.id, W1, JobResult.succeeded(), lease_generation=1)
-        if batch is resolve:
-            assert seen == [(order.id, "impact_resolve")]
+        if batch is investigate:
+            assert seen == [(order.id, "impact_investigate")]
     assert len(seen) == 1  # another kind's batch, or no batch, calls nothing
 
 
 def test_a_failing_completion_hook_never_fails_the_finished_order(engine: Engine) -> None:
     with SqlTraustUnitOfWork(engine) as uow:
-        batch = Seed(uow).run_batch(kind="impact_resolve")
+        batch = Seed(uow).run_batch(kind="impact_investigate")
         uow.commit()
 
     def fails(order: RunOrder, batch: RunBatch) -> None:
         raise NotFoundError("gone")
 
     service = ops(engine)
-    service.on_complete("impact_resolve", fails)
+    service.on_complete("impact_investigate", fails)
     seeded(engine, run_batch_id=batch.id)
     order = service.claim(W1, LEASE)
     assert order is not None
@@ -638,10 +638,10 @@ def test_a_failing_batch_lookup_never_fails_the_finished_order(
     engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with SqlTraustUnitOfWork(engine) as uow:
-        batch = Seed(uow).run_batch(kind="impact_resolve")
+        batch = Seed(uow).run_batch(kind="impact_investigate")
         uow.commit()
     service = ops(engine)
-    service.on_complete("impact_resolve", lambda o, b: None)
+    service.on_complete("impact_investigate", lambda o, b: None)
     seeded(engine, run_batch_id=batch.id)
     order = service.claim(W1, LEASE)
     assert order is not None
@@ -2108,7 +2108,7 @@ def test_a_follow_up_takes_the_requesters_own_grant(
     repo_id = subject(engine)
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
-        batch = seed.run_batch(kind="impact_resolve")
+        batch = seed.run_batch(kind="impact_investigate")
         done = seed.run_order(
             run_batch_id=batch.id,
             repository_id=repo_id,

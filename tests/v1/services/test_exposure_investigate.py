@@ -1,4 +1,4 @@
-"""Resolve: the one request door for an advisory's impact answer; core plans each repository."""
+"""Investigate: the one request door for an advisory's impact answer; core plans each repository."""
 
 from __future__ import annotations
 
@@ -35,25 +35,26 @@ from traust_core.v1.models.dependencies import ImpactGap, ImpactState
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.inventory import Repository
 from traust_core.v1.models.operations import (
+    IMPACT_INVESTIGATE,
     DenyCode,
     DenyIssue,
+    InvestigateAction,
+    InvestigateReason,
+    InvestigationPlan,
     JobResult,
     OrderState,
     PreflightRequest,
     PreflightResult,
-    ResolveAction,
-    ResolvePlan,
-    ResolveReason,
     WorkerId,
 )
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
-from traust_core.v1.services.exposure import IMPACT_RESOLVE, ExposureService
+from traust_core.v1.services.exposure import ExposureService
 from traust_core.v1.services.operations import OpsService, PolicyDenied
 
 __all__ = ["engine"]
 
-SCAN = (ResolveAction.SCAN, ResolveReason.SCAN_DUE)
+SCAN = (InvestigateAction.SCAN, InvestigateReason.SCAN_DUE)
 
 
 def batch_orders(engine: Engine, batch_id: UUID) -> list[tuple[str, UUID | None, str]]:
@@ -62,13 +63,13 @@ def batch_orders(engine: Engine, batch_id: UUID) -> list[tuple[str, UUID | None,
         return [(o.asset, o.repository_id, str(o.state)) for o in orders]
 
 
-def planned(plan: ResolvePlan) -> dict[UUID, tuple[ResolveAction, ResolveReason]]:
+def planned(plan: InvestigationPlan) -> dict[UUID, tuple[InvestigateAction, InvestigateReason]]:
     return {p.repository_id: (p.action, p.reason) for p in plan.repositories}
 
 
 def no_batch(engine: Engine, advisory_id: UUID | None) -> bool:
     with SqlTraustUnitOfWork(engine) as uow:
-        return uow.run_batches.list_series(IMPACT_RESOLVE, str(advisory_id)) == []
+        return uow.run_batches.list_series(IMPACT_INVESTIGATE, str(advisory_id)) == []
 
 
 def two_gap_repos(
@@ -95,7 +96,7 @@ def unscanned_repo(engine: Engine) -> Repository:
     return repo
 
 
-def test_resolve_queues_the_scan_due_repositories_in_one_batch(
+def test_investigate_queues_the_scan_due_repositories_in_one_batch(
     engine: Engine, tmp_path: Path
 ) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
@@ -103,7 +104,7 @@ def test_resolve_queues_the_scan_due_repositories_in_one_batch(
 
     service = filled(engine, tool, objects)
     assert service.impact(CVE).fixable == 2
-    plan = service.resolve(CVE, OPERATOR)
+    plan = service.investigate(CVE, OPERATOR)
     assert plan.batch is not None and plan.batch.id is not None
     assert planned(plan) == {gap_repo.id: SCAN, other_gap.id: SCAN}
     # a submitted order is planned until the engine's admission queues it (c129551d)
@@ -115,44 +116,44 @@ def test_resolve_queues_the_scan_due_repositories_in_one_batch(
     assert sorted(batch_orders(engine, plan.batch.id)) == expected
 
 
-def test_a_repository_scoped_resolve_queues_only_that_repository(
+def test_a_repository_scoped_investigate_queues_only_that_repository(
     engine: Engine, tmp_path: Path
 ) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     gap_repo, _ = two_gap_repos(engine, tool, objects, tmp_path)
 
     service = filled(engine, tool, objects)
-    plan = service.resolve(CVE, OPERATOR, [gap_repo.id, uuid4()])  # outside the answer: ignored
+    plan = service.investigate(CVE, OPERATOR, [gap_repo.id, uuid4()])  # outside the answer: ignored
     assert plan.batch is not None and plan.batch.id is not None
     assert planned(plan) == {gap_repo.id: SCAN}
     expected = sorted((asset, gap_repo.id, "planned") for asset in ("repo_state", "manifest_sbom"))
     assert sorted(batch_orders(engine, plan.batch.id)) == expected
 
 
-def test_a_running_resolve_returns_its_batch_without_more_orders(engine: Engine) -> None:
+def test_a_running_investigation_returns_its_batch_without_more_orders(engine: Engine) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     unscanned_repo(engine)
 
     service = filled(engine, tool, objects)
-    first = service.resolve(CVE, OPERATOR).batch
+    first = service.investigate(CVE, OPERATOR).batch
     assert first is not None and first.id is not None
-    again = service.resolve(CVE, OPERATOR).batch
+    again = service.investigate(CVE, OPERATOR).batch
     assert again is not None and again.id == first.id
     assert len(batch_orders(engine, first.id)) == 2  # one repo_state and one manifest_sbom
 
 
-def test_a_finished_resolve_with_gaps_left_starts_a_new_batch(engine: Engine) -> None:
+def test_a_finished_investigation_with_gaps_left_starts_a_new_batch(engine: Engine) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     unscanned_repo(engine)
 
     service = filled(engine, tool, objects)
-    first = service.resolve(CVE, OPERATOR).batch
+    first = service.investigate(CVE, OPERATOR).batch
     assert first is not None and first.id is not None
     with SqlTraustUnitOfWork(engine) as uow:
         for order in uow.run_orders.list_for_batch(first.id):
             uow.run_orders.update(order.model_copy(update={"state": OrderState.FAILED}))
         uow.commit()
-    again = service.resolve(CVE, OPERATOR).batch
+    again = service.investigate(CVE, OPERATOR).batch
     assert again is not None and again.id is not None and again.id != first.id
     assert (first.period.rpartition("/")[2], again.period.rpartition("/")[2]) == ("1", "2")
     # the finished batch's totals stay its own; the retry is the new batch's
@@ -160,7 +161,9 @@ def test_a_finished_resolve_with_gaps_left_starts_a_new_batch(engine: Engine) ->
     assert len(batch_orders(engine, again.id)) == 2
 
 
-def test_resolve_queues_nothing_when_the_answer_is_complete(engine: Engine, tmp_path: Path) -> None:
+def test_investigate_queues_nothing_when_the_answer_is_complete(
+    engine: Engine, tmp_path: Path
+) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         scanned = default_ref(uow, Seed(uow))
@@ -168,20 +171,20 @@ def test_resolve_queues_nothing_when_the_answer_is_complete(engine: Engine, tmp_
 
     service = filled(engine, tool, objects)
     assert service.impact(CVE).complete is True
-    assert service.resolve(CVE, OPERATOR) == ResolvePlan(batch=None)
+    assert service.investigate(CVE, OPERATOR) == InvestigationPlan(batch=None)
 
 
-def test_resolve_needs_the_ops_door(engine: Engine) -> None:
+def test_investigate_needs_the_ops_door(engine: Engine) -> None:
     with pytest.raises(ConfigError):
-        exposure(engine, Tool(), InMemoryObjectStore()).resolve(CVE, OPERATOR)
+        exposure(engine, Tool(), InMemoryObjectStore()).investigate(CVE, OPERATOR)
 
 
-def test_resolve_refuses_an_advisory_naming_nothing_modelled(engine: Engine) -> None:
+def test_investigate_refuses_an_advisory_naming_nothing_modelled(engine: Engine) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         default_ref(uow, Seed(uow))  # a gap exists, but nothing the advisory names can close it
     service = filled(engine, tool, objects, NOTHING)
-    assert service.resolve(NOTHING.identifier, OPERATOR) == ResolvePlan(batch=None)
+    assert service.investigate(NOTHING.identifier, OPERATOR) == InvestigationPlan(batch=None)
     assert no_batch(engine, service.impact(NOTHING.identifier).advisory_id)
 
 
@@ -197,7 +200,7 @@ def test_a_repository_the_policy_wont_take_is_skipped_not_fatal(engine: Engine) 
         seed.repository_ref(repository=never_onboarded, name="release-4.16")
 
     service = filled(engine, tool, objects)
-    batch = service.resolve(CVE, OPERATOR).batch
+    batch = service.investigate(CVE, OPERATOR).batch
     assert batch is not None and batch.id is not None
     assert sorted(batch_orders(engine, batch.id)) == [
         ("manifest_sbom", good.id, "planned"),
@@ -205,7 +208,7 @@ def test_a_repository_the_policy_wont_take_is_skipped_not_fatal(engine: Engine) 
     ]  # the never-onboarded repository's gap stays, never blocking the rest
 
 
-def test_a_resolve_denied_everywhere_returns_no_batch(engine: Engine) -> None:
+def test_an_investigate_denied_everywhere_returns_no_batch(engine: Engine) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
@@ -214,11 +217,11 @@ def test_a_resolve_denied_everywhere_returns_no_batch(engine: Engine) -> None:
         seed.repository_ref(repository=never_onboarded, name="release-4.16")
 
     service = filled(engine, tool, objects)
-    assert service.resolve(CVE, OPERATOR).batch is None
+    assert service.investigate(CVE, OPERATOR).batch is None
     assert no_batch(engine, service.impact(CVE).advisory_id)
 
 
-def test_resolve_analyzes_where_evidence_is_due_and_scans_where_a_scan_is(
+def test_investigate_analyzes_where_evidence_is_due_and_scans_where_a_scan_is(
     engine: Engine, tmp_path: Path
 ) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
@@ -234,12 +237,14 @@ def test_resolve_analyzes_where_evidence_is_due_and_scans_where_a_scan_is(
     service = filled(engine, tool, objects)
     rows = {b.repository_ref_id: b for g in service.impact(CVE).repositories for b in g.branches}
     assert (rows[head].state, rows[head].gap) == (ImpactState.UNDETERMINED, ImpactGap.ANALYSIS)
-    plan = service.resolve(CVE, OPERATOR, [analysis_repo.id])
+    plan = service.investigate(CVE, OPERATOR, [analysis_repo.id])
     assert plan.batch is not None and plan.batch.id is not None
-    assert planned(plan) == {analysis_repo.id: (ResolveAction.ANALYSIS, ResolveReason.EVIDENCE_DUE)}
+    assert planned(plan) == {
+        analysis_repo.id: (InvestigateAction.ANALYSIS, InvestigateReason.EVIDENCE_DUE)
+    }
     assert batch_orders(engine, plan.batch.id) == [("impact_evidence", analysis_repo.id, "planned")]
     # a second request while it runs joins the same batch, queueing only what it lacks
-    again = service.resolve(CVE, OPERATOR)
+    again = service.investigate(CVE, OPERATOR)
     assert again.batch is not None and again.batch.id == plan.batch.id
     assert planned(again)[scan_repo.id] == SCAN
     assert len(batch_orders(engine, plan.batch.id)) == 3
@@ -261,11 +266,11 @@ def test_without_ids_the_answers_gap_and_evidence_due_repositories_are_planned(
 
     service = filled(engine, tool, objects)
     # in range on the manifest alone, an analysis can change the row: planned though no gap
-    analysis = (ResolveAction.ANALYSIS, ResolveReason.EVIDENCE_DUE)
-    assert planned(service.resolve(CVE, OPERATOR)) == {unscanned.id: SCAN, held.id: analysis}
+    analysis = (InvestigateAction.ANALYSIS, InvestigateReason.EVIDENCE_DUE)
+    assert planned(service.investigate(CVE, OPERATOR)) == {unscanned.id: SCAN, held.id: analysis}
     # named, a judged repository with nothing due is planned too, saying so
-    assert planned(service.resolve(CVE, OPERATOR, [fixed.id])) == {
-        fixed.id: (ResolveAction.NONE, ResolveReason.UP_TO_DATE)
+    assert planned(service.investigate(CVE, OPERATOR, [fixed.id])) == {
+        fixed.id: (InvestigateAction.NONE, InvestigateReason.UP_TO_DATE)
     }
 
 
@@ -280,12 +285,14 @@ def test_a_gap_no_order_closes_is_planned_with_its_reason(engine: Engine, tmp_pa
     ingest(engine, tool, objects, unlocked_ref, OTHER_NPM, tmp_path / "a", locked=False)
     ingest(engine, tool, objects, maven_ref, OTHER_NPM, tmp_path / "b", locked=True)
 
-    plan = filled(engine, tool, objects).resolve(CVE, OPERATOR)
+    plan = filled(engine, tool, objects).investigate(CVE, OPERATOR)
     assert plan.batch is None
-    assert planned(plan) == {unlocked.id: (ResolveAction.NONE, ResolveReason.REPOSITORY_GAP)}
-    plan = filled(engine, tool, objects, LIB).resolve(LIB.identifier, OPERATOR)
+    assert planned(plan) == {
+        unlocked.id: (InvestigateAction.NONE, InvestigateReason.REPOSITORY_GAP)
+    }
+    plan = filled(engine, tool, objects, LIB).investigate(LIB.identifier, OPERATOR)
     assert plan.batch is None
-    assert planned(plan)[maven.id] == (ResolveAction.NONE, ResolveReason.TOOL_GAP)
+    assert planned(plan)[maven.id] == (InvestigateAction.NONE, InvestigateReason.TOOL_GAP)
 
 
 def test_a_scan_due_repository_this_answer_doesnt_need_is_never_scanned(engine: Engine) -> None:
@@ -318,7 +325,7 @@ def test_a_scan_due_repository_this_answer_doesnt_need_is_never_scanned(engine: 
     # an older probe's scan is due fleet-wide, but it judges this advisory: no plan (V4)
     assert service.manifest_scan_due([ref]) == {head}
     assert service.impact(CVE).complete is True
-    assert service.resolve(CVE, OPERATOR) == ResolvePlan(batch=None)
+    assert service.investigate(CVE, OPERATOR) == InvestigationPlan(batch=None)
 
 
 def test_work_already_open_anywhere_is_not_queued_again_and_starts_no_batch(
@@ -332,7 +339,7 @@ def test_work_already_open_anywhere_is_not_queued_again_and_starts_no_batch(
             seed.run_order(repository_id=repo.id, asset=asset, state="queued")
         uow.commit()
     service = filled(engine, tool, objects)
-    plan = service.resolve(CVE, OPERATOR)
+    plan = service.investigate(CVE, OPERATOR)
     assert planned(plan) == {repo.id: SCAN}
     assert plan.batch is None
 
@@ -363,7 +370,7 @@ def test_a_preflight_denied_repository_is_skipped_not_fatal(engine: Engine) -> N
         default_ref(uow, seed, repository=mine)
         default_ref(uow, seed, repository=theirs)
 
-    plan = denying(engine, objects, theirs.id).resolve(CVE, OPERATOR)
+    plan = denying(engine, objects, theirs.id).investigate(CVE, OPERATOR)
     assert plan.batch is not None and plan.batch.id is not None
     assert sorted(batch_orders(engine, plan.batch.id)) == [
         ("manifest_sbom", mine.id, "planned"),
@@ -380,7 +387,7 @@ def test_a_caller_denied_everywhere_gets_no_batch_and_leaves_none(engine: Engine
         default_ref(uow, seed, repository=repo)
 
     service = denying(engine, objects, repo.id)
-    assert service.resolve(CVE, OPERATOR).batch is None
+    assert service.investigate(CVE, OPERATOR).batch is None
     assert no_batch(engine, service.impact(CVE).advisory_id)
 
 
@@ -397,8 +404,10 @@ def test_a_denied_repository_never_appears_in_the_plan(engine: Engine, tmp_path:
 
     service = denying(engine, objects, theirs.id, unlocked.id)
     # a repository the caller may not ask about is absent, whatever its action
-    assert planned(service.resolve(CVE, OPERATOR)) == {mine.id: SCAN}
-    assert service.resolve(CVE, OPERATOR, [theirs.id, unlocked.id]) == ResolvePlan(batch=None)
+    assert planned(service.investigate(CVE, OPERATOR)) == {mine.id: SCAN}
+    assert service.investigate(CVE, OPERATOR, [theirs.id, unlocked.id]) == InvestigationPlan(
+        batch=None
+    )
 
 
 def finish(service: ExposureService, engine: Engine, batch_id: UUID, asset: str) -> None:
@@ -416,14 +425,15 @@ def finish(service: ExposureService, engine: Engine, batch_id: UUID, asset: str)
 
 def chained(engine: Engine, objects: InMemoryObjectStore, tool: Tool) -> ExposureService:
     service = filled(engine, tool, objects)
-    service._require_ops().on_complete(IMPACT_RESOLVE, service.chain)
+    service._require_ops().on_complete(IMPACT_INVESTIGATE, service.chain)
     return service
 
 
-def scanned_by_resolve(
+def scanned_by_investigate(
     engine: Engine, tmp_path: Path, sbom: bytes, *, hooked: bool = True
 ) -> tuple[ExposureService, UUID, UUID, UUID]:
-    """A resolve's scan of one repository, finished with `sbom`: (service, batch, repo, head)."""
+    """An investigation's scan of one repository, finished with `sbom`: (service, batch,
+    repo, head)."""
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
@@ -431,7 +441,7 @@ def scanned_by_resolve(
         uow.commit()
         head = default_ref(uow, seed, repository=repo)
     service = chained(engine, objects, tool) if hooked else filled(engine, tool, objects)
-    batch = service.resolve(CVE, OPERATOR).batch
+    batch = service.investigate(CVE, OPERATOR).batch
     assert batch is not None and batch.id is not None and repo.id is not None
     ingest(engine, tool, objects, head, sbom, tmp_path / "a", locked=True)  # the scan's work
     finish(service, engine, batch.id, "manifest_sbom")
@@ -441,7 +451,7 @@ def scanned_by_resolve(
 def test_a_finished_scan_holding_a_named_package_queues_the_analysis_into_its_batch(
     engine: Engine, tmp_path: Path
 ) -> None:
-    _, batch_id, repo_id, _ = scanned_by_resolve(engine, tmp_path, AFFECTED)
+    _, batch_id, repo_id, _ = scanned_by_investigate(engine, tmp_path, AFFECTED)
     assert ("impact_evidence", repo_id, "planned") in batch_orders(engine, batch_id)
     with SqlTraustUnitOfWork(engine) as uow:
         orders = uow.run_orders.list_for_batch(batch_id)
@@ -453,7 +463,7 @@ def test_a_fixed_version_still_chains_but_its_analysis_finds_nothing_due(
     engine: Engine, tmp_path: Path
 ) -> None:
     # the hook reads only what core keeps (no ranges): the evidence asset's gate decides
-    service, batch_id, repo_id, head = scanned_by_resolve(engine, tmp_path, FIXED)
+    service, batch_id, repo_id, head = scanned_by_investigate(engine, tmp_path, FIXED)
     assert ("impact_evidence", repo_id, "planned") in batch_orders(engine, batch_id)
     assert service.evidence_due(head) == ()
 
@@ -462,7 +472,7 @@ def test_a_fixed_version_still_chains_but_its_analysis_finds_nothing_due(
 def test_a_finished_scan_queues_nothing_without_the_hook_or_a_named_package(
     engine: Engine, tmp_path: Path, hooked: bool, sbom: bytes
 ) -> None:
-    _, batch_id, _, _ = scanned_by_resolve(engine, tmp_path, sbom, hooked=hooked)
+    _, batch_id, _, _ = scanned_by_investigate(engine, tmp_path, sbom, hooked=hooked)
     assert [a for a, _, _ in batch_orders(engine, batch_id)] == ["repo_state", "manifest_sbom"]
 
 
@@ -480,7 +490,7 @@ def test_the_answer_shows_each_repositorys_open_work_whoever_queued_it(engine: E
         seed.run_order(repository_id=idle.id, asset="triage", state="queued")  # not this answer's
         uow.commit()
     service = filled(engine, tool, objects)
-    service.resolve(CVE, OPERATOR, [asked.id])
+    service.investigate(CVE, OPERATOR, [asked.id])
 
     groups = {g.repository_id: g for g in service.impact(CVE).repositories}
     assert sorted((p.asset, p.state) for p in groups[asked.id].pending) == [
@@ -495,7 +505,7 @@ def test_the_answer_shows_each_repositorys_open_work_whoever_queued_it(engine: E
     assert all(g.pending == () for g in exposure(engine, tool, objects).impact(CVE).repositories)
 
 
-def test_the_answer_counts_the_resolves_people_asked_for(engine: Engine) -> None:
+def test_the_answer_counts_the_investigations_people_asked_for(engine: Engine) -> None:
     tool, objects = Tool(), InMemoryObjectStore()
     with SqlTraustUnitOfWork(engine) as uow:
         seed = Seed(uow)
@@ -503,22 +513,24 @@ def test_the_answer_counts_the_resolves_people_asked_for(engine: Engine) -> None
         uow.commit()
         default_ref(uow, seed, repository=repo)
     service = filled(engine, tool, objects)
-    assert service.impact(CVE).manual_resolves == 0
+    assert service.impact(CVE).manual_investigations == 0
 
-    first = service.resolve(CVE, OPERATOR).batch
+    first = service.investigate(CVE, OPERATOR).batch
     assert first is not None and first.id is not None
-    service.resolve(CVE, OPERATOR)  # joins the running batch: no new record, not counted
-    assert service.impact(CVE).manual_resolves == 1
+    service.investigate(CVE, OPERATOR)  # joins the running batch: no new record, not counted
+    assert service.impact(CVE).manual_investigations == 1
     with SqlTraustUnitOfWork(engine) as uow:
         for order in uow.run_orders.list_for_batch(first.id):
             uow.run_orders.update(order.model_copy(update={"state": OrderState.SUCCEEDED}))
-        # a machine's resolve batch is automation, not a person's ask
+        # a machine's investigate batch is automation, not a person's ask
         seed = Seed(uow)
-        machine = seed.run_batch(kind=IMPACT_RESOLVE, period=f"{first.period.rpartition('/')[0]}/9")
+        machine = seed.run_batch(
+            kind=IMPACT_INVESTIGATE, period=f"{first.period.rpartition('/')[0]}/9"
+        )
         seed.run_order(run_batch_id=machine.id, requested_by="machine:bot", state="succeeded")
         uow.commit()
-    service.resolve(CVE, OPERATOR)
-    assert service.impact(CVE).manual_resolves == 2
-    assert exposure(engine, tool, objects).impact(CVE).manual_resolves is None  # no ops door
+    service.investigate(CVE, OPERATOR)
+    assert service.impact(CVE).manual_investigations == 2
+    assert exposure(engine, tool, objects).impact(CVE).manual_investigations is None  # no ops door
     # fleet-wide, so never told to a scoped caller
-    assert service.impact(CVE, repository_ids=[repo.id]).manual_resolves is None
+    assert service.impact(CVE, repository_ids=[repo.id]).manual_investigations is None

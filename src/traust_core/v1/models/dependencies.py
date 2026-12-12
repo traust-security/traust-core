@@ -1060,8 +1060,8 @@ class ImpactAnswer(Model):
     analyzers: tuple[AnalyzerStatus, ...] = ()  # the tools claiming the advisory's ecosystems
     complete: bool = True
     fixable: int = 0
-    # Resolve batches people started for this advisory: what automation still misses
-    manual_resolves: int | None = None
+    # Investigation batches people started for this advisory: what automation still misses
+    manual_investigations: int | None = None
     # the oldest time a tracked line's head was last confirmed (named at import or observation)
     as_of: datetime | None = None
     repositories: tuple[RepositoryImpactGroup, ...] = ()

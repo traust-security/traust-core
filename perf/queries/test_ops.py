@@ -9,7 +9,7 @@ import pytest
 import sqlalchemy as sa
 
 from perf.harness import Explained, Profile
-from perf.seed import RESOLVE_SERIES, RUN_ORDERS, TYPICAL_REPOSITORY
+from perf.seed import INVESTIGATE_SERIES, RUN_ORDERS, TYPICAL_REPOSITORY
 from traust_core.v1.models.common import TimeWindow
 from traust_core.v1.models.operations import (
     FEED_ORDER_STATES,
@@ -98,8 +98,10 @@ def test_a_repositorys_open_orders_by_index(explained: Profile) -> None:
 
 
 def test_a_batch_series_is_a_bounded_read_of_the_small_batch_table(explained: Profile) -> None:
-    # one row per tranche or resolve: at the seeded size the planner scans run_batch
-    (listed,) = explained(lambda uow: uow.run_batches.list_series("impact_resolve", RESOLVE_SERIES))
+    # one row per tranche or investigation: at the seeded size the planner scans run_batch
+    (listed,) = explained(
+        lambda uow: uow.run_batches.list_series("impact_investigate", INVESTIGATE_SERIES)
+    )
     assert listed.execution_ms < 5, listed.plan
 
 
@@ -125,7 +127,7 @@ def test_a_series_first_requesters_read_each_batchs_first_order_by_index(
     explained: Profile,
 ) -> None:
     (read,) = explained(
-        lambda uow: uow.run_batches.first_requesters("impact_resolve", RESOLVE_SERIES)
+        lambda uow: uow.run_batches.first_requesters("impact_investigate", INVESTIGATE_SERIES)
     )
     assert read.uses_index("idx_ops_run_order_batch"), read.plan
     assert not [scan for scan in read.seq_scans() if "run_order" in scan], read.plan

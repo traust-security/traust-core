@@ -100,7 +100,7 @@ from traust_core.v1.models.below_range import GapReason
 from traust_core.v1.models.cloud_config import CHECKOV
 from traust_core.v1.models.compliance import DocsTarget
 from traust_core.v1.models.insight import SlaPolicy, ViewName
-from traust_core.v1.models.operations import Invoice, Requirement
+from traust_core.v1.models.operations import IMPACT_INVESTIGATE, Invoice, Requirement
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.clock import Clock, SystemClock
@@ -187,7 +187,6 @@ from traust_core.v1.services.component_target import ComponentTargetResolver
 from traust_core.v1.services.dashboards import DashboardService
 from traust_core.v1.services.detection_quality import DetectionQualityService
 from traust_core.v1.services.exposure import (
-    IMPACT_RESOLVE,
     AdvisoryCvssCache,
     AdvisoryCvssReader,
     ExposureService,
@@ -1211,7 +1210,7 @@ class Context:
             checkout=self.checkouts,
             ops=ops,
         )
-        ops.on_complete(IMPACT_RESOLVE, exposure.chain)
+        ops.on_complete(IMPACT_INVESTIGATE, exposure.chain)
         sync = PortfolioSync(portfolio, sources, clock=self.clock, hosts=hosts)
         catalog = ProviderCatalog(
             self.tools,

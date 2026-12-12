@@ -116,25 +116,25 @@ def test_orders_by_batch_and_by_repository_state(seed: Seed) -> None:
 
 
 def test_a_series_batches_highest_number_first(seed: Seed) -> None:
-    tenth = seed.run_batch(kind="impact_resolve", period="a_1/10")
-    second = seed.run_batch(kind="impact_resolve", period="a_1/2")
-    seed.run_batch(kind="impact_resolve", period="a_1")
-    seed.run_batch(kind="impact_resolve", period="ab1/1")  # `_` is no wildcard
+    tenth = seed.run_batch(kind="impact_investigate", period="a_1/10")
+    second = seed.run_batch(kind="impact_investigate", period="a_1/2")
+    seed.run_batch(kind="impact_investigate", period="a_1")
+    seed.run_batch(kind="impact_investigate", period="ab1/1")  # `_` is no wildcard
     seed.run_batch(kind="drain_tranche", period="a_1/3")
-    assert seed.uow.run_batches.list_series("impact_resolve", "a_1") == [tenth, second]
+    assert seed.uow.run_batches.list_series("impact_investigate", "a_1") == [tenth, second]
 
 
 def test_a_series_first_requesters_name_each_batchs_first_order(seed: Seed) -> None:
-    asked = seed.run_batch(kind="impact_resolve", period="a/1")
+    asked = seed.run_batch(kind="impact_investigate", period="a/1")
     seed.run_order(run_batch_id=asked.id, requested_by="human:a")
     apart()
     seed.run_order(run_batch_id=asked.id, requested_by="machine:later")
-    automated = seed.run_batch(kind="impact_resolve", period="a/2")
+    automated = seed.run_batch(kind="impact_investigate", period="a/2")
     seed.run_order(run_batch_id=automated.id, requested_by="machine:bot")
-    seed.run_batch(kind="impact_resolve", period="a/3")  # no order yet: names no one
+    seed.run_batch(kind="impact_investigate", period="a/3")  # no order yet: names no one
     other = seed.run_batch(kind="drain_tranche", period="a/4")
     seed.run_order(run_batch_id=other.id, requested_by="human:b")
-    found = seed.uow.run_batches.first_requesters("impact_resolve", "a")
+    found = seed.uow.run_batches.first_requesters("impact_investigate", "a")
     assert sorted(found) == ["human:a", "machine:bot"]
 
 

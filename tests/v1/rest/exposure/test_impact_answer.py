@@ -1,4 +1,5 @@
-"""The impact answer and its resolve door over REST: the HTTP answer is the in-process answer."""
+"""The impact answer and its investigate door over REST: the HTTP answer is the in-process
+answer."""
 
 from __future__ import annotations
 
@@ -96,10 +97,10 @@ def test_impact_by_recorded_id_unknown_and_malformed(context: Context, client: T
     assert client.get(f"/v1/advisories/{CVE}/impact").status_code == 401
 
 
-def test_the_resolve_door_queues_one_batch(context: Context, client: TestClient) -> None:
+def test_the_investigate_door_queues_one_batch(context: Context, client: TestClient) -> None:
     context.advisories = Lookup(LODASH)  # type: ignore[assignment]
     seeded(context, with_sbom=False, count=2)
-    url = f"/v1/advisories/{CVE}/impact/resolve"
+    url = f"/v1/advisories/{CVE}/impact/investigate"
 
     resolved = client.post(url, json={}, headers=bearer(context))
     assert resolved.status_code == 200
@@ -120,7 +121,7 @@ def test_the_resolve_door_queues_one_batch(context: Context, client: TestClient)
     assert client.post(url, json={}).status_code == 401
 
 
-def test_the_resolve_door_returns_no_batch_with_nothing_to_resolve(
+def test_the_investigate_door_returns_no_batch_with_nothing_to_investigate(
     context: Context, client: TestClient
 ) -> None:
     context.advisories = Lookup(LODASH)  # type: ignore[assignment]
@@ -129,14 +130,14 @@ def test_the_resolve_door_returns_no_batch_with_nothing_to_resolve(
         repository_id = uow.repository_refs.get(ref_id).repository_id
 
     resolved = client.post(
-        f"/v1/advisories/{CVE}/impact/resolve",
+        f"/v1/advisories/{CVE}/impact/investigate",
         json={"repository_ids": [str(repository_id)]},
         headers=bearer(context),
     )
     assert resolved.status_code == 200
     assert resolved.json()["batch"] is None
-    # no body: the advisory-wide resolve, with nothing an order closes
-    unscoped = client.post(f"/v1/advisories/{CVE}/impact/resolve", headers=bearer(context))
+    # no body: the advisory-wide investigate, with nothing an order closes
+    unscoped = client.post(f"/v1/advisories/{CVE}/impact/investigate", headers=bearer(context))
     assert unscoped.status_code == 200
     assert unscoped.json() == {
         "batch": None,
