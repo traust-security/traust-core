@@ -47,6 +47,7 @@ from traust_core.v1.models.vocabulary import (
     DependencyEvidenceLevel,
     Ecosystem,
     ImpactBinaryStringScan,
+    ImpactClassification,
     ImpactGovulncheck,
     ImpactManifestScan,
     ImpactTier,
@@ -841,6 +842,27 @@ def test_a_tier_that_cant_run_says_so_and_decides_nothing(engine: Engine, tmp_pa
     assert tier.seen == []
     assert prepared.evidence.notes == "govulncheck skipped: not on PATH"
     assert (prepared.evidence.evidence_level, prepared.tiers) == ("none", ("L1",))
+    assert prepared.document("1").repos[0].classification == "inconclusive"
+
+
+def test_a_tool_killed_at_the_memory_cap_records_a_gap_never_a_safe_verdict(
+    engine: Engine, tmp_path: Path
+) -> None:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    capped = Analyzer(ImpactEvidence(notes="govulncheck stopped at the memory cap (3 GiB)"))
+    exposure = analyzing(engine, capped)
+    exposure.ingest_sbom(SAMPLE, app.id)
+    [prepared] = exposure.prepare(advisory_id(exposure), app.id, tmp_path)
+    assert capped.seen == [tmp_path]
+    assert prepared.evidence.notes == "govulncheck stopped at the memory cap (3 GiB)"
+    # a capped tool stated nothing: it contributed no tier and no verdict
+    assert (prepared.evidence.evidence_level, prepared.tiers) == ("none", ("L1",))
+    assert prepared.evidence.classification(Ecosystem.GO) not in (
+        ImpactClassification.NOT_IMPORTED,
+        ImpactClassification.NOT_OBSERVED,
+        ImpactClassification.VERSION_NOT_IN_RANGE,
+    )
     assert prepared.document("1").repos[0].classification == "inconclusive"
 
 

@@ -24,7 +24,7 @@ from traust_core.v1.models.vocabulary import (
 )
 from traust_core.v1.providers.base import Acquisition, Readiness, Result, argv_digest
 from traust_core.v1.providers.clock import Clock
-from traust_core.v1.providers.process import ProcessRunner
+from traust_core.v1.providers.process import ProcessMemoryCap, ProcessRunner
 from traust_core.v1.providers.tools import ToolRequest
 from traust_core.v1.providers.tools.govulncheck import REACH_ORDER, classify, scan_failure
 
@@ -68,7 +68,14 @@ class GovulncheckAnalyzer:
 
     def evidence(self, query: ImpactQuery, request: ToolRequest) -> Result[ImpactEvidence]:
         workspace = request.checkout()
-        run = self._process.run([self.name, "-json", "-C", str(workspace), "./..."], check=False)
+        try:
+            run = self._process.run(
+                [self.name, "-json", "-C", str(workspace), "./..."], check=False
+            )
+        except ProcessMemoryCap as e:
+            # a run the cap killed read nothing: a note naming the cap, never a clean absence
+            note = ImpactEvidence(notes=str(e))
+            return Result(note, Acquisition(provider=self.name, acquired_at=self._clock.now()))
         records = list(govulncheck_records(run.stdout.decode(errors="replace")))
         stderr = run.stderr.decode(errors="replace")
         findings = any("finding" in record for record in records)
