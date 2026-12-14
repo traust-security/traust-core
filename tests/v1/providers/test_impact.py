@@ -153,7 +153,7 @@ def test_reach_is_the_strongest_finding_for_this_advisory_only() -> None:
 
 
 # a real source-mode run always prints its config and SBOM records; findings are optional
-CONFIG_RECORD = b'{"config": {"scanner_name": "govulncheck", "scanner_version": "v1.9.0"}}\n'
+CONFIG_RECORD = b'{"config": {"scanner_name": "govulncheck", "scanner_version": "v1.6.0"}}\n'
 SCAN_WITHOUT_FINDINGS = (
     CONFIG_RECORD + b'{"SBOM": {"go_version": "go1.26.8", "modules": ['
     b'{"path": "example.test/probe"}, {"path": "stdlib", "version": "v1.26.8"}],'

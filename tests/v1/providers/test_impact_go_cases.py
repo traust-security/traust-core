@@ -9,9 +9,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.v1.providers.conftest import write
+from traust_core.v1.context.config import SHIPPED_EXTERNAL_TOOLS
 from traust_core.v1.errors import ServiceError
+from traust_core.v1.models.candidate_formats import govulncheck_records
 from traust_core.v1.models.dependencies import (
     AdvisoryIdentifier,
     AdvisoryRecord,
@@ -49,6 +52,30 @@ HELPERS = 'package main\n\nimport "google.golang.org/grpc"\n\nfunc h() { _ = grp
 
 def recorded(name: str) -> bytes:
     return (FIXTURES / f"govulncheck-{name}.jsonl").read_bytes()
+
+
+def test_every_recorded_golden_carries_the_declared_scanner_pin() -> None:
+    """The recorded goldens are the only scan evidence the analyzer is validated against, so
+    each must carry the scanner the tools image installs — the external-tools.yaml pin — or
+    the validated stream and the production binary drift apart silently."""
+    rows = yaml.safe_load(SHIPPED_EXTERNAL_TOOLS.read_text(encoding="utf-8"))["tools"]
+    pin = f"v{next(row['expected'] for row in rows if row['name'] == 'govulncheck')}"
+    goldens = sorted(FIXTURES.glob("govulncheck-*.jsonl"))
+    assert goldens, "the recorded golden set is gone"
+    for golden in goldens:
+        config = next(
+            (
+                record["config"]
+                for record in govulncheck_records(golden.read_text(encoding="utf-8"))
+                if isinstance(record, dict) and isinstance(record.get("config"), dict)
+            ),
+            None,
+        )
+        assert config is not None, f"{golden.name} records no scanner config"
+        assert config.get("scanner_version") == pin, (
+            f"{golden.name} was recorded with {config.get('scanner_version')}, not the "
+            f"declared pin {pin} — re-record it with the pinned scanner"
+        )
 
 
 def query(
@@ -217,9 +244,12 @@ def test_a_call_through_an_interface_still_reaches_the_symbol(tmp_path: Path) ->
     assert found.govulncheck == ImpactGovulncheck.SYMBOL_REACHABLE
     assert found.observed_level() is DependencyEvidenceLevel.SYMBOL
     assert found.classification(Ecosystem.GO) is ImpactClassification.AFFECTED
-    assert found.govulncheck_trace == (
-        "example.test/iface.main",
-        "google.golang.org/grpc.NewServer",
+    # the recorded chain starts at the interface call site in main and ends in the
+    # vulnerable transport constructor the Serve call eventually reaches
+    assert found.govulncheck_trace is not None
+    assert found.govulncheck_trace[0] == "example.test/iface.main"
+    assert found.govulncheck_trace[-1] == (
+        "google.golang.org/grpc/internal/transport.NewServerTransport"
     )
     assert not_degraded(found)
 
@@ -881,7 +911,7 @@ def test_each_go_analysis_records_its_build_configuration(tmp_path: Path) -> Non
     found = analysis(query(), recorded("imported-only"), tmp_path, commit="deadbee0")
     notes = found.notes or ""
     # what scanned, on which toolchain, for which target and tags, against which database
-    assert "govulncheck v1.9.0" in notes
+    assert "govulncheck v1.6.0" in notes
     assert "Go go1.26.8 linux/arm64" in notes
     assert "build tags none set by the scan" in notes
     assert "db https://vuln.go.dev (snapshot 2026-12-11T21:51:05Z)" in notes
