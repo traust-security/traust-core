@@ -2238,7 +2238,7 @@ class ExposureService:
         urls: Mapping[UUID, str],
     ) -> tuple[RepositoryImpactGroup, ...]:
         """Each repository in the assignment gap carries the product the registry's repo-url
-        tier names for it, to confirm through the re-point door."""
+        tier names for it, as a read-only hint."""
         wanted = {
             g.repository_id: urls[g.repository_id] for g in groups if g.repository_id in unassigned
         }

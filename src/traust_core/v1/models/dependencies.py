@@ -985,21 +985,12 @@ class PendingWork(Model):
     queued_at: datetime | None
 
 
-class SuggestedRelease(Model):
-    """A release the suggested product has recorded, newest first."""
-
-    release_id: UUID
-    version: str
-
-
 class SuggestedProduct(Model):
     """A product the product-definitions registry's repo-url tier names for a repository no
-    recorded release ships: a suggestion to confirm through the re-point door (the caller
-    picks the release), never an assignment."""
+    recorded release ships: a read-only hint on the unmapped row, never an assignment."""
 
     slug: str
     name: str
-    releases: tuple[SuggestedRelease, ...] = ()
 
 
 class RepositoryImpactGroup(Model):

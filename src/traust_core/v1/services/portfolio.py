@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -16,9 +16,7 @@ from traust_core.v1 import contracts
 from traust_core.v1.errors import (
     ConfigError,
     ConflictError,
-    ForbiddenError,
     NotFoundError,
-    PendingAuditTrailError,
     ServiceError,
     ValidationError,
 )
@@ -44,9 +42,8 @@ from traust_core.v1.models.common import (
     every_item,
 )
 from traust_core.v1.models.corpus import CorpusRegistry, CorpusSubject
-from traust_core.v1.models.dependencies import SuggestedProduct, SuggestedRelease
+from traust_core.v1.models.dependencies import SuggestedProduct
 from traust_core.v1.models.findings import SubjectRef
-from traust_core.v1.models.identity import Principal, Role
 from traust_core.v1.models.inventory import (
     DEFAULT_FORGE_HOSTS,
     CensusRef,
@@ -1726,72 +1723,6 @@ class PortfolioService:
             uow.commit()
             return component
 
-    # NEED(component-audit): the audit row for an admin's re-point lands with the append-only
-    # change table (traust-contracts#226); until that commit flips this flag, set_component
-    # refuses every change rather than write one nothing records.
-    component_changes_audited: ClassVar[bool] = False
-
-    def set_component(
-        self,
-        release_id: UUID,
-        repository_id: UUID,
-        branch: RefName,
-        sha: GitSha,
-        principal: Principal,
-    ) -> Component:
-        """An admin points a release's component of this repository at one commit of `branch`
-        (added when the release ships none of it): the release keeps its id and its other
-        components, the ones of this repository it replaces. Core keeps no ancestry, so the
-        named commit must be one the line has on record — a sha no recorded head of `branch`
-        carried is refused, never trusted."""
-        if not principal.has_role(Role.ADMIN):
-            raise ForbiddenError(f"{principal.ref}: re-pointing a release component is an admin's")
-        require_uuid(release_id, "component.release_id")
-        require_uuid(repository_id, "component.repository_id")
-        with self._uow as uow:
-            release = uow.releases.get(release_id)
-            repository = uow.repositories.get(repository_id)
-            line = [
-                r
-                for r in uow.repository_refs.list_for(repository_id)
-                if r.name == branch and r.kind == RefKind.BRANCH
-            ]
-            if not line:
-                raise ValidationError(
-                    f"release {release.version}: repository {repository.url} keeps no branch "
-                    f"named {branch}"
-                )
-            if not any(r.sha == sha.value for r in line):
-                raise ValidationError(
-                    f"release {release.version}: {sha.value[:7]} is not a recorded commit of "
-                    f"repository {repository.url}'s branch {branch}"
-                )
-            if not self.component_changes_audited:
-                raise PendingAuditTrailError(
-                    f"release {release.version}: component changes to "
-                    f"{repository.url}'s branch {branch} are refused until they are recorded "
-                    "in the append-only audit trail"
-                )
-            ref = uow.repository_refs.get_or_add(
-                RepositoryRef(
-                    repository_id=repository_id, name=branch, kind=RefKind.BRANCH, sha=sha.value
-                )
-            )
-            assert ref.id is not None
-            recorded = uow.components.list_for_release(release_id)
-            ref_ids = {c.repository_ref_id for c in recorded}
-            owners = {r.id: r for r in uow.repository_refs.list_by_ids(ref_ids)}
-            replacing = [
-                c for c in recorded if owners[c.repository_ref_id].repository_id == repository_id
-            ]
-            for component in replacing:
-                uow.components.remove(release_id, component.repository_ref_id)
-            component = uow.components.get_or_add(
-                Component(release_id=release_id, repository_ref_id=ref.id)
-            )
-            uow.commit()
-        return component
-
     def release_changes(self, release_id: UUID, previous_id: UUID | None = None) -> ReleaseChange:
         """A release against an earlier one of the same product (by default the highest version
         recorded before it): its version bump and the commits each ships that the other doesn't."""
@@ -1901,8 +1832,8 @@ class PortfolioService:
         self, urls: Mapping[UUID, str]
     ) -> Mapping[UUID, tuple[SuggestedProduct, ...]]:
         """What the registry's repo-url tier names for each repository URL: the products an
-        unmapped row carries as a suggestion to confirm through the re-point door, never an
-        assignment. The advisory slug tier and the recorded product map never answer here."""
+        unmapped row carries as a read-only hint, never an assignment. The advisory slug tier
+        and the recorded product map never answer here."""
         if self._product_definitions is None or not urls:
             return {}
         snapshot = self._product_definitions.read()
@@ -1910,40 +1841,19 @@ class PortfolioService:
             return {}
         definitions = ProductDefinitions(snapshot.document, self._clock.now().date())
         found: dict[UUID, tuple[SuggestedProduct, ...]] = {}
-        releases_by_slug: dict[str, tuple[SuggestedRelease, ...]] = {}
         for repository_id, url in urls.items():
             if (match := definitions.repo_url(url)) is None:
                 continue
-            for pid in match.ps_products:
-                if pid not in releases_by_slug:  # setdefault would re-query per repository
-                    releases_by_slug[pid] = self._recorded_releases(pid)
             found[repository_id] = tuple(
                 sorted(
                     (
-                        SuggestedProduct(
-                            slug=pid,
-                            name=definitions.product_name(pid),
-                            releases=releases_by_slug[pid],
-                        )
+                        SuggestedProduct(slug=pid, name=definitions.product_name(pid))
                         for pid in match.ps_products
                     ),
                     key=lambda s: s.slug,
                 )
             )
         return found
-
-    def _recorded_releases(self, slug: str) -> tuple[SuggestedRelease, ...]:
-        """The product's imported releases, newest first; a slug no product records has none."""
-        with self._uow as uow:
-            product = uow.products.find_by_slug(slug)
-            if product is None or product.id is None:
-                return ()
-            releases = sorted(
-                uow.releases.list_for_product(product.id),
-                key=lambda r: (release_key(r.version), r.id),
-                reverse=True,
-            )
-        return tuple(SuggestedRelease(release_id=r.id, version=r.version) for r in releases)
 
     def get_repository(self, repository_id: UUID) -> Repository:
         return self.inventory.get_repository(repository_id)
