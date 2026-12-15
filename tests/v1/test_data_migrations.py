@@ -443,6 +443,16 @@ def test_a_replica_only_advisory_guard_never_proves_0012(tmp_path: Path) -> None
             data_migrations.plan_channel(engine)
 
 
+def _without_0014(conn: sa.Connection, sqlite: bool) -> None:
+    """A store back to its shape before 0014 (the advisory subject), so the prefix walk
+    reports the 0012/0013 partial carriage these tests construct, not 0014."""
+    if sqlite:
+        conn.exec_driver_sql("DROP INDEX idx_assessment_advisory")
+        conn.exec_driver_sql("ALTER TABLE assessment DROP COLUMN advisory_id")
+    else:
+        conn.exec_driver_sql("ALTER TABLE traust.assessment DROP COLUMN advisory_id")
+
+
 @pytest.mark.parametrize("backend", SQL_BACKENDS)
 def test_a_store_carrying_0013s_columns_without_one_of_its_guards_is_refused(
     backend: str, tmp_path: Path
@@ -453,6 +463,7 @@ def test_a_store_carrying_0013s_columns_without_one_of_its_guards_is_refused(
 
     with contract_db(backend, tmp_path) as engine:
         with engine.begin() as conn:
+            _without_0014(conn, engine.dialect.name == "sqlite")
             if engine.dialect.name == "sqlite":
                 conn.exec_driver_sql("DROP TRIGGER decision_reject_nonpositive_rowid")
             else:
@@ -472,6 +483,7 @@ def test_a_store_whose_decision_update_guard_is_older_than_0013_is_refused(
 
     with contract_db(backend, tmp_path) as engine:
         with engine.begin() as conn:
+            _without_0014(conn, engine.dialect.name == "sqlite")
             if engine.dialect.name == "sqlite":
                 conn.exec_driver_sql("DROP TRIGGER decision_reject_update")
                 conn.exec_driver_sql(
@@ -534,6 +546,7 @@ def test_a_store_without_one_of_0013s_move_columns_is_refused(
     with contract_db(backend, tmp_path) as engine:
         table = "decision" if engine.dialect.name == "sqlite" else "traust.decision"
         with engine.begin() as conn:
+            _without_0014(conn, engine.dialect.name == "sqlite")
             conn.exec_driver_sql(f"ALTER TABLE {table} RENAME COLUMN {column} TO renamed")
         with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
             data_migrations.plan_channel(engine)
@@ -591,6 +604,7 @@ def test_a_sqlite_store_with_part_of_0012_and_no_0013_replays_it(tmp_path: Path)
     assert [u.name for u in plan.remainder] == [
         "0012_advisory_append_only",
         "0013_decision_rebaseline_move",
+        "0014_assessment_advisory",
     ]
 
 
@@ -601,6 +615,7 @@ def test_a_sqlite_store_without_0013s_reused_id_guard_is_refused(tmp_path: Path)
 
     with contract_db("sqlite", tmp_path) as engine:
         with engine.begin() as conn:
+            _without_0014(conn, engine.dialect.name == "sqlite")
             conn.exec_driver_sql("DROP TRIGGER decision_reject_reused_id")
         with pytest.raises(StoreRefused, match="carries part of 0013_decision_rebaseline_move"):
             data_migrations.plan_channel(engine)

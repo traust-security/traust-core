@@ -307,9 +307,21 @@ def lift_append_only_guards(connection: sa.Connection, *tables: str) -> None:
             connection.exec_driver_sql(f"ALTER TABLE traust.{table} DISABLE TRIGGER USER")
 
 
+def drop_since_assessment_advisory(connection: sa.Connection) -> None:
+    """A SQLite store back to its shape before contracts 0014 (the advisory subject): the
+    index first (SQLite refuses to drop an indexed column), then the column."""
+    for statement in (
+        "DROP INDEX idx_assessment_advisory",
+        "ALTER TABLE assessment DROP COLUMN advisory_id",
+    ):
+        connection.exec_driver_sql(statement)
+
+
 def drop_since_rebaseline_move(connection: sa.Connection) -> None:
-    """A SQLite store back to its shape before contracts 0013 (the rebaseline move): its
-    decision guards, the move columns, and 0007's guard comes back."""
+    """A SQLite store back to its shape before contracts 0013 (the rebaseline move): 0014's
+    advisory subject goes first, then its decision guards, the move columns, and 0007's
+    guard comes back."""
+    drop_since_assessment_advisory(connection)
     for statement in (
         "DROP TRIGGER decision_reject_reused_id",
         "DROP TRIGGER decision_reject_replace",

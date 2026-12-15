@@ -325,6 +325,9 @@ class Assessment(AppendOnly):
     assessor_version: str
     occurred_at: datetime
     target_purl: str | None = None
+    # the advisory an impact assessment examined; null for every other kind (the store's
+    # gate enforces it) and for every row recorded before the column existed
+    advisory_id: UUID | None = None
 
 
 class CensusAssessment(NamedTuple):

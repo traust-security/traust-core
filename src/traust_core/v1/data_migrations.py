@@ -556,6 +556,7 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
             ),
         ),
     ),
+    ("0014_assessment_advisory", _column("assessment", "advisory_id")),
 )
 
 
