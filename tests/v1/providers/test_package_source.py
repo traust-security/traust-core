@@ -741,6 +741,35 @@ def test_a_go_work_local_path_replace_holds_nothing(tmp_path: Path) -> None:
     assert go_replaced_pins(tmp_path) == []
 
 
+def test_an_uppercase_module_path_holds_its_declared_pin(tmp_path: Path) -> None:
+    """go_escape exists because the module proxy case-encodes module paths: uppercase is
+    legal (github.com/BurntSushi/toml, github.com/Azure/*). A grammar that drops it from
+    both sides of the join reopens the false safe 6.1 kills; the version grammar admits
+    A-Z the same way (the replacement's RC2 version)."""
+    (tmp_path / "go.mod").write_text(
+        "module x\n\nrequire github.com/BurntSushi/toml v1.2.3\n\n"
+        "replace github.com/BurntSushi/toml => github.com/example/forked-toml v1.2.3-RC2\n"
+    )
+    assert go_replaced_pins(tmp_path) == [
+        ("github.com/BurntSushi/toml", "v1.2.3", "github.com/example/forked-toml v1.2.3-RC2", True)
+    ]
+
+
+@pytest.mark.parametrize(("length", "held"), [(511, True), (512, True), (513, False)])
+def test_a_long_module_path_holds_to_the_path_cap(length: int, held: bool, tmp_path: Path) -> None:
+    """The path cap is 512 (versions stay shorter): a legal long path holds, one past it
+    drops — never silently on only one side of the join."""
+    module = "example.com/" + "a" * (length - len("example.com/"))
+    (tmp_path / "go.mod").write_text(
+        f"module x\n\nrequire {module} v1.2.3\n\n"
+        f"replace {module} => github.com/example/fork v1.2.3\n"
+    )
+    pins = go_replaced_pins(tmp_path)
+    assert bool(pins) is held
+    if held:
+        assert pins == [(module, "v1.2.3", "github.com/example/fork v1.2.3", True)]
+
+
 def test_an_oversized_go_mod_holds_nothing(tmp_path: Path) -> None:
     """A manifest past the tree cap is unbounded work a capped worker refuses to hold:
     nothing is read from it, never a partial parse."""

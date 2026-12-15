@@ -438,17 +438,19 @@ _GO_BLOCK_CLOSE = re.compile(r"[ \t]*\)[ \t]*")
 _GO_REPLACE_DIRECTIVE = re.compile(r"(?m)^[ \t]*replace\s*(\([^)]*\)|[^\n(]+)")
 # Go's own grammars: a token outside them is not something the toolchain read, so it drops
 # symmetrically on both sides of the requires/replaces join — an invisible byte can't key
-# one side and not the other, hiding a declared pin
-_GO_MODULE_PATH = re.compile(r"[a-z0-9]([a-z0-9._~/-]*[a-z0-9_~-])?")
+# one side and not the other, hiding a declared pin. Case is legal in a module path (the
+# proxy case-encodes it; github.com/BurntSushi/toml), so the path grammar admits A-Z
+_GO_MODULE_PATH = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._~/-]*[A-Za-z0-9_~-])?")
 _GO_VERSION = re.compile(r"[A-Za-z0-9.+-]+")
-_MAX_TOKEN = 256
+_MAX_PATH = 512
+_MAX_VERSION = 256
 GO_MANIFEST_MAX_BYTES = MAX_FILE_BYTES
 
 
-def _go_token(token: str, grammar: re.Pattern[str]) -> str | None:
+def _go_token(token: str, grammar: re.Pattern[str], max_len: int) -> str | None:
     """A manifest token as Go's grammar writes it, or None: a token that fails it never
     reaches a row, a log line or the database."""
-    return token if grammar.fullmatch(token) and len(token) <= _MAX_TOKEN else None
+    return token if grammar.fullmatch(token) and len(token) <= max_len else None
 
 
 def _go_manifest_text(path: Path) -> str | None:
@@ -459,8 +461,9 @@ def _go_manifest_text(path: Path) -> str | None:
     try:
         if path.is_symlink():
             return None
-        # O_NONBLOCK so a FIFO can't hold the open either; the fd, not the path, is read
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        # O_NONBLOCK so a FIFO can't hold the open, O_NOFOLLOW so a symlink swapped in after
+        # the check can't be followed; the fd, not the path, is read
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size > GO_MANIFEST_MAX_BYTES:
@@ -506,8 +509,8 @@ def _go_requires(text: str) -> dict[str, tuple[Version, bool]]:
 
 
 def _go_require(requires: dict[str, tuple[Version, bool]], match: re.Match[str], line: str) -> None:
-    module = _go_token(match.group(1), _GO_MODULE_PATH)
-    version = _go_token(match.group(2), _GO_VERSION)
+    module = _go_token(match.group(1), _GO_MODULE_PATH, _MAX_PATH)
+    version = _go_token(match.group(2), _GO_VERSION, _MAX_VERSION)
     if module is not None and version is not None:
         requires[module] = (Version(version), "// indirect" not in line)
 
@@ -520,11 +523,11 @@ def _local_replace_target(target: str) -> bool:
 
 def _go_replacement(parts: list[str]) -> str | None:
     """The replacement as go writes it — a module path, optionally versioned — or None."""
-    if _go_token(parts[0], _GO_MODULE_PATH) is None:
+    if _go_token(parts[0], _GO_MODULE_PATH, _MAX_PATH) is None:
         return None
     if len(parts) == 1:
         return parts[0]
-    if len(parts) == 2 and _go_token(parts[1], _GO_VERSION) is not None:
+    if len(parts) == 2 and _go_token(parts[1], _GO_VERSION, _MAX_VERSION) is not None:
         return f"{parts[0]} {parts[1]}"
     return None
 
@@ -548,7 +551,7 @@ def _go_replaces(text: str) -> dict[str, str]:
             # scanned-set check in _hold_replaced (the scan emits the unreplaced pin)
             if not left or not right or _local_replace_target(right[0]):
                 continue
-            module = _go_token(left[0], _GO_MODULE_PATH)
+            module = _go_token(left[0], _GO_MODULE_PATH, _MAX_PATH)
             target = _go_replacement(right)
             if module is not None and target is not None:
                 out[module] = target

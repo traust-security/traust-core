@@ -896,6 +896,18 @@ X_NET = AdvisoryRecord(
     ),
 )
 
+BURNTSUSHI = AdvisoryRecord(
+    identifier=AdvisoryIdentifier("CVE-2026-0006"),
+    source="osv",
+    affected=(
+        AffectedPackage(
+            ecosystem=Ecosystem.GO,
+            name="github.com/BurntSushi/toml",
+            spans=(AffectedSpan(introduced=Version("0"), fixed=Version("1.3.0")),),
+        ),
+    ),
+)
+
 
 LIB = AdvisoryRecord(
     identifier=AdvisoryIdentifier("CVE-2026-0004"),
@@ -1162,6 +1174,40 @@ def test_a_module_replaced_by_a_fork_reads_on_its_declared_pin(
         Version("v0.29.0"),
         True,
         DependencyVia.DIRECT,
+    )
+
+
+def test_an_uppercase_module_path_reads_on_its_declared_pin(engine: Engine, tmp_path: Path) -> None:
+    """The module proxy case-encodes module paths, so uppercase is legal
+    (github.com/BurntSushi/toml): a grammar that drops it from both sides of the join would
+    read the shipped pin absent — the exact false safe 6.1 kills."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"purl": "pkg:golang/github.com/example/forked-toml@v1.2.3-RC2"}],
+        }
+    ).encode()
+    exposure(engine, tool, objects, BURNTSUSHI).ingest_dependencies(
+        head,
+        go_checkout(
+            tmp_path / "a",
+            "module github.com/example/widget\n\ngo 1.22\n\n"
+            "require github.com/BurntSushi/toml v1.2.3\n\n"
+            "replace github.com/BurntSushi/toml => github.com/example/forked-toml v1.2.3-RC2\n",
+        ),
+    )
+    answer = exposure(engine, tool, objects, BURNTSUSHI).impact(BURNTSUSHI.identifier)
+    [group] = answer.repositories
+    [row] = group.branches
+    assert row.state is ImpactState.LIKELY_AFFECTED
+    [dep] = row.dependencies
+    assert (dep.name, dep.version, dep.vulnerable) == (
+        "github.com/BurntSushi/toml",
+        Version("v1.2.3"),
+        True,
     )
 
 
