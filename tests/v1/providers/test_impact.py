@@ -14,7 +14,11 @@ from traust_core.v1.models.dependencies import (
     AffectedPackage,
     ImpactQuery,
 )
-from traust_core.v1.models.vocabulary import DependencyEvidenceLevel, Ecosystem
+from traust_core.v1.models.vocabulary import (
+    DependencyEvidenceLevel,
+    Ecosystem,
+    ImpactClassification,
+)
 from traust_core.v1.providers.analysis import AnalysisRequest
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.impact import (
@@ -211,29 +215,36 @@ def test_reach_ignores_records_that_are_not_objects() -> None:
 
 def test_a_run_that_printed_its_config_but_did_not_finish_is_no_evidence(tmp_path: Path) -> None:
     # govulncheck prints its config record, then fails to load packages: the config alone
-    # must not read as "no reachable symbols".
+    # must not read as "no reachable symbols" — the note names the failure instead.
     config = b'{"config": {"scanner_name": "govulncheck", "scanner_version": "v1.7.0"}}\n'
     stderr = (
         b"govulncheck: Loading packages failed, possibly due to a mismatch between the Go version"
     )
-    with pytest.raises(ServiceError, match=r"did not finish \(exit 1\).*Loading packages failed"):
-        govulncheck(Runner(config, 1, stderr)).run(AnalysisRequest(query(), tmp_path), ())
+    result = govulncheck(Runner(config, 1, stderr)).run(AnalysisRequest(query(), tmp_path), ())
+    notes = result.evidence.notes or ""
+    assert "did not finish (exit 1)" in notes and "Loading packages failed" in notes
+    assert (result.evidence.govulncheck, result.level, result.decided) == (None, None, False)
 
 
 def test_an_exit_3_run_with_no_output_is_no_evidence(tmp_path: Path) -> None:
-    with pytest.raises(ServiceError, match=r"did not finish \(exit 3\).*boom"):
-        govulncheck(Runner(b"", 3, b"boom")).run(AnalysisRequest(query(), tmp_path), ())
+    result = govulncheck(Runner(b"", 3, b"boom")).run(AnalysisRequest(query(), tmp_path), ())
+    notes = result.evidence.notes or ""
+    assert "did not finish (exit 3)" in notes and "boom" in notes
+    assert (result.evidence.govulncheck, result.decided) == (None, False)
 
 
 def test_an_exit_3_run_with_only_its_config_is_no_evidence(tmp_path: Path) -> None:
     config = b'{"config": {"scanner_name": "govulncheck", "scanner_version": "v1.7.0"}}\n'
-    with pytest.raises(ServiceError, match=r"did not finish \(exit 3\)"):
-        govulncheck(Runner(config, 3, b"stopped")).run(AnalysisRequest(query(), tmp_path), ())
+    result = govulncheck(Runner(config, 3, b"stopped")).run(AnalysisRequest(query(), tmp_path), ())
+    assert "did not finish (exit 3)" in (result.evidence.notes or "")
+    assert result.evidence.govulncheck is None
 
 
-def test_a_failed_run_raises_and_bad_output_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(ServiceError, match=r"did not finish \(exit 1\).*no go\.mod"):
-        govulncheck(Runner(b"", 1, b"no go.mod")).run(AnalysisRequest(query(), tmp_path), ())
+def test_a_failed_run_names_its_gap_and_bad_output_is_rejected(tmp_path: Path) -> None:
+    result = govulncheck(Runner(b"", 1, b"no go.mod")).run(AnalysisRequest(query(), tmp_path), ())
+    notes = result.evidence.notes or ""
+    assert "did not finish (exit 1)" in notes and "no go.mod" in notes
+    assert result.evidence.classification(Ecosystem.GO) == ImpactClassification.INCONCLUSIVE
     with pytest.raises(ValidationError):
         govulncheck(Runner(b"{broken")).run(AnalysisRequest(query(), tmp_path), ())
 

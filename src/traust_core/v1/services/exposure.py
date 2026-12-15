@@ -1188,9 +1188,9 @@ class ExposureService:
             )
             if member not in scope.members:
                 raise ValidationError(f"impact analysis {member}: not in its preparation scope")
-        expected = ImpactEvidence.model_validate(
-            entry.evidence, from_attributes=True
-        ).classification(Ecosystem(ecosystem) if ecosystem else Ecosystem.GO)
+        stated = ImpactEvidence.model_validate(entry.evidence, from_attributes=True)
+        eco = Ecosystem(ecosystem) if ecosystem else Ecosystem.GO
+        expected = stated.classification(eco)
         if classification != expected:
             raise ValidationError(
                 f"impact analysis of {entry.repo}: classification {classification} "
@@ -1222,6 +1222,9 @@ class ExposureService:
                 IMPACT_ASSESSOR,
                 str(doc.metadata.harness_version),
                 provenance.occurred_at,
+                # a run that observed nothing it owed degrades: the retry gate reads it, so a
+                # head the tooling cannot analyse is never re-queued unchanged
+                ASSESSMENT_DEGRADED if _reachability_owed(eco, stated) else ASSESSMENT_COMPLETED,
             )
             canonical = uow.advisories.get(record.advisory_id)
             assert (
@@ -1261,6 +1264,7 @@ class ExposureService:
         assessor: str,
         assessor_version: str,
         occurred_at: datetime,
+        status: str = ASSESSMENT_COMPLETED,
     ) -> tuple[Assessment, Artifact, bool]:
         """`doc` as the artifact of a `kind` assessment on the commit; the same bytes again are
         the assessment already recorded."""
@@ -1273,7 +1277,7 @@ class ExposureService:
             Assessment(
                 repository_ref_id=ref.id,
                 kind=kind,
-                status=ASSESSMENT_COMPLETED,
+                status=status,
                 assessor=assessor,
                 assessor_version=assessor_version,
                 occurred_at=occurred_at,
@@ -2549,7 +2553,7 @@ class ExposureService:
         conflict = statements if {True, False} <= {s.in_range for s in statements} else ()
         disagreeing[0] = conflict
         # the pin's own answer, by the fleet read's rule; D8's gates are added on top of it
-        state, _, evidence = self._pin_outcome(eco, name, pin.version, pin.vulnerable, recorded)
+        state, _, evidence, _ = self._pin_outcome(eco, name, pin.version, pin.vulnerable, recorded)
         found = _pin_record(eco, name, pin.version, recorded)
         if pin.vulnerable is None:
             return finding(
@@ -3083,6 +3087,7 @@ class ExposureService:
                         advisory_id=advisory_id,
                         classification=classification,
                     ),
+                    assessment.status,
                 )
                 by_member = verdicts_at[assessment.repository_ref_id].setdefault(advisory_id, {})
                 member = _verdict_member(row)
@@ -3129,18 +3134,14 @@ class ExposureService:
                     ),
                 ):
                     package = packages[dep.package_id]
-                    state, _, evidence = self._pin_outcome(
+                    state, _, evidence, gap = self._pin_outcome(
                         Ecosystem(package.ecosystem),
                         package.name,
                         dep.version,
                         found[dep.package_id].affects(Version(dep.version)),
                         verdicts_at[ref_id].get(advisory_id, {}),
                     )
-                    if _deepens(
-                        state,
-                        evidence,
-                        ImpactGap.ANALYSIS if state is ImpactState.UNDETERMINED else None,
-                    ):
+                    if _deepens(state, evidence, gap):
                         still_due.append(identifiers[advisory_id])
                         break
             due[ref_id] = tuple(still_due)
@@ -3262,11 +3263,10 @@ class ExposureService:
                 )
                 for (d, _), in_range in zip(held, verdicts, strict=True)
             ]
-            state, reason, evidence = max(outcomes, key=lambda o: _ROW_RANK[o[0]])
+            state, reason, evidence, pin_gap = max(outcomes, key=lambda o: _ROW_RANK[o[0]])
             # a pin the read can't judge (an unusable verdict, an unorderable version) is
-            # decided by reading the code
-            if state is ImpactState.UNDETERMINED:
-                gap = ImpactGap.ANALYSIS
+            # decided by reading the code — or by the tooling itself when its run degraded
+            gap = pin_gap if state is ImpactState.UNDETERMINED else None
             unheld = _unproven(
                 unprotected, {Ecosystem(packages[d.package_id].ecosystem) for d, _ in held}
             )
@@ -3307,33 +3307,51 @@ class ExposureService:
         version: str,
         in_range: bool | None,
         recorded: Mapping[_Member, _Recorded],
-    ) -> tuple[ImpactState, str | None, DependencyEvidenceLevel | None]:
-        """One held pin's answer: an in-range pin takes the verdict recorded for exactly this
-        package and version at this ref (else the manifest's likely_affected ceiling); an
-        unorderable version takes only a reachability verdict recorded for it (the tool read
-        the code, not the version), else it is undetermined; an out-of-range one rests on the
-        manifest."""
+    ) -> tuple[ImpactState, str | None, DependencyEvidenceLevel | None, ImpactGap | None]:
+        """One held pin's answer, and what closes the gap when it can't be judged: an
+        in-range pin takes the verdict recorded for exactly this package and version at
+        this ref (else the manifest's likely_affected ceiling) — a degraded verdict judged
+        nothing, so the ceiling stands and its note names what the run could not observe;
+        an unorderable version takes only a reachability verdict recorded for it (the tool
+        read the code, not the version), else it is undetermined; an out-of-range one rests
+        on the manifest."""
         if in_range is None:
             found = _pin_record(ecosystem, name, version, recorded)
             state = _RECORDED_STATE.get(found.analysis.classification) if found else None
             if found is not None and state is not None:
                 level = _recorded_evidence(found, state)
                 if level is DependencyEvidenceLevel.SYMBOL:
-                    return state, None, level
-            return ImpactState.UNDETERMINED, _UNORDERABLE, None
+                    return state, None, level, None
+            if found is not None and found.status == ASSESSMENT_DEGRADED:
+                # the reachability tier the pin waited on failed: the tooling's gap to close
+                return (
+                    ImpactState.UNDETERMINED,
+                    _degraded_note(found) or _UNORDERABLE,
+                    None,
+                    _gap(found.status),
+                )
+            return ImpactState.UNDETERMINED, _UNORDERABLE, None, ImpactGap.ANALYSIS
         if in_range is False:
-            return ImpactState.VERSION_NOT_IN_RANGE, None, DependencyEvidenceLevel.MANIFEST
+            return ImpactState.VERSION_NOT_IN_RANGE, None, DependencyEvidenceLevel.MANIFEST, None
         found = _pin_record(ecosystem, name, version, recorded)
-        if found is None:
-            return ImpactState.LIKELY_AFFECTED, None, DependencyEvidenceLevel.MANIFEST
+        if found is None or found.status == ASSESSMENT_DEGRADED:
+            # a run that observed nothing never overrides the manifest's ceiling; the note
+            # names the tier the answer rests without
+            return (
+                ImpactState.LIKELY_AFFECTED,
+                _degraded_note(found) if found is not None else None,
+                DependencyEvidenceLevel.MANIFEST,
+                None,
+            )
         state = _RECORDED_STATE.get(found.analysis.classification)
         if state is None:
             return (
                 ImpactState.UNDETERMINED,
                 f"recorded {found.analysis.classification.value}",
                 None,
+                _gap(found.status),
             )
-        return state, None, _recorded_evidence(found, state)
+        return state, None, _recorded_evidence(found, state), None
 
     def _unresolved_in_ecosystems(
         self, refs: Mapping[UUID, RepositoryRef], ecosystems: Sequence[Ecosystem]
@@ -3658,7 +3676,11 @@ class ExposureService:
             )
             rows.append(
                 _Recorded(
-                    (assessment.occurred_at, assessment.id), advisory.identifier, doc, analysis
+                    (assessment.occurred_at, assessment.id),
+                    advisory.identifier,
+                    doc,
+                    analysis,
+                    assessment.status,
                 )
             )
         return rows
@@ -4174,6 +4196,7 @@ class _Recorded:
     identifier: str
     doc: ImpactAnalysisArtifact
     analysis: ImpactAnalysis
+    status: str  # the assessment's: degraded names a run that observed nothing
 
 
 def _provenance(
@@ -4350,6 +4373,33 @@ def _observed(found: _Recorded | None) -> ImpactEvidence | None:
     except (IndexError, AttributeError):
         return None
     return ImpactEvidence.model_validate(evidence, from_attributes=True)
+
+
+def _gap(status: str) -> ImpactGap:
+    """What closes an undetermined pin backed by a recorded analysis: the tooling itself
+    when the run degraded (it failed or never ran, so the same head retried changes nothing),
+    an analysis when a completed one could not conclude. Typed signals only, never the
+    note's text."""
+    return ImpactGap.TOOL if status == ASSESSMENT_DEGRADED else ImpactGap.ANALYSIS
+
+
+def _degraded_note(found: _Recorded) -> str | None:
+    """What a degraded analysis could not observe, as its document states it."""
+    if found.status != ASSESSMENT_DEGRADED:
+        return None
+    observed = _observed(found)
+    return observed.notes if observed is not None else None
+
+
+def _reachability_owed(ecosystem: Ecosystem, evidence: ImpactEvidence) -> bool:
+    """Whether a Go analysis owes a reachability observation it does not state: the pin is
+    in range or its version unorderable — only govulncheck can still decide it — yet no
+    typed observation was recorded, so the tier failed or never ran."""
+    if ecosystem != Ecosystem.GO or evidence.govulncheck is not None:
+        return False
+    if evidence.l1_version_in_range is True:
+        return True
+    return evidence.l1_version_in_range is None and evidence.manifest_version is not None
 
 
 def _recorded_evidence(recorded: _Recorded, state: ImpactState) -> DependencyEvidenceLevel | None:

@@ -135,6 +135,7 @@ def exposure(
     ops: OpsService | None = None,
     findings: bool = False,
     product_definitions: ProductDefinitionsCache | None = None,
+    analyzers: tuple[object, ...] = (),
 ) -> ExposureService:
     uow = SqlTraustUnitOfWork(engine)
     return ExposureService(
@@ -148,6 +149,7 @@ def exposure(
         clock=None,
         ops=ops,
         findings=finding_service(engine) if findings else None,
+        analyzers=analyzers,  # type: ignore[arg-type]
     )
 
 
@@ -908,7 +910,7 @@ LIB = AdvisoryRecord(
 
 
 class Analyzer:
-    """An analysis step claiming Go, ready or not as the test says, reporting nothing."""
+    """An analysis step claiming Go, ready or not as the test says, reporting `found`."""
 
     name = "govulncheck"
     tier = ImpactTier.GOVULNCHECK
@@ -916,14 +918,21 @@ class Analyzer:
     level = DependencyEvidenceLevel.SYMBOL
     cost = 1
 
-    def __init__(self, *, available: bool) -> None:
-        self.available = available
+    def __init__(self, found: ImpactEvidence | None = None, *, available: bool = True) -> None:
+        self.found, self.available = found, available
 
     def ready(self) -> Readiness:
         return Readiness(ready=self.available, detail="" if self.available else "not on PATH")
 
     def run(self, request, symbols: tuple[str, ...]) -> StepResult:
-        return StepResult(ImpactEvidence(), None, decided=False, note="nothing observed")
+        if self.found is None:
+            return StepResult(ImpactEvidence(), None, decided=False, note="nothing observed")
+        return StepResult(
+            self.found,
+            self.found.observed_level(),
+            decided=self.found.govulncheck is not None,
+            note=self.found.notes,
+        )
 
 
 def test_a_gap_names_what_closes_it_and_keeps_its_reason(engine: Engine, tmp_path: Path) -> None:
@@ -1153,6 +1162,135 @@ def test_a_module_replaced_by_a_fork_reads_on_its_declared_pin(
         True,
         DependencyVia.DIRECT,
     )
+
+
+def test_a_degraded_run_names_its_gap_and_never_reads_clean(engine: Engine, tmp_path: Path) -> None:
+    """etcd-io/etcd's govulncheck fails every pass (exit 4): the run used to raise, record
+    nothing and leave the failure undiscoverable from the answer. The degraded analysis now
+    records with its status, the row keeps the manifest's likely_affected ceiling with a
+    reason naming the failure, and the head is never re-queued unchanged."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"purl": "pkg:golang/google.golang.org/grpc@v1.56.2"}],
+        }
+    ).encode()
+    root = go_checkout(tmp_path / "a", "module github.com/example/widget\n\ngo 1.22\n")
+    degraded = Analyzer(
+        ImpactEvidence(
+            notes=(
+                "govulncheck did not finish (exit 4); its output is not a scan result: "
+                "Scanning the module: loading packages: unexpected exit status 1; "
+                "reachability unobserved"
+            )
+        )
+    )
+    service = exposure(engine, tool, objects, GRPC, analyzers=(degraded,))
+    service.ingest_dependencies(head, root)
+    answer = service.impact(GRPC.identifier)
+    [prepared] = service.prepare(answer.advisory_id, head, root)
+    service.record(head, prepared.document("1"), provenance())
+
+    [assessment] = service._log.list_of(AssessmentKind.IMPACT, [head])
+    assert assessment.status == "degraded"
+    [group] = service.impact(GRPC.identifier).repositories
+    [row] = group.branches
+    # the manifest's ceiling stands — never softened to undetermined, never clean — and the
+    # reason names the reachability tier the answer rests without
+    assert (row.state, row.evidence, row.gap) == (
+        ImpactState.LIKELY_AFFECTED,
+        DependencyEvidenceLevel.MANIFEST,
+        None,
+    )
+    assert "did not finish (exit 4)" in (row.reason or "")
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = uow.repository_refs.get(head)
+    assert service.evidence_due([ref.id])[head] == ()
+
+
+def test_a_degraded_verdict_on_an_unorderable_pin_is_the_toolings_gap(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """A pin no range can order waits on the reachability tier alone; when that tier fails,
+    the row's gap is the tooling's — a retry of the same head changes nothing — and its
+    reason names the failure."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"purl": "pkg:golang/google.golang.org/grpc@UNKNOWN"}],
+        }
+    ).encode()
+    root = go_checkout(tmp_path / "a", "module x\n\ngo 1.21\n")
+    degraded = Analyzer(
+        ImpactEvidence(
+            notes=(
+                "govulncheck did not finish (exit 4); its output is not a scan result: "
+                "loading packages failed; reachability unobserved"
+            )
+        )
+    )
+    service = exposure(engine, tool, objects, GRPC, analyzers=(degraded,))
+    service.ingest_dependencies(head, root)
+    answer = service.impact(GRPC.identifier)
+    [prepared] = service.prepare(answer.advisory_id, head, root)
+    service.record(head, prepared.document("UNKNOWN"), provenance())
+    [group] = service.impact(GRPC.identifier).repositories
+    [row] = group.branches
+    assert (row.state, row.gap) == (ImpactState.UNDETERMINED, ImpactGap.TOOL)
+    assert "did not finish (exit 4)" in (row.reason or "")
+
+
+def test_a_completed_inconclusive_analysis_leaves_an_analysis_gap(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """A verdict that judged nothing while its tooling ran is an analysis's to close: the
+    gap is an analysis, never the tooling's."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+    service = exposure(engine, tool, objects)
+    recorded_inconclusive(service, head)
+    [assessment] = service._log.list_of(AssessmentKind.IMPACT, [head])
+    assert assessment.status == "completed"
+    [group] = service.impact(CVE).repositories
+    [row] = group.branches
+    assert (row.state, row.gap) == (ImpactState.UNDETERMINED, ImpactGap.ANALYSIS)
+    assert row.reason == "recorded inconclusive"
+
+
+def test_a_clean_reachability_verdict_records_completed_and_judges_the_row(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """A scan that observed its reachability answers cleanly: the assessment completes and
+    the row rests on the verdict, never on the degradation paths."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"purl": "pkg:golang/google.golang.org/grpc@v1.56.2"}],
+        }
+    ).encode()
+    root = go_checkout(tmp_path / "a", "module github.com/example/widget\n\ngo 1.22\n")
+    clean = Analyzer(ImpactEvidence(govulncheck=ImpactGovulncheck.MODULE_REQUIRED_NOT_OBSERVED))
+    service = exposure(engine, tool, objects, GRPC, analyzers=(clean,))
+    service.ingest_dependencies(head, root)
+    answer = service.impact(GRPC.identifier)
+    [prepared] = service.prepare(answer.advisory_id, head, root)
+    service.record(head, prepared.document("1"), provenance())
+    [assessment] = service._log.list_of(AssessmentKind.IMPACT, [head])
+    assert assessment.status == "completed"
+    [group] = service.impact(GRPC.identifier).repositories
+    [row] = group.branches
+    assert (row.state, row.gap, row.reason) == (ImpactState.NOT_OBSERVED, None, None)
 
 
 def test_a_scan_from_before_the_go_rule_is_due_and_its_gap_is_a_scan(

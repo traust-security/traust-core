@@ -954,7 +954,8 @@ class ImpactVerdict(StrEnum):
 class RefImpact(Model):
     """One tracked ref's answer for one advisory: its state, why if it can't be judged (and
     what closes that gap), what it depends on of the advisory's packages, and the products
-    shipping the commit."""
+    shipping the commit. A reason also names what a degraded analysis could not observe, so
+    a missing reachability tier is never silent."""
 
     repository_ref_id: UUID
     repository_id: UUID

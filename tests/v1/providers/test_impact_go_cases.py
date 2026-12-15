@@ -13,7 +13,6 @@ import yaml
 
 from tests.v1.providers.conftest import write
 from traust_core.v1.context.config import SHIPPED_EXTERNAL_TOOLS
-from traust_core.v1.errors import ServiceError
 from traust_core.v1.models.candidate_formats import govulncheck_records
 from traust_core.v1.models.dependencies import (
     AdvisoryIdentifier,
@@ -840,17 +839,21 @@ def test_a_scan_over_a_workspace_root_with_no_go_mod_fails_closed_never_clean(
     tmp_path: Path,
 ) -> None:
     # the listings succeed and the scan fails: the workspace-root case still refuses to
-    # read anything out of a stream a stopped run printed
+    # read anything out of a stream a stopped run printed — the note names the failure
     stderr = (
         b"govulncheck: no go.mod file\n\n"
         b"govulncheck only works with Go modules. Try navigating to your module directory.\n"
         b"Otherwise, run go mod init to make your project a module.\n"
     )
-    with pytest.raises(ServiceError) as raised:
-        analyzer(Runner(recorded("workspace-failure"), 1, stderr)).run(
-            AnalysisRequest(query(), tmp_path), ()
-        )
-    assert "did not finish" in str(raised.value) and "no go.mod file" in str(raised.value)
+    found = (
+        analyzer(Runner(recorded("workspace-failure"), 1, stderr))
+        .run(AnalysisRequest(query(), tmp_path), ())
+        .evidence
+    )
+    assert found.govulncheck is None
+    notes = found.notes or ""
+    assert "did not finish (exit 1)" in notes and "no go.mod file" in notes
+    assert with_a_pinned_dependence(found) not in CLEAN
 
 
 def test_a_workspace_root_whose_listing_fails_reads_unobserved_never_clean(
@@ -878,11 +881,15 @@ def test_a_scan_that_cannot_load_packages_fails_closed(tmp_path: Path) -> None:
         b"There are errors with the provided package patterns:\n\n"
         b"/sample/main.go:4:2: undefined: undefinedSymbol\n"
     )
-    with pytest.raises(ServiceError) as raised:
-        analyzer(Runner(recorded("load-failure"), 1, stderr)).run(
-            AnalysisRequest(query(), tmp_path), ()
-        )
-    assert "did not finish" in str(raised.value) and "undefinedSymbol" in str(raised.value)
+    found = (
+        analyzer(Runner(recorded("load-failure"), 1, stderr))
+        .run(AnalysisRequest(query(), tmp_path), ())
+        .evidence
+    )
+    assert found.govulncheck is None
+    notes = found.notes or ""
+    assert "did not finish (exit 1)" in notes and "undefinedSymbol" in notes
+    assert with_a_pinned_dependence(found) not in CLEAN
 
 
 def test_an_advisory_the_scan_database_doesnt_carry_reads_unobserved(

@@ -715,7 +715,12 @@ class GovulncheckAnalyzer:
         )
         if failure := scan_failure(run.returncode, stderr, findings=findings):
             # The config record alone is not a scan: a run that did not finish is no evidence.
-            raise ServiceError(failure)
+            # Raising would record nothing at all, leaving the failure undiscoverable from the
+            # answer; the note names it instead.
+            note = f"{failure}; reachability unobserved"
+            return StepResult(
+                evidence=ImpactEvidence(notes=note), level=None, decided=False, note=note
+            )
         if not _is_object_stream(records):
             # a record the scanner never writes means the stream is not its output
             note = (
