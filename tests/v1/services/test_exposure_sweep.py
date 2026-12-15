@@ -720,6 +720,64 @@ def test_a_local_path_replace_leaves_the_scanned_sbom_unchanged(
     }
 
 
+def test_a_go_work_replace_holds_the_declared_module_too(engine: Engine, tmp_path: Path) -> None:
+    """A workspace replace hides the declared pin exactly as a go.mod replace does (syft
+    scans go.work as well), so the declared module never reads absent."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = Seed(uow).repository_ref()
+        uow.commit()
+    assert ref.id is not None
+    (tmp_path / "go.mod").write_text(
+        "module github.com/example/widget\n\ngo 1.22\n\nrequire golang.org/x/net v0.29.0\n"
+    )
+    (tmp_path / "go.work").write_text(
+        "go 1.22\n\nuse (\n\t.\n)\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+    )
+    raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [
+                {"bom-ref": "f", "purl": "pkg:golang/github.com/example/forked-net@v0.35.0-sec.4"}
+            ],
+            "dependencies": [],
+        }
+    ).encode()
+    exposure = service(engine, tool=FakeSbomTool(raw=raw))
+    exposure.ingest_dependencies(ref.id, tmp_path)
+    assert {(d.package.name, d.dependency.version) for d in exposure.dependencies(ref.id)} == {
+        ("golang.org/x/net", "v0.29.0"),
+        ("github.com/example/forked-net", "v0.35.0-sec.4"),
+    }
+
+
+def test_a_held_pin_matching_a_scanned_row_at_either_version_spelling_is_one_row(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """Go's v is optional and syft writes it either way: a held declared pin that is the
+    same release as a scanned row is one dependency, never two."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        ref = Seed(uow).repository_ref()
+        uow.commit()
+    assert ref.id is not None
+    (tmp_path / "go.mod").write_text(
+        "module github.com/example/widget\n\ngo 1.22\n\nrequire golang.org/x/net v0.29.0\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+    )
+    raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"bom-ref": "n", "purl": "pkg:golang/golang.org/x/net@0.29.0"}],
+            "dependencies": [],
+        }
+    ).encode()
+    exposure = service(engine, tool=FakeSbomTool(raw=raw))
+    exposure.ingest_dependencies(ref.id, tmp_path)
+    assert {(d.package.name, d.dependency.version) for d in exposure.dependencies(ref.id)} == {
+        ("golang.org/x/net", "0.29.0")
+    }
+
+
 @pytest.mark.parametrize(
     ("name", "fixed", "available"),
     [("lodash", "4.17.21", True), ("lodash", None, False), ("other-package", "4.17.21", None)],

@@ -4,6 +4,7 @@ at the most specific level govulncheck observed. A candidate generator, never a 
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -186,15 +187,17 @@ def _findings(candidates: list[dict[str, Any]], repo: Path) -> list[dict[str, An
 # finished scan only when findings came with it; anything else a scan that did not finish
 # (packages that failed to load, a toolchain mismatch, a crash).
 VULNERABILITIES_FOUND = 3
+# a hostile checkout steers the tool's stderr: C0/escape bytes never reach evidence notes
+_CONTROL_BYTES = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def scan_failure(rc: int, err: str, *, findings: bool) -> str | None:
     """Why a run did not finish, or None when it did. A failed run's stream holds the config
     record and no findings; read as a scan, it would claim a clean result. Exit 3 counts as
-    finished only with `findings`. The stderr tail is bounded."""
+    finished only with `findings`. The stderr tail is bounded and carries no control bytes."""
     if rc == 0 or (rc == VULNERABILITIES_FOUND and findings):
         return None
-    tail = err.strip()[-500:] or "no stderr"
+    tail = _CONTROL_BYTES.sub(" ", err.strip())[-500:] or "no stderr"
     return f"govulncheck did not finish (exit {rc}); its output is not a scan result: {tail}"
 
 

@@ -594,6 +594,11 @@ def go_packages_for(roots: str, graph: str, module: str) -> tuple[list[str], str
     return [root for root in root_paths if root in reaches], None
 
 
+def _unobserved(note: str) -> StepResult:
+    """A step that states nothing measures nothing: the note is the gap a record carries."""
+    return StepResult(evidence=ImpactEvidence(notes=note), level=None, decided=False, note=note)
+
+
 class GovulncheckAnalyzer:
     """govulncheck source mode: the strongest tier, symbol reachability."""
 
@@ -691,9 +696,7 @@ class GovulncheckAnalyzer:
         if gap:
             # the scope is unknown, so the scan was not run: its silence would be unattributable
             note = f"{gap}; the scan was not run; reachability unobserved"
-            return StepResult(
-                evidence=ImpactEvidence(notes=note), level=None, decided=False, note=note
-            )
+            return _unobserved(note)
         if not scope:
             # imported by no package the toolchain loads: no call path can start anywhere,
             # so the read is module level — a scan would report the same and decide nothing more
@@ -704,9 +707,7 @@ class GovulncheckAnalyzer:
             run = self._process.run([self.name, "-json", "-C", str(workspace), *scope], check=False)
         except ProcessMemoryCap as e:
             # a run the cap killed read nothing: a note naming the cap, never a clean absence
-            return StepResult(
-                evidence=ImpactEvidence(notes=str(e)), level=None, decided=False, note=str(e)
-            )
+            return _unobserved(str(e))
         records = list(govulncheck_records(run.stdout.decode(errors="replace")))
         stderr = run.stderr.decode(errors="replace")
         findings = any(
@@ -718,18 +719,14 @@ class GovulncheckAnalyzer:
             # Raising would record nothing at all, leaving the failure undiscoverable from the
             # answer; the note names it instead.
             note = f"{failure}; reachability unobserved"
-            return StepResult(
-                evidence=ImpactEvidence(notes=note), level=None, decided=False, note=note
-            )
+            return _unobserved(note)
         if not _is_object_stream(records):
             # a record the scanner never writes means the stream is not its output
             note = (
                 "govulncheck emitted a record that is not a JSON object: its output is not a "
                 "scan result; reachability unobserved"
             )
-            return StepResult(
-                evidence=ImpactEvidence(notes=note), level=None, decided=False, note=note
-            )
+            return _unobserved(note)
         config = _scan_config(records)
         if not config:
             # exit 0 without a config record is not a scan: its silence is attributable to
@@ -738,9 +735,7 @@ class GovulncheckAnalyzer:
                 "govulncheck finished with no config record: its output is not attributable "
                 "to a database snapshot; reachability unobserved"
             )
-            return StepResult(
-                evidence=ImpactEvidence(notes=note), level=None, decided=False, note=note
-            )
+            return _unobserved(note)
         if not (
             findings
             or any("SBOM" in record for record in records)
@@ -752,9 +747,7 @@ class GovulncheckAnalyzer:
                 "config without its SBOM or findings: not attributable to a completed scan; "
                 "reachability unobserved"
             )
-            return StepResult(
-                evidence=ImpactEvidence(notes=note), level=None, decided=False, note=note
-            )
+            return _unobserved(note)
         toolchain = replace(env, toolchain=config.get("go_version") or None)
         build_config = _build_config_note(config, workspace, request, toolchain)
         reach, trace = govulncheck_reach(records, query)

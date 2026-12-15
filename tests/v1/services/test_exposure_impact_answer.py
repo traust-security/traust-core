@@ -4,6 +4,7 @@ never silently missing (plan: impact analysis in SCI, layer 2)."""
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
@@ -884,7 +885,7 @@ GRPC = AdvisoryRecord(
 )
 
 X_NET = AdvisoryRecord(
-    identifier=AdvisoryIdentifier("CVE-2026-0004"),
+    identifier=AdvisoryIdentifier("CVE-2026-0005"),
     source="osv",
     affected=(
         AffectedPackage(
@@ -1209,6 +1210,42 @@ def test_a_degraded_run_names_its_gap_and_never_reads_clean(engine: Engine, tmp_
     with SqlTraustUnitOfWork(engine) as uow:
         ref = uow.repository_refs.get(head)
     assert service.evidence_due([ref.id])[head] == ()
+
+
+def test_a_degraded_rows_reason_is_stripped_again_on_the_read(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """Defense in depth: whatever a recorded note carries, no control byte reaches the row
+    the console renders."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"purl": "pkg:golang/google.golang.org/grpc@v1.56.2"}],
+        }
+    ).encode()
+    root = go_checkout(tmp_path / "a", "module github.com/example/widget\n\ngo 1.22\n")
+    degraded = Analyzer(
+        ImpactEvidence(
+            notes=(
+                "govulncheck did not finish (exit 4); its output is not a scan result: "
+                "\x1b]52;c;SGVsbG8=\x07\x1b[31mred\x1b[0m \x00\x0b baked\r\n; "
+                "reachability unobserved"
+            )
+        )
+    )
+    service = exposure(engine, tool, objects, GRPC, analyzers=(degraded,))
+    service.ingest_dependencies(head, root)
+    answer = service.impact(GRPC.identifier)
+    [prepared] = service.prepare(answer.advisory_id, head, root)
+    service.record(head, prepared.document("1"), provenance())
+    [group] = service.impact(GRPC.identifier).repositories
+    [row] = group.branches
+    reason = row.reason or ""
+    assert "did not finish (exit 4)" in reason and "baked" in reason
+    assert not re.search(r"[\x00-\x1f\x7f]", reason)
 
 
 def test_a_degraded_verdict_on_an_unorderable_pin_is_the_toolings_gap(

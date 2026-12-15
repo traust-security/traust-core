@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime
 from enum import StrEnum
 from typing import Any, Literal, NamedTuple, NewType, Self
@@ -121,6 +121,15 @@ def _pep440_stage(rest: str) -> tuple[int, ...]:
     return (-2, int(m["dev_n"] or 0)) if m["dev"] else (0,)
 
 
+def _release_numbers(values: Iterable[str]) -> tuple[int, ...] | None:
+    """The numeric components, or None when one is past int()'s digit limit (Python refuses
+    >4300-digit strings): such a version reads unorderable, never a crash."""
+    try:
+        return tuple(int(x) for x in values)
+    except ValueError:
+        return None
+
+
 def version_key(version: str, ecosystem: Ecosystem) -> VersionKey | None:
     """A comparable key, or None when the version can't be ordered (never guessed). Pre- and
     post-releases order per SemVer (Go, npm, Cargo, NuGet) and PEP 440 (PyPI); other
@@ -128,14 +137,14 @@ def version_key(version: str, ecosystem: Ecosystem) -> VersionKey | None:
     v = version.strip()
     if ecosystem == Ecosystem.GO:
         m = _SEMVER.match(v)
-        parts = tuple(int(g) for g in m.groups()) if m else None
+        parts = _release_numbers(m.groups()) if m else None
     else:
         if ecosystem == Ecosystem.PYPI:
             v = v.split("!", 1)[-1]
         if ecosystem in (Ecosystem.NPM, Ecosystem.CARGO, Ecosystem.PYPI):
             v = v.removeprefix("v").removeprefix("V")
         m = _LEADING_NUMERIC.match(v)
-        parts = tuple(int(x) for x in m.group().split(".")) if m else None
+        parts = _release_numbers(m.group().split(".")) if m else None
         if parts and ecosystem in (Ecosystem.NPM, Ecosystem.CARGO):
             parts = parts[:3]
     if not m or not parts:

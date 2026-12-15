@@ -4383,12 +4383,19 @@ def _gap(status: str) -> ImpactGap:
     return ImpactGap.TOOL if status == ASSESSMENT_DEGRADED else ImpactGap.ANALYSIS
 
 
+# whatever a recorded note carries, no control byte reaches a row the console renders
+_CONTROL_BYTES = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def _degraded_note(found: _Recorded) -> str | None:
-    """What a degraded analysis could not observe, as its document states it."""
+    """What a degraded analysis could not observe, as its document states it — stripped
+    here again, whatever wrote it."""
     if found.status != ASSESSMENT_DEGRADED:
         return None
     observed = _observed(found)
-    return observed.notes if observed is not None else None
+    if observed is None or observed.notes is None:
+        return None
+    return _CONTROL_BYTES.sub(" ", observed.notes)
 
 
 def _reachability_owed(ecosystem: Ecosystem, evidence: ImpactEvidence) -> bool:
@@ -4418,17 +4425,28 @@ def _recorded_evidence(recorded: _Recorded, state: ImpactState) -> DependencyEvi
 def _hold_replaced(
     contents: SbomContents, pins: Sequence[tuple[str, Version, str, bool]]
 ) -> SbomContents:
-    """The declared pins a go.mod replace points at other code, held at the version the
-    manifest declares when the scan dropped them: the declared identity never reads absent,
-    so the in-range check runs on the declared pin."""
+    """The declared pins a go.mod or go.work replace points at other code, held at the
+    version the manifest declares when the scan dropped them: the declared identity never
+    reads absent, so the in-range check runs on the declared pin."""
     scanned = {(e.ecosystem, e.name, e.version) for e in contents.entries}
+    go_scanned = [e for e in contents.entries if e.ecosystem is Ecosystem.GO]
     held: list[SbomEntry] = []
     for module, version, target, direct in pins:
         if (Ecosystem.GO, module, version) in scanned:
             continue
+        # Go's v is optional: a scanned row at the same release is the same dependency
+        if any(
+            e.name == module and _same_version(e.version, version, Ecosystem.GO) for e in go_scanned
+        ):
+            continue
         scanned.add((Ecosystem.GO, module, version))
         held.append(SbomEntry(ecosystem=Ecosystem.GO, name=module, version=version, direct=direct))
-        log.info("manifest scan holds %s@%s: go.mod replaces it with %s", module, version, target)
+        log.info(
+            "manifest scan holds %s@%s: go.mod or go.work replaces it with %s",
+            module,
+            version,
+            target,
+        )
     if not held:
         return contents
     return contents.model_copy(update={"entries": (*contents.entries, *held)})

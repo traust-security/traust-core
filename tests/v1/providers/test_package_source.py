@@ -4,6 +4,7 @@ extracted tree. Ported from traust-engine main's tests/test_applicability.py."""
 from __future__ import annotations
 
 import io
+import re
 import tarfile
 import zipfile
 from collections.abc import Callable, Mapping
@@ -626,4 +627,55 @@ def test_go_replaced_pins_name_the_declared_require_behind_a_non_local_replace(
         ("github.com/replaced/dep", "v1.0.0", "github.com/example/forked-dep v1.0.1", True),
         ("golang.org/x/net", "v0.29.0", "github.com/openshift-sustaining/net v0.35.0-sec.4", True),
         ("k8s.io/apimachinery", "v0.31.0", "github.com/example/apimachinery", False),
+    ]
+
+
+def test_go_replaced_pins_hold_a_go_work_replace_too(tmp_path: Path) -> None:
+    """A workspace's go.work replaces with the same directive grammar, and its replace wins
+    over a module's own: the declared pin holds like a go.mod's."""
+    (tmp_path / "go.mod").write_text("module x\n\nrequire golang.org/x/net v0.29.0\n")
+    (tmp_path / "go.work").write_text(
+        "go 1.22\n\nuse .\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+    )
+    assert go_replaced_pins(tmp_path) == [
+        ("golang.org/x/net", "v0.29.0", "github.com/example/forked-net v0.35.0-sec.4", True)
+    ]
+
+
+def test_go_replaced_pins_strip_control_bytes_and_cap_tokens(tmp_path: Path) -> None:
+    """A hostile manifest steers what reaches rows, log lines and the database: no control
+    byte, no unbounded token."""
+    (tmp_path / "go.mod").write_text(
+        "module x\n\n"
+        "require golang.org/\x00x/net v0.29.0\n\n"
+        "replace golang.org/\x00x/net => fork.example/" + "a" * 300 + " v1.0.0\n"
+    )
+    [(module, version, target, _direct)] = go_replaced_pins(tmp_path)
+    assert (module, version) == ("golang.org/x/net", "v0.29.0")
+    assert len(target) <= 256
+    assert not re.search(r"[\x00-\x1f\x7f]", " ".join((module, version, target)))
+
+
+def test_an_oversized_go_mod_holds_nothing(tmp_path: Path) -> None:
+    """A manifest past the tree cap is unbounded work a capped worker refuses to hold:
+    nothing is read from it, never a partial parse."""
+    (tmp_path / "go.mod").write_text(
+        "module x\n\nrequire golang.org/x/net v0.29.0\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+        + "// "
+        + "a" * (2 * 1024 * 1024)
+        + "\n"
+    )
+    assert go_replaced_pins(tmp_path) == []
+    assert go_direct_requires(tmp_path) == []
+
+
+def test_a_bom_cannot_hide_a_go_mods_first_directive(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text(
+        "\ufeffrequire golang.org/x/net v0.29.0\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+    )
+    assert go_replaced_pins(tmp_path) == [
+        ("golang.org/x/net", "v0.29.0", "github.com/example/forked-net v0.35.0-sec.4", True)
     ]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -247,6 +248,15 @@ def test_a_failed_run_names_its_gap_and_bad_output_is_rejected(tmp_path: Path) -
     assert result.evidence.classification(Ecosystem.GO) == ImpactClassification.INCONCLUSIVE
     with pytest.raises(ValidationError):
         govulncheck(Runner(b"{broken")).run(AnalysisRequest(query(), tmp_path), ())
+
+
+def test_a_failed_runs_note_carries_no_control_bytes(tmp_path: Path) -> None:
+    # a hostile checkout steers the tool's stderr: escape sequences never reach evidence
+    stderr = b"baked \x1b]52;c;SGVsbG8=\x07\x1b[31mred\x1b[0m \x00\x0b text\r\n"
+    result = govulncheck(Runner(b"", 4, stderr)).run(AnalysisRequest(query(), tmp_path), ())
+    notes = result.evidence.notes or ""
+    assert "did not finish (exit 4)" in notes and "baked" in notes
+    assert not re.search(r"[\x00-\x1f\x7f]", notes)
 
 
 def test_govulncheck_is_ready_only_when_installed(monkeypatch: pytest.MonkeyPatch) -> None:

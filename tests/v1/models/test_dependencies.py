@@ -82,6 +82,15 @@ def test_unorderable_versions_have_no_key(version: str, ecosystem: Ecosystem) ->
     assert version_key(version, ecosystem) is None
 
 
+@pytest.mark.parametrize("ecosystem", [GO, NPM, PYPI, Ecosystem.RUBY])
+def test_a_release_component_past_the_int_digit_limit_is_unorderable(
+    ecosystem: Ecosystem,
+) -> None:
+    # int() refuses >4300-digit strings: such a version reads unorderable, never a crash
+    # that would loop the order it was ordered for
+    assert version_key("v1." + "0" * 5000 + ".0", ecosystem) is None
+
+
 @pytest.mark.parametrize(
     ("ecosystem", "ascending"),
     [

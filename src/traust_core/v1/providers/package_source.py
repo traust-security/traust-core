@@ -16,7 +16,7 @@ import shutil
 import tarfile
 import urllib.parse
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -34,7 +34,7 @@ from traust_core.v1.models.dependencies import Version
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.base import Readiness
 from traust_core.v1.providers.http import HttpFetcher
-from traust_core.v1.providers.tree import SKIP_DIRS
+from traust_core.v1.providers.tree import MAX_FILE_BYTES, SKIP_DIRS
 
 MAX_BYTES = 200 * 1024 * 1024
 MAX_STRIP = 6  # a Maven module's sources sit under <module>/src/main/java/ in the repository
@@ -422,33 +422,52 @@ def go_direct_requires(root: Path) -> list[tuple[str, Version]]:
     go.mod), minus the `// indirect` entries go.mod lists for reproducibility, which are
     transitive dependencies, not the module's own."""
     found: list[tuple[str, Version]] = []
-    for top, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        if "go.mod" not in names:
-            continue
-        text = (Path(top) / "go.mod").read_text(errors="replace")
-        # Only require directives: a replace, exclude or retract block names modules and
-        # versions too, and none of them declares a direct dependency. The indirect check
-        # reads the original line — a reconstructed entry drops the trailing comment.
-        entries: list[str] = []
-        for block in re.findall(r"(?ms)^require\s*\((.*?)^\)", text):
-            entries += block.splitlines()
-        entries += [
-            line.strip()
-            for line in text.splitlines()
-            if re.match(r"(?m)^\s*require\s+\S+\s+v\S+", line)
+    for _top, text in _go_mod_texts(root):
+        found += [
+            (module, Version(version.removeprefix("v")))
+            for module, (version, direct) in _go_requires(text).items()
+            if direct
         ]
-        for line in entries:
-            if "// indirect" in line:
-                continue
-            if match := re.match(r"(?m)^\s*(?:require\s+)?(\S+)\s+(v\S+)", line):
-                found.append((match.group(1), Version(match.group(2).removeprefix("v"))))
     return found
 
 
 _GO_REQUIRE_BLOCK = re.compile(r"(?ms)^require\s*\((.*?)^\)")
 _GO_REQUIRE_LINE = re.compile(r"(?m)^\s*require\s+\S+\s+v\S+")
 _GO_REPLACE_DIRECTIVE = re.compile(r"(?m)^[ \t]*replace\s*(\([^)]*\)|[^\n(]+)")
+
+
+GO_MANIFEST_MAX_BYTES = MAX_FILE_BYTES
+# a hostile manifest steers what reaches rows, log lines and the database: control bytes
+# never pass, and a token past this length is not one go can write
+_CONTROL_BYTES = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_TOKEN = 256
+
+
+def _go_token(token: str) -> str | None:
+    """A manifest's module path, version or replacement target, fit to hold: control bytes
+    stripped, length capped; None when nothing is left."""
+    stripped = _CONTROL_BYTES.sub("", token)[:_MAX_TOKEN]
+    return stripped or None
+
+
+def _go_manifest_text(path: Path) -> str | None:
+    """A go.mod or go.work body, or None when it is unreadable or past the tree cap: a huge
+    manifest is unbounded work a capped worker refuses to hold, so nothing is parsed from
+    it, never a partial read."""
+    try:
+        if path.stat().st_size > GO_MANIFEST_MAX_BYTES:
+            return None
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+
+
+def _go_mod_texts(root: Path) -> Iterator[tuple[str, str]]:
+    """Every go.mod under `root` with its body: both go.mod readers walk the same files."""
+    for top, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        if "go.mod" in names and (text := _go_manifest_text(Path(top) / "go.mod")) is not None:
+            yield top, text
 
 
 def _go_requires(text: str) -> dict[str, tuple[Version, bool]]:
@@ -459,7 +478,9 @@ def _go_requires(text: str) -> dict[str, tuple[Version, bool]]:
     requires: dict[str, tuple[Version, bool]] = {}
     for line in lines:
         if match := re.match(r"\s*(?:require\s+)?(\S+)\s+(v\S+)", line):
-            requires[match.group(1)] = (Version(match.group(2)), "// indirect" not in line)
+            module, version = _go_token(match.group(1)), _go_token(match.group(2))
+            if module is not None and version is not None:
+                requires[module] = (Version(version), "// indirect" not in line)
     return requires
 
 
@@ -480,28 +501,35 @@ def _go_replaces(text: str) -> dict[str, str]:
             if "=>" not in fields:
                 continue
             left = fields[: fields.index("=>")]
-            target = " ".join(fields[fields.index("=>") + 1 :])
-            # only the left side names what is replaced; a versioned left side still replaces
-            # the module's declared pin when the require matches it
-            if left and target and not _local_replace_target(target):
-                out[left[0]] = target
+            target = _go_token(" ".join(fields[fields.index("=>") + 1 :]))
+            # only the left side names what is replaced; a versioned left side's version is
+            # not compared to the require — a mismatch is rescued end-to-end by the
+            # scanned-set check in _hold_replaced (the scan emits the unreplaced pin)
+            if (
+                left
+                and (module := _go_token(left[0]))
+                and target
+                and not _local_replace_target(target)
+            ):
+                out[module] = target
     return out
 
 
 def go_replaced_pins(root: Path) -> list[tuple[str, Version, str, bool]]:
     """(module, declared version, replacement target, direct) for every go.mod require a
-    replace directive points at other code: the SBOM tool follows the replace, so the declared
-    module reads absent from its scan — the declared pin is what a range check must read.
-    A local-path target (a checkout's staging directories) builds the declared module and
-    holds nothing."""
+    replace directive points at other code — the go.mod's own, or the checkout's go.work (a
+    workspace replace overrides a module's and hides the pin from the scan the same way): the
+    SBOM tool follows the replace, so the declared module reads absent from its scan — the
+    declared pin is what a range check must read. A local-path target (a checkout's staging
+    directories) builds the declared module and holds nothing. A go.work named only by the
+    GOWORK env var, outside the checkout, is a residual gap: this reads the one in the tree."""
     pins: list[tuple[str, Version, str, bool]] = []
-    for top, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        if "go.mod" not in names:
-            continue
-        text = (Path(top) / "go.mod").read_text(errors="replace")
+    workspace: dict[str, str] = {}
+    if (text := _go_manifest_text(root / "go.work")) is not None:
+        workspace = _go_replaces(text)
+    for _top, text in _go_mod_texts(root):
         requires = _go_requires(text)
-        for module, target in _go_replaces(text).items():
+        for module, target in {**_go_replaces(text), **workspace}.items():
             if (found := requires.get(module)) is not None:
                 version, direct = found
                 pins.append((module, version, target, direct))
