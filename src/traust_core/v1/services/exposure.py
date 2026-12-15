@@ -183,6 +183,7 @@ from traust_core.v1.models.vocabulary import (
     ImpactTier,
     ScannerSeverity,
 )
+from traust_core.v1.providers import CONTROL_BYTES
 from traust_core.v1.providers.analysis import AnalysisRequest, Step, analyze
 from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import Clock, SystemClock
@@ -4383,10 +4384,6 @@ def _gap(status: str) -> ImpactGap:
     return ImpactGap.TOOL if status == ASSESSMENT_DEGRADED else ImpactGap.ANALYSIS
 
 
-# whatever a recorded note carries, no control byte reaches a row the console renders
-_CONTROL_BYTES = re.compile(r"[\x00-\x1f\x7f]")
-
-
 def _degraded_note(found: _Recorded) -> str | None:
     """What a degraded analysis could not observe, as its document states it — stripped
     here again, whatever wrote it."""
@@ -4395,7 +4392,7 @@ def _degraded_note(found: _Recorded) -> str | None:
     observed = _observed(found)
     if observed is None or observed.notes is None:
         return None
-    return _CONTROL_BYTES.sub(" ", observed.notes)
+    return CONTROL_BYTES.sub(" ", observed.notes)
 
 
 def _reachability_owed(ecosystem: Ecosystem, evidence: ImpactEvidence) -> bool:

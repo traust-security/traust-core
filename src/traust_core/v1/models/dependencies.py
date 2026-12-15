@@ -90,35 +90,52 @@ class VersionKey(NamedTuple):
     stage: tuple[int | tuple[int, int | str], ...] = (0,)
 
 
-def _semver_stage(rest: str, fold: bool) -> tuple[int | tuple[int, int | str], ...]:
+def _semver_stage(rest: str, fold: bool) -> tuple[int | tuple[int, int | str], ...] | None:
     """SemVer 2 precedence: a pre-release sorts below its release, identifiers compare
     numerically when numeric, else lexically (case-insensitively when `fold`: NuGet), numeric
-    first; build metadata is ignored."""
+    first; build metadata is ignored. None when a numeric identifier is past int()'s digit
+    limit: such a version reads unorderable, never a crash."""
     m = _SEMVER_PRERELEASE.fullmatch(rest)
     if not m:
         return (0,)
     ids = (m.group(1).lower() if fold else m.group(1)).split(".")
-    return (-1, *((0, int(i)) if _NUMERIC_ID.fullmatch(i) else (1, i) for i in ids))
+    staged: list[tuple[int, int | str]] = []
+    for i in ids:
+        if not _NUMERIC_ID.fullmatch(i):
+            staged.append((1, i))
+            continue
+        try:
+            staged.append((0, int(i)))
+        except ValueError:
+            return None
+    return (-1, *staged)
 
 
-def _pep440_stage(rest: str) -> tuple[int, ...]:
+def _pep440_stage(rest: str) -> tuple[int, ...] | None:
     """PEP 440 order within one release: dev < pre (a < b < rc) < final < post, and a
     pre-release's own post and dev segments order within it (2.0rc1 < 2.0rc1.post1.dev1
-    < 2.0rc1.post1)."""
+    < 2.0rc1.post1). None when a segment's number is past int()'s digit limit."""
     m = _PEP440_SUFFIX.fullmatch(rest.lower())
     if not m:
         return (0,)
-    dev = (0,) if m["dev"] is None else (-1, int(m["dev_n"] or 0))
+    numbers: dict[str, int] = {}
+    for key in ("pre_n", "post_implicit", "post_n", "dev_n"):
+        raw = m[key]
+        try:
+            numbers[key] = int(raw) if raw else 0
+        except ValueError:
+            return None
+    dev = (0,) if m["dev"] is None else (-1, numbers["dev_n"])
     post = (
         (0,)
         if not (m["post_implicit"] or m["post"])
-        else (1, int(m["post_implicit"] or m["post_n"] or 0))
+        else (1, numbers["post_implicit"] or numbers["post_n"])
     )
     if m["pre"]:
-        return (-1, _PEP440_PRE_RANK.get(m["pre"], 2), int(m["pre_n"] or 0), *post, *dev)
+        return (-1, _PEP440_PRE_RANK.get(m["pre"], 2), numbers["pre_n"], *post, *dev)
     if m["post_implicit"] or m["post"]:
-        return (1, int(m["post_implicit"] or m["post_n"] or 0), *dev)
-    return (-2, int(m["dev_n"] or 0)) if m["dev"] else (0,)
+        return (1, numbers["post_implicit"] or numbers["post_n"], *dev)
+    return (-2, numbers["dev_n"]) if m["dev"] else (0,)
 
 
 def _release_numbers(values: Iterable[str]) -> tuple[int, ...] | None:
@@ -153,9 +170,11 @@ def version_key(version: str, ecosystem: Ecosystem) -> VersionKey | None:
         parts = parts[:-1]
     rest = v[m.end() :]
     if ecosystem in _SEMVER_ECOSYSTEMS:
-        return VersionKey(parts, _semver_stage(rest, ecosystem == Ecosystem.NUGET))
+        stage = _semver_stage(rest, ecosystem == Ecosystem.NUGET)
+        return None if stage is None else VersionKey(parts, stage)
     if ecosystem == Ecosystem.PYPI:
-        return VersionKey(parts, _pep440_stage(rest))
+        stage = _pep440_stage(rest)
+        return None if stage is None else VersionKey(parts, stage)
     return VersionKey(parts)
 
 

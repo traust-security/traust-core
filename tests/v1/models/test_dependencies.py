@@ -92,6 +92,17 @@ def test_a_release_component_past_the_int_digit_limit_is_unorderable(
 
 
 @pytest.mark.parametrize(
+    ("version", "ecosystem"),
+    [("1.2.3-rc." + "9" * 5000, GO), ("1.2.3rc" + "9" * 5000, PYPI)],
+)
+def test_a_prerelease_segment_past_the_int_digit_limit_is_unorderable(
+    version: str, ecosystem: Ecosystem
+) -> None:
+    # the stage segment's int() refuses >4300-digit strings just as the release's does
+    assert version_key(version, ecosystem) is None
+
+
+@pytest.mark.parametrize(
     ("ecosystem", "ascending"),
     [
         (GO, ["v1.2.3", "v1.2.4-0.20210101000000-abcdef123456", "v1.2.4-rc.1", "v1.2.4"]),

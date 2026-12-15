@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tarfile
 import urllib.parse
 import zipfile
@@ -404,16 +405,15 @@ def presence(files: Sequence[FileChange], root: Path) -> list[FilePresence]:
 
 
 def go_requires(root: Path) -> list[tuple[str, Version]]:
-    """(module, version) for every require in a module zip's go.mod."""
-    gomod = root / "go.mod"
-    if not gomod.is_file():
+    """(module, version) for every require in a module zip's go.mod, read by the same
+    hardened reader the checkout manifests use."""
+    text = _go_manifest_text(root / "go.mod")
+    if text is None:
         return []
-    text = gomod.read_text(errors="replace")
-    found: list[tuple[str, str]] = []
-    for block in re.findall(r"(?ms)^require\s*\((.*?)^\)", text):
-        found += re.findall(r"(?m)^\s*(\S+)\s+(v\S+)", block)
-    found += re.findall(r"(?m)^require\s+(\S+)\s+(v\S+)", text)
-    return [(m, Version(v.removeprefix("v"))) for m, v in found]
+    return [
+        (module, Version(version.removeprefix("v")))
+        for module, (version, _direct) in _go_requires(text).items()
+    ]
 
 
 def go_direct_requires(root: Path) -> list[tuple[str, Version]]:
@@ -431,35 +431,48 @@ def go_direct_requires(root: Path) -> list[tuple[str, Version]]:
     return found
 
 
-_GO_REQUIRE_BLOCK = re.compile(r"(?ms)^require\s*\((.*?)^\)")
-_GO_REQUIRE_LINE = re.compile(r"(?m)^\s*require\s+\S+\s+v\S+")
+_GO_REQUIRE_OPEN = re.compile(r"[ \t]*require[ \t]*\([ \t]*$")
+_GO_REQUIRE_LINE = re.compile(r"[ \t]*require\s+(\S+)\s+(v\S+)")
+_GO_REQUIRE_ENTRY = re.compile(r"[ \t]*(?:require\s+)?(\S+)\s+(v\S+)")
+_GO_BLOCK_CLOSE = re.compile(r"[ \t]*\)[ \t]*")
 _GO_REPLACE_DIRECTIVE = re.compile(r"(?m)^[ \t]*replace\s*(\([^)]*\)|[^\n(]+)")
-
-
-GO_MANIFEST_MAX_BYTES = MAX_FILE_BYTES
-# a hostile manifest steers what reaches rows, log lines and the database: control bytes
-# never pass, and a token past this length is not one go can write
-_CONTROL_BYTES = re.compile(r"[\x00-\x1f\x7f]")
+# Go's own grammars: a token outside them is not something the toolchain read, so it drops
+# symmetrically on both sides of the requires/replaces join — an invisible byte can't key
+# one side and not the other, hiding a declared pin
+_GO_MODULE_PATH = re.compile(r"[a-z0-9]([a-z0-9._~/-]*[a-z0-9_~-])?")
+_GO_VERSION = re.compile(r"[A-Za-z0-9.+-]+")
 _MAX_TOKEN = 256
+GO_MANIFEST_MAX_BYTES = MAX_FILE_BYTES
 
 
-def _go_token(token: str) -> str | None:
-    """A manifest's module path, version or replacement target, fit to hold: control bytes
-    stripped, length capped; None when nothing is left."""
-    stripped = _CONTROL_BYTES.sub("", token)[:_MAX_TOKEN]
-    return stripped or None
+def _go_token(token: str, grammar: re.Pattern[str]) -> str | None:
+    """A manifest token as Go's grammar writes it, or None: a token that fails it never
+    reaches a row, a log line or the database."""
+    return token if grammar.fullmatch(token) and len(token) <= _MAX_TOKEN else None
 
 
 def _go_manifest_text(path: Path) -> str | None:
-    """A go.mod or go.work body, or None when it is unreadable or past the tree cap: a huge
-    manifest is unbounded work a capped worker refuses to hold, so nothing is parsed from
-    it, never a partial read."""
+    """A go.mod or go.work body, or None when it is a symlink (the tree reader never follows
+    links), not a regular file (a FIFO or device is no manifest), unreadable, or past the
+    tree cap: a huge manifest is unbounded work a capped worker refuses to hold, so nothing
+    is parsed from it, never a partial read."""
     try:
-        if path.stat().st_size > GO_MANIFEST_MAX_BYTES:
+        if path.is_symlink():
             return None
-        return path.read_text(encoding="utf-8-sig", errors="replace")
+        # O_NONBLOCK so a FIFO can't hold the open either; the fd, not the path, is read
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > GO_MANIFEST_MAX_BYTES:
+                return None
+            data = os.read(fd, GO_MANIFEST_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
     except OSError:
         return None
+    if len(data) > GO_MANIFEST_MAX_BYTES:
+        return None
+    return data.decode("utf-8-sig", errors="replace")
 
 
 def _go_mod_texts(root: Path) -> Iterator[tuple[str, str]]:
@@ -472,16 +485,31 @@ def _go_mod_texts(root: Path) -> Iterator[tuple[str, str]]:
 
 def _go_requires(text: str) -> dict[str, tuple[Version, bool]]:
     """module → (declared version as written, direct), every require form: block and
-    single-line, indirect entries kept — a pin governs the build whatever its directness."""
-    lines = [line for block in _GO_REQUIRE_BLOCK.findall(text) for line in block.splitlines()]
-    lines += [line.strip() for line in text.splitlines() if _GO_REQUIRE_LINE.match(line)]
+    single-line, indirect entries kept — a pin governs the build whatever its directness.
+    A line's // comment is cut before its structure is read — a `)` inside one can't close
+    a block, an indented one can — while the raw line keeps the `// indirect` marker."""
     requires: dict[str, tuple[Version, bool]] = {}
-    for line in lines:
-        if match := re.match(r"\s*(?:require\s+)?(\S+)\s+(v\S+)", line):
-            module, version = _go_token(match.group(1)), _go_token(match.group(2))
-            if module is not None and version is not None:
-                requires[module] = (Version(version), "// indirect" not in line)
+    block = False
+    for line in text.splitlines():
+        code = line.split("//", 1)[0]
+        if block:
+            if _GO_BLOCK_CLOSE.fullmatch(code):
+                block = False
+            elif match := _GO_REQUIRE_ENTRY.match(code):
+                _go_require(requires, match, line)
+            continue
+        if _GO_REQUIRE_OPEN.fullmatch(code):
+            block = True
+        elif match := _GO_REQUIRE_LINE.match(code):
+            _go_require(requires, match, line)
     return requires
+
+
+def _go_require(requires: dict[str, tuple[Version, bool]], match: re.Match[str], line: str) -> None:
+    module = _go_token(match.group(1), _GO_MODULE_PATH)
+    version = _go_token(match.group(2), _GO_VERSION)
+    if module is not None and version is not None:
+        requires[module] = (Version(version), "// indirect" not in line)
 
 
 def _local_replace_target(target: str) -> bool:
@@ -490,27 +518,39 @@ def _local_replace_target(target: str) -> bool:
     return target.startswith(("./", "../", "/")) or target in (".", "..")
 
 
+def _go_replacement(parts: list[str]) -> str | None:
+    """The replacement as go writes it — a module path, optionally versioned — or None."""
+    if _go_token(parts[0], _GO_MODULE_PATH) is None:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2 and _go_token(parts[1], _GO_VERSION) is not None:
+        return f"{parts[0]} {parts[1]}"
+    return None
+
+
 def _go_replaces(text: str) -> dict[str, str]:
     """module → its replacement as written, across every replace directive form (single
     line, versioned left side, parenthesized block); a local-path target builds the declared
-    module's own code, so it replaces nothing the scan would drop."""
+    module's own code, so it replaces nothing the scan would drop. Comments are cut before
+    the directive is matched, so a `)` inside one can't close a block."""
+    stripped = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
     out: dict[str, str] = {}
-    for directive in _GO_REPLACE_DIRECTIVE.findall(text):
+    for directive in _GO_REPLACE_DIRECTIVE.findall(stripped):
         for line in directive.replace("(", "\n").replace(")", "\n").splitlines():
-            fields = line.split("//", 1)[0].split()
+            fields = line.split()
             if "=>" not in fields:
                 continue
             left = fields[: fields.index("=>")]
-            target = _go_token(" ".join(fields[fields.index("=>") + 1 :]))
+            right = fields[fields.index("=>") + 1 :]
             # only the left side names what is replaced; a versioned left side's version is
             # not compared to the require — a mismatch is rescued end-to-end by the
             # scanned-set check in _hold_replaced (the scan emits the unreplaced pin)
-            if (
-                left
-                and (module := _go_token(left[0]))
-                and target
-                and not _local_replace_target(target)
-            ):
+            if not left or not right or _local_replace_target(right[0]):
+                continue
+            module = _go_token(left[0], _GO_MODULE_PATH)
+            target = _go_replacement(right)
+            if module is not None and target is not None:
                 out[module] = target
     return out
 

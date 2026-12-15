@@ -4,7 +4,6 @@ at the most specific level govulncheck observed. A candidate generator, never a 
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +17,7 @@ from traust_core.v1.models.dependencies import (
     split_candidates,
 )
 from traust_core.v1.models.vocabulary import Ecosystem, ImpactGovulncheck
+from traust_core.v1.providers import CONTROL_BYTES
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.tools.adapter import (
     ScanOutput,
@@ -187,8 +187,6 @@ def _findings(candidates: list[dict[str, Any]], repo: Path) -> list[dict[str, An
 # finished scan only when findings came with it; anything else a scan that did not finish
 # (packages that failed to load, a toolchain mismatch, a crash).
 VULNERABILITIES_FOUND = 3
-# a hostile checkout steers the tool's stderr: C0/escape bytes never reach evidence notes
-_CONTROL_BYTES = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def scan_failure(rc: int, err: str, *, findings: bool) -> str | None:
@@ -197,7 +195,7 @@ def scan_failure(rc: int, err: str, *, findings: bool) -> str | None:
     finished only with `findings`. The stderr tail is bounded and carries no control bytes."""
     if rc == 0 or (rc == VULNERABILITIES_FOUND and findings):
         return None
-    tail = _CONTROL_BYTES.sub(" ", err.strip())[-500:] or "no stderr"
+    tail = CONTROL_BYTES.sub(" ", err.strip())[-500:] or "no stderr"
     return f"govulncheck did not finish (exit {rc}); its output is not a scan result: {tail}"
 
 

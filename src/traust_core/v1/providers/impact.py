@@ -25,6 +25,7 @@ from traust_core.v1.models.vocabulary import (
     ImpactSymbolUsageScan,
     ImpactTier,
 )
+from traust_core.v1.providers import CONTROL_BYTES
 from traust_core.v1.providers.analysis import AnalysisRequest, Step, StepResult
 from traust_core.v1.providers.base import Readiness
 from traust_core.v1.providers.clock import Clock
@@ -536,8 +537,6 @@ GO_GRAPH = (
     "./...",
 )
 _IMPORT_PATH = re.compile(r"[\w~+.\-:@/]+")
-# a hostile checkout steers go list's error text: C0/escape bytes never reach evidence notes
-_CONTROL_BYTES = re.compile(r"[\x00-\x1f\x7f]")
 # A listing past this size is unbounded work no capped worker can hold or parse; reading
 # it as a smaller scope would decide, so a tree this large is a tool gap.
 GO_LIST_MAX_OUTPUT_BYTES = 128 * 1024 * 1024
@@ -679,7 +678,7 @@ class GovulncheckAnalyzer:
                 # a hostile checkout steers go list's error text: control bytes never reach
                 # recorded evidence
                 tail = (
-                    _CONTROL_BYTES.sub("", listing.stderr.decode(errors="replace").strip())[-300:]
+                    CONTROL_BYTES.sub(" ", listing.stderr.decode(errors="replace").strip())[-300:]
                     or "no stderr"
                 )
                 return [], f"go list did not finish (exit {listing.returncode}): {tail}"

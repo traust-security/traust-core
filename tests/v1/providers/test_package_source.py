@@ -4,7 +4,7 @@ extracted tree. Ported from traust-engine main's tests/test_applicability.py."""
 from __future__ import annotations
 
 import io
-import re
+import os
 import tarfile
 import zipfile
 from collections.abc import Callable, Mapping
@@ -643,18 +643,102 @@ def test_go_replaced_pins_hold_a_go_work_replace_too(tmp_path: Path) -> None:
     ]
 
 
-def test_go_replaced_pins_strip_control_bytes_and_cap_tokens(tmp_path: Path) -> None:
-    """A hostile manifest steers what reaches rows, log lines and the database: no control
-    byte, no unbounded token."""
+def test_go_replaced_pins_tokens_follow_gos_grammar_or_drop(tmp_path: Path) -> None:
+    """A token Go's grammar cannot write — an invisible byte, an unbounded run — is dropped
+    on both sides of the join, never stripped into a row, a log line or the database."""
     (tmp_path / "go.mod").write_text(
         "module x\n\n"
         "require golang.org/\x00x/net v0.29.0\n\n"
-        "replace golang.org/\x00x/net => fork.example/" + "a" * 300 + " v1.0.0\n"
+        "replace golang.org/x/net => fork.example/" + "a" * 300 + " v1.0.0\n"
     )
-    [(module, version, target, _direct)] = go_replaced_pins(tmp_path)
-    assert (module, version) == ("golang.org/x/net", "v0.29.0")
-    assert len(target) <= 256
-    assert not re.search(r"[\x00-\x1f\x7f]", " ".join((module, version, target)))
+    assert go_direct_requires(tmp_path) == []
+    assert go_replaced_pins(tmp_path) == []
+
+
+def test_a_token_go_cannot_write_is_dropped_on_both_sides_of_the_join(
+    tmp_path: Path,
+) -> None:
+    """An invisible byte between the module and its version used to key requires by the
+    poisoned name while replaces read clean, so the join missed and the declared pin read
+    absent. Go's grammar validates both sides: the poisoned token drops, the clean pair
+    holds."""
+    (tmp_path / "go.mod").write_text(
+        "module x\n\n"
+        "require golang.org/x/net\ufeff v0.29.0\n"
+        "require golang.org/x/sync v0.8.0\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+        "replace golang.org/x/sync => github.com/example/forked-sync v0.5.0\n"
+    )
+    assert go_direct_requires(tmp_path) == [("golang.org/x/sync", "0.8.0")]
+    assert go_replaced_pins(tmp_path) == [
+        ("golang.org/x/sync", "v0.8.0", "github.com/example/forked-sync v0.5.0", True)
+    ]
+
+
+def test_a_commented_paren_cannot_close_a_replace_block(tmp_path: Path) -> None:
+    """A `)` inside a // comment used to end the directive's block capture at the comment,
+    hiding every replace behind it: comments are cut before structure is matched."""
+    (tmp_path / "go.mod").write_text(
+        "module x\n\n"
+        "require golang.org/x/net v0.29.0\n\n"
+        "replace (\n"
+        "\t// ) anchor\n"
+        "\tgolang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+        ")\n"
+    )
+    assert go_replaced_pins(tmp_path) == [
+        ("golang.org/x/net", "v0.29.0", "github.com/example/forked-net v0.35.0-sec.4", True)
+    ]
+
+
+def test_an_indented_close_and_a_commented_paren_do_not_end_a_require_block(
+    tmp_path: Path,
+) -> None:
+    """Go allows whitespace before a block's closing paren, and a comment may carry one too:
+    neither ends the require block, or every pin behind it reads absent."""
+    (tmp_path / "go.mod").write_text(
+        "module x\n\n"
+        "require (\n"
+        "\t// ) not the close\n"
+        "\tgolang.org/x/net v0.29.0\n"
+        "    )\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+    )
+    assert go_direct_requires(tmp_path) == [("golang.org/x/net", "0.29.0")]
+    assert go_replaced_pins(tmp_path) == [
+        ("golang.org/x/net", "v0.29.0", "github.com/example/forked-net v0.35.0-sec.4", True)
+    ]
+
+
+def test_a_symlinked_or_special_go_mod_holds_nothing(tmp_path: Path) -> None:
+    """The tree reader never follows links and neither does the manifest reader: a symlink
+    holds nothing — to /dev/zero it must not hang the read — and a non-regular file (a FIFO)
+    is refused before any read can block."""
+    real = tmp_path / ".git"  # the walk prunes it: only the link itself is in the tree
+    real.mkdir()
+    (real / "go.mod").write_text(
+        "module x\n\nrequire golang.org/x/net v0.29.0\n\n"
+        "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n"
+    )
+    (tmp_path / "go.mod").symlink_to(real / "go.mod")
+    assert go_replaced_pins(tmp_path) == []
+    assert go_direct_requires(tmp_path) == []
+    (tmp_path / "go.mod").unlink()
+    (tmp_path / "go.mod").symlink_to("/dev/zero")
+    assert go_replaced_pins(tmp_path) == []
+    (tmp_path / "go.mod").unlink()
+    os.mkfifo(tmp_path / "go.mod")
+    assert go_replaced_pins(tmp_path) == []
+
+
+def test_a_go_work_local_path_replace_holds_nothing(tmp_path: Path) -> None:
+    """A workspace replace to the checkout's own code builds the declared module, exactly as
+    a go.mod's does: nothing is held."""
+    (tmp_path / "go.mod").write_text("module x\n\nrequire golang.org/x/net v0.29.0\n")
+    (tmp_path / "go.work").write_text(
+        "go 1.22\n\nuse .\n\nreplace golang.org/x/net => ./staging/x/net\n"
+    )
+    assert go_replaced_pins(tmp_path) == []
 
 
 def test_an_oversized_go_mod_holds_nothing(tmp_path: Path) -> None:
