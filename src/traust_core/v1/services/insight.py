@@ -1728,6 +1728,7 @@ class _Counted:
                         severity=row.severity,
                         cvss_score=row.cvss_score,
                         cvss_source=row.cvss_source,
+                        cvss_publisher=row.cvss_publisher,
                         execution_proven=row.proven,
                         sla_due=row.sla_due,
                     )
@@ -1924,6 +1925,7 @@ def _census_row(view: FindingView) -> FindingCensusRow:
         cvss_score=view.cvss_score,
         sla_due=view.sla_due,
         cvss_source=view.cvss_source,
+        cvss_publisher=view.cvss_publisher,
     )
 
 
@@ -2062,6 +2064,7 @@ class FindingsTrendView:
                 severity=v.effective_severity,
                 cvss_score=v.cvss_score,
                 cvss_source=v.cvss_source,
+                cvss_publisher=v.cvss_publisher,
                 accepted_at=None if last is None else last.occurred_at,
                 accepted_by=None if last is None else last.actor,
                 rationale=last and last.rationale and last.rationale[:_RATIONALE_CHARS],

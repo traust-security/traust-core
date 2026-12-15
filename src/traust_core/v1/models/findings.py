@@ -11,16 +11,16 @@ from typing import Any, Literal, NamedTuple, NewType, Self
 from uuid import UUID
 
 import pydantic
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import ConflictError, ForbiddenError, ValidationError
 from traust_core.v1.models import candidate_formats
 from traust_core.v1.models.artifacts import SchemaView
-from traust_core.v1.models.base import AppendOnly, Entity, Model
+from traust_core.v1.models.base import AppendOnly, Dto, Entity, Model
 from traust_core.v1.models.candidate_formats import SuppressionStatus
 from traust_core.v1.models.common import CodeHash, CodeSpan, RepoPath
-from traust_core.v1.models.cvss import CvssSource, CvssStatement, SelectedCvss
+from traust_core.v1.models.cvss import CvssPublisher, CvssSource, CvssStatement, SelectedCvss
 from traust_core.v1.models.finding_claims import ClaimLocation
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import canonical_json, sha256_hex
@@ -29,11 +29,15 @@ from traust_core.v1.models.vocabulary import (
     ActorKind,
     AliasMatchedBy,
     DecisionReason,
+    DependencyEvidenceLevel,
+    DependencyGap,
     DispositionAssurance,
     DispositionResolution,
     DivergenceReason,
+    Ecosystem,
     EvidenceGrade,
     FindingKind,
+    ImpactClassification,
     OwaspImpactBasis,
     OwaspLlmCategory,
     RestatementReason,
@@ -483,12 +487,51 @@ class RiskRating(Model):
 
 
 class ExposureKey(Model):
-    """A finding a known advisory reaches is identified by (repository, advisory, package)."""
+    """A finding a known advisory reaches is identified by (repository, advisory, package), and
+    whether the package is forked or vendored code (`fork`): its fix differs from an import's.
+    A distro package's key names its distribution too, where its package URL does
+    (`distribution`, traust-contracts#214): one distribution's package is never another's."""
 
     advisory_id: UUID
     advisory: str
     ecosystem: str
     package: str
+    fork: bool = False
+    distribution: str | None = None
+
+
+class StatedPackage(Model):
+    """The package a filing's `finding.dependency` block names (contracts 0011): what intake
+    records the finding against, whether or not its advisory is stored."""
+
+    ecosystem: pydantic.StrictStr | None = None
+    module: pydantic.StrictStr
+    purl: pydantic.StrictStr | None = None
+    # as stated: None when the block doesn't say, which the contract reads as an import
+    fork: pydantic.StrictBool | None = None
+
+    @classmethod
+    def of(cls, dependency: SchemaView | None) -> StatedPackage | None:
+        """The block's package; None when it names no module. A block of another shape is
+        refused, never read as no package."""
+        if dependency is None:
+            return None
+        if not isinstance(dependency, SchemaView):
+            raise ValidationError("a finding's dependency is not an object")
+        if not dependency.module:
+            return None
+        try:
+            return cls(
+                ecosystem=dependency.ecosystem or None,
+                module=dependency.module,
+                purl=dependency.purl,
+                fork=dependency.fork,
+            )
+        except pydantic.ValidationError as e:
+            problems = e.error_count()
+            raise ValidationError(
+                f"a finding's dependency is malformed ({problems} problem(s))"
+            ) from e
 
 
 def _owasp_llm(entry: SchemaView) -> tuple[OwaspLlmCategory, ...]:
@@ -532,12 +575,19 @@ class FindingCandidate(Model):
     cvss_score: Decimal | None = None
     confidence: Confidence | None = None
     exposure: ExposureKey | None = None
+    package: StatedPackage | None = None
     # A policy check: identity is `rule` on `resources` (every resource the check names, located
     # or not), on the locations' paths only when it names none.
     policy: bool = False
     resources: tuple[str, ...] = ()
     finding_id: UUID | None = None  # the recorded finding this report confirms, not a new one
     suppression: Suppression | None = None
+
+    @property
+    def fork(self) -> bool:
+        """Whether the dependency is a fork: the one marker its identity, its row and the
+        rebaseline ladder read (unstated is an import)."""
+        return self.package is not None and self.package.fork is True
 
     @classmethod
     def parse_many(
@@ -647,6 +697,7 @@ class FindingCandidate(Model):
                 if entry.cvss and entry.cvss.score is not None
                 else None
             ),
+            package=StatedPackage.of(getattr(entry, "dependency", None)),
         )
 
     @classmethod
@@ -669,6 +720,7 @@ class FindingCandidate(Model):
                 cvss_score=(
                     Decimal(str(e.cvss.score)) if e.cvss and e.cvss.score is not None else None
                 ),
+                package=StatedPackage.of(getattr(e, "dependency", None)),
             )
             for e in entries
         ]
@@ -723,6 +775,11 @@ class Finding(Entity):
     fingerprint: str
     kind: FindingKind | str | None = Field(default=None, union_mode="left_to_right")
     title: str
+    # the un-hashed inputs of its exposure identity (contracts 0011): its package, a distro
+    # package's distribution (its package URL namespace) and the fork marker; no view carries them
+    package_id: UUID | None = Field(default=None, exclude=True)
+    distribution: str | None = Field(default=None, exclude=True)
+    fork: bool = Field(default=False, exclude=True)
 
 
 # A report's claims can't change after the fact: occurrence and location rows are append-only and
@@ -812,6 +869,14 @@ class Decision(AppendOnly):
     # an admitted challenged vector (D13): a machine's proposal, a person's countersign of a
     # pending one (D17) or core's re-application on a new published Base vector (D18)
     challenged_cvss_vector: str | None = None
+    # a settled rebaseline's move (contracts 0013), on core's own `baseline_rewrite`: the
+    # identity the finding left and the one it took
+    from_fingerprint_algo: str | None = None
+    from_fingerprint: str | None = None
+    to_fingerprint_algo: str | None = None
+    to_fingerprint: str | None = None
+    # the move's audit: the assessment it was settled from, which orders it against reports
+    move_assessment_id: UUID | None = None
 
     # The state projection: stamped at insert, never updated, storage only
     # (serialization-excluded; the repository writes them at insert).
@@ -957,6 +1022,15 @@ class Restatement(Model):
 RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
 # core's own actor for a D18 re-application of an admitted challenged vector
 REAPPLIER = "machine:traust-core-rating"
+# core's own actor for a settled rebaseline's move (its `baseline_rewrite` from -> to)
+REBASELINER = "machine:traust-core-rebaseline"
+MOVE_FIELDS = (
+    "from_fingerprint_algo",
+    "from_fingerprint",
+    "to_fingerprint_algo",
+    "to_fingerprint",
+    "move_assessment_id",
+)
 _JUDGED = (
     "finding_id",
     "assessment_id",
@@ -973,7 +1047,11 @@ def statement_key(decision: Decision) -> StatementKey:
     judged = {k: str(v) if (v := getattr(decision, k)) is not None else None for k in _JUDGED}
     if decision.challenged_cvss_vector is not None:  # only when set: historical keys never move
         judged["challenged_cvss_vector"] = decision.challenged_cvss_vector
-    if decision.actor == REAPPLIER:  # each re-application is its own transition, at its time
+    if decision.from_fingerprint is not None:  # a move, only when set: historical keys never move
+        judged |= {
+            k: str(v) if (v := getattr(decision, k)) is not None else None for k in MOVE_FIELDS
+        }
+    if decision.actor in (REAPPLIER, REBASELINER):  # each is its own transition, at its time
         judged["occurred_at"] = decision.occurred_at.astimezone(UTC).isoformat("T", "milliseconds")
     if decision.reason == DecisionReason.BASELINE_REWRITE:
         judged["artifact_id"] = str(decision.artifact_id) if decision.artifact_id else None
@@ -1544,6 +1622,11 @@ class FindingCvss(Model):
             return None
         return self.selected.source if self.selected is not None else CvssSource.SCANNER
 
+    @property
+    def effective_publisher(self) -> CvssPublisher | None:
+        """The vendor `effective_source` names, when it is a vendor's statement."""
+        return self.selected.publisher if self.selected is not None else None
+
     @pydantic.field_serializer("score", when_used="json")
     def _score(self, value: Decimal | None) -> str | None:
         # the same exact score from every backend: SQLite reads 0E-10 and 7.5000000000
@@ -1602,6 +1685,11 @@ class FindingView(Model):
         if self.cvss is not None:
             return self.cvss.effective_source
         return CvssSource.SCANNER if self.cvss_score is not None else None
+
+    @property
+    def cvss_publisher(self) -> CvssPublisher | None:
+        """The vendor that stated `cvss_score`; None unless `cvss_source` is a vendor."""
+        return self.cvss.effective_publisher if self.cvss is not None else None
 
     def label(self, taxonomy: str) -> str | None:
         return next((fl.label for fl in self.labels if fl.taxonomy == taxonomy), None)
@@ -1718,13 +1806,62 @@ class SkillInput(Model):
     prepared_at: datetime
 
 
+class FindingDependency(Model):
+    """A report or scan row's `finding.dependency` block as its document states it."""
+
+    advisory: str
+    module: str
+    ecosystem: Ecosystem | None = None
+    purl: str | None = None
+    vulnerable_range: str | None = None
+    fixed_version: str | None = None
+    installed_version: str | None = None
+    evidence_level: DependencyEvidenceLevel | None = None
+    classification: ImpactClassification | None = None
+    impact_artifact: str | None = None
+    # a filed match whose impact row would eliminate it: why it stands (contracts gap)
+    gap: DependencyGap | None = None
+    # forked or vendored code kept in the repository, not an imported package (contracts#215)
+    fork: StrictBool | None = None
+
+
+class StatedRow(Dto):
+    """A report or scan row's advisory evidence, parsed from the document at the edge: its
+    `advisory_backed` marker and `dependency` block, the row's other fields ignored."""
+
+    advisory_backed: StrictBool | None = None
+    dependency: FindingDependency | None = None
+
+
+class StatedAdvisory(Model):
+    """What the assessment's own row states of the finding's advisory: its `advisory_backed`
+    marker and `dependency` block (None: the row states it not)."""
+
+    advisory_backed: bool | None = None
+    dependency: FindingDependency | None = None
+
+    @classmethod
+    def of_row(cls, row: StatedRow) -> StatedAdvisory:
+        return cls(advisory_backed=row.advisory_backed, dependency=row.dependency)
+
+
 class TriageItem(Model):
-    """One reported finding to judge: the finding, how this assessment reported it, and where."""
+    """One reported finding to judge: the finding, how this assessment reported it, and where.
+    `stated` is the advisory evidence of every row of the assessment's report or scan bound
+    to it, in row order (one exposure may span pins); None when no readable row is bound, so
+    an absent gap is unknown, never known absent. When the evidence is incomplete (a bound row
+    or a whole document can't be read, or a row binds this finding and another at once), the
+    readable rows stand
+    only if one of them states a gap (nothing missing can take a gap away); otherwise `stated`
+    is None."""
 
     finding: Finding
+    # the finding's dependency is forked or vendored code, not an imported package
+    fork: bool = False
     occurrence: Occurrence
     locations: tuple[Location, ...] = ()
     precedents: tuple[Precedent, ...] = ()
+    stated: tuple[StatedAdvisory, ...] | None = None
 
 
 class TriageInput(SkillInput):

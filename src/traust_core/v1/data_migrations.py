@@ -37,7 +37,8 @@ import contextlib
 import hashlib
 import inspect
 import logging
-from collections.abc import Callable, Iterable
+import re
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -45,7 +46,8 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from traust_core.v1 import contracts
-from traust_core.v1.errors import ConfigError
+from traust_core.v1.errors import ConfigError, StoreRefused
+from traust_core.v1.models.findings import MOVE_FIELDS
 from traust_core.v1.repositories.sql import Dialect, on_driver_connection
 
 if TYPE_CHECKING:
@@ -196,10 +198,11 @@ def run_data_channel(engine: Engine, *, local: bool, cvss: AdvisoryCvssReader | 
             names,
             extra={"operation": "store.bootstrap", "outcome": "refused_pending_data"},
         )
-        raise ConfigError(
+        raise StoreRefused(
             f"the database is behind the data channel ({len(waiting)} pending: {names}): "
             "a configured database's data migrations are its deployment's - apply them "
-            "through traust_core.v1.data_migrations.run with its owners"
+            "with `traust-server db upgrade --apply` (Context.apply_data_migrations()) "
+            "with its owners"
         )
 
 
@@ -245,22 +248,73 @@ def run(engine: Engine, *, cvss: AdvisoryCvssReader | None) -> list[DataMigratio
     """Apply pending entries; each commits its work, then its stamp. `cvss` reads the
     advisories' authority scores, so a restamped severity is the views' own."""
     applied: list[DataMigration] = []
-    with engine.begin() as conn:
-        conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
-    for entry in pending(engine):
-        entry.fn(engine, cvss)
+    with _one_runner(engine):
         with engine.begin() as conn:
-            conn.exec_driver_sql(
-                _insert(engine),
-                (entry.name, entry.sha256),
-            )
-        applied.append(entry)
+            conn.exec_driver_sql(_STAMP_DDL[engine.dialect.name])
+        for entry in pending(engine):
+            try:
+                entry.fn(engine, cvss)
+                with engine.begin() as conn:
+                    conn.exec_driver_sql(_insert(engine), (entry.name, entry.sha256))
+                    recorded = conn.exec_driver_sql(_stamp_of(engine), (entry.name,)).scalar_one()
+            except Exception as error:
+                # the driver's text can carry the statement: the entry and the error's class
+                raise DataMigrationError(
+                    f"data migration {entry.name} failed ({type(error).__name__})"
+                ) from error
+            if recorded != entry.sha256:  # another runner stamped another revision meanwhile
+                raise DataMigrationError(
+                    f"data migration {entry.name} was stamped with another revision while it ran"
+                )
+            applied.append(entry)
     return applied
+
+
+@contextlib.contextmanager
+def _one_runner(engine: Engine) -> Iterator[None]:
+    """One data-channel runner per database: an overlapping deploy job waits, then finds the
+    entries stamped. A local store's opens are serialized in its process."""
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    conn: sa.Connection | None = None
+    try:
+        conn = engine.connect()
+        conn.exec_driver_sql("SELECT pg_advisory_lock(hashtext('traust-core:data-channel'))")
+        conn.commit()
+    except Exception as error:
+        if conn is not None:  # the lock may be held already: end the session, never pool it
+            with contextlib.suppress(Exception):
+                conn.invalidate()
+        raise DataMigrationError(
+            f"could not take the data channel's runner lock ({type(error).__name__})"
+        ) from error
+    with conn:
+        try:
+            yield
+        finally:
+            try:
+                conn.exec_driver_sql(
+                    "SELECT pg_advisory_unlock(hashtext('traust-core:data-channel'))"
+                )
+                conn.commit()
+            except Exception as error:
+                # end the session, never pool it holding the lock; the stamped entries stand
+                conn.invalidate()
+                log.warning("data channel: runner lock release failed (%s)", type(error).__name__)
+
+
+def _stamp_of(engine: Engine) -> str:
+    placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
+    return f"SELECT sha256 FROM core_upgrade WHERE name = {placeholder}"
 
 
 def _insert(engine: Engine) -> str:
     placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
-    return f"INSERT INTO core_upgrade (name, sha256) VALUES ({placeholder}, {placeholder})"
+    return (
+        f"INSERT INTO core_upgrade (name, sha256) VALUES ({placeholder}, {placeholder}) "
+        "ON CONFLICT (name) DO NOTHING"
+    )
 
 
 _STAMP_TABLE = {Dialect.POSTGRES: "traust.db_upgrade", Dialect.SQLITE: "db_upgrade"}
@@ -308,16 +362,200 @@ def channel_stamped(engine: Engine) -> bool:
 # A shipped script without a sentinel (a later core predates this map) is
 # never stamped here, only run. One column is a proof of presence, not of
 # shape: a store whose columns arrived by hand is its operator's to resolve.
-_CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, str, str, bool], ...] = (
-    ("0001_repository_disposition", "repository", "disposition", False),
-    ("0002_finding_state_columns", "decision", "folded_state", False),
-    ("0003_run_order_input", "run_order", "input_artifact_id", True),
-    ("0004_run_order_lease_generation", "run_order", "lease_generation", True),
-    ("0005_component_target_purl", "assessment", "target_purl", False),
-    ("0006_finding_current_validity", "finding", "current_validity", False),
-    ("0007_decision_challenged_cvss_vector", "decision", "challenged_cvss_vector", False),
-    ("0008_finding_current_cvss_score", "finding", "current_cvss_score", False),
-    ("0009_artifact_role", "artifact", "role", False),
+# A script that adds no column is proved by the object it creates instead
+# (its PostgreSQL constraint, every SQLite trigger it installs on its table).
+_Sentinel = Callable[[sa.Inspector, bool], bool]
+
+
+def _column(table: str, column: str, ops: bool = False) -> _Sentinel:
+    def carries(inspector: sa.Inspector, postgres: bool) -> bool:
+        schema = ("traust_ops" if ops else "traust") if postgres else None
+        qualified = table if postgres else (f"ops_{table}" if ops else table)
+        return inspector.has_table(qualified, schema=schema) and any(
+            c["name"] == column for c in inspector.get_columns(qualified, schema=schema)
+        )
+
+    return carries
+
+
+def _object(table: str, constraint: str, triggers: tuple[str, ...]) -> _Sentinel:
+    def carries(inspector: sa.Inspector, postgres: bool) -> bool:
+        if postgres:
+            if not inspector.has_table(table, schema="traust"):
+                return False
+            checks = inspector.get_check_constraints(table, schema="traust")
+            return any(c["name"] == constraint for c in checks)
+        # every trigger the script installs, each on its table: one name alone
+        # would stamp the script while the runner never installs the rest
+        with inspector.bind.connect() as connection:
+            installed = {
+                str(name)
+                for (name,) in connection.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?",
+                    (table,),
+                )
+            }
+        return set(triggers) <= installed
+
+    return carries
+
+
+_PG_TRIGGERS = (
+    "SELECT c.relname, t.tgname, t.tgenabled FROM pg_trigger t "
+    "JOIN pg_class c ON c.oid = t.tgrelid "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'traust'"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Triggers:
+    """Every one of a script's guards, by (table, trigger), each on its own table (and, on
+    PostgreSQL, firing for ordinary sessions: enabled, never replica-only): one name alone
+    would stamp a script the runner never finished."""
+
+    postgres: tuple[tuple[str, str], ...]
+    sqlite: tuple[tuple[str, str], ...]
+
+    def __call__(self, inspector: sa.Inspector, postgres_store: bool) -> bool:
+        with inspector.bind.connect() as connection:
+            if postgres_store:
+                rows = connection.exec_driver_sql(_PG_TRIGGERS)
+                found = {(table, name) for table, name, enabled in rows if enabled in ("O", "A")}
+                return set(self.postgres) <= found
+            rows = connection.exec_driver_sql(
+                "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'"
+            )
+            return set(self.sqlite) <= {(table, name) for name, table in rows}
+
+    def partly(self, inspector: sa.Inspector, postgres_store: bool) -> bool:
+        """Whether a PostgreSQL store has any of the guards, enabled or not: its script creates
+        each unconditionally, so it can't run over one (SQLite's creates only those missing)."""
+        if not postgres_store:
+            return False
+        with inspector.bind.connect() as connection:
+            found = {(table, name) for table, name, _ in connection.exec_driver_sql(_PG_TRIGGERS)}
+        return bool(set(self.postgres) & found)
+
+
+def _triggers(postgres: Sequence[tuple[str, str]], sqlite: Sequence[tuple[str, str]]) -> _Triggers:
+    return _Triggers(tuple(postgres), tuple(sqlite))
+
+
+def _guarding(table: str, triggers: tuple[str, str], column: str) -> _Sentinel:
+    """A script's recreated guard (PostgreSQL's trigger, SQLite's), proved by its definition
+    naming `column`: the older guard of the same name doesn't (and, on PostgreSQL, firing for
+    ordinary sessions)."""
+    postgres_trigger, sqlite_trigger = triggers
+
+    def carries(inspector: sa.Inspector, postgres_store: bool) -> bool:
+        with inspector.bind.connect() as connection:
+            if postgres_store:
+                found = connection.exec_driver_sql(
+                    "SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t "
+                    "JOIN pg_class c ON c.oid = t.tgrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'traust' AND c.relname = %(table)s "
+                    "AND t.tgname = %(name)s AND t.tgenabled IN ('O', 'A')",
+                    {"table": table, "name": postgres_trigger},
+                ).scalar()
+            else:
+                found = connection.exec_driver_sql(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                    "AND tbl_name = ? AND name = ?",
+                    (table, sqlite_trigger),
+                ).scalar()
+        return found is not None and re.search(rf"\b{column}\b", str(found)) is not None
+
+    return carries
+
+
+@dataclass(frozen=True, slots=True)
+class _Every:
+    """A script that adds columns and guards: proved by all of them. A store carrying some
+    but not all (`partly`) can't take the script again, its columns being there already."""
+
+    parts: tuple[_Sentinel, ...]
+
+    def __call__(self, inspector: sa.Inspector, postgres_store: bool) -> bool:
+        return all(part(inspector, postgres_store) for part in self.parts)
+
+    def partly(self, inspector: sa.Inspector, postgres_store: bool) -> bool:
+        return any(part(inspector, postgres_store) for part in self.parts)
+
+
+def _every(*sentinels: _Sentinel) -> _Every:
+    return _Every(sentinels)
+
+
+def _some(carries: _Sentinel, inspector: sa.Inspector, postgres_store: bool) -> bool:
+    """Whether the store carries any of a script's objects: all of them, or part of a script
+    proved by several."""
+    if isinstance(carries, _Every):
+        return carries.partly(inspector, postgres_store)
+    return carries(inspector, postgres_store) or (
+        isinstance(carries, _Triggers) and carries.partly(inspector, postgres_store)
+    )
+
+
+_ADVISORY_GUARDS = ("advisory", "advisory_package")
+
+
+_CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
+    ("0001_repository_disposition", _column("repository", "disposition")),
+    ("0002_finding_state_columns", _column("decision", "folded_state")),
+    ("0003_run_order_input", _column("run_order", "input_artifact_id", ops=True)),
+    ("0004_run_order_lease_generation", _column("run_order", "lease_generation", ops=True)),
+    ("0005_component_target_purl", _column("assessment", "target_purl")),
+    ("0006_finding_current_validity", _column("finding", "current_validity")),
+    ("0007_decision_challenged_cvss_vector", _column("decision", "challenged_cvss_vector")),
+    ("0008_finding_current_cvss_score", _column("finding", "current_cvss_score")),
+    ("0009_artifact_role", _column("artifact", "role")),
+    (
+        "0010_artifact_role_report",
+        _object(
+            "artifact",
+            "chk_artifact_role_report",
+            (
+                "artifact_role_report_insert",
+                "artifact_role_report_update",
+                "artifact_reject_rowid_update",
+            ),
+        ),
+    ),
+    ("0011_finding_package", _column("finding", "package_id")),
+    (
+        "0012_advisory_append_only",
+        _triggers(
+            [
+                (t, f"{t}_reject_{guard}")
+                for t in _ADVISORY_GUARDS
+                for guard in ("mutation", "truncate")
+            ],
+            [
+                (t, f"{t}_reject_{guard}")
+                for t in _ADVISORY_GUARDS
+                for guard in ("replace", "rowid_replace", "nonpositive_rowid", "update", "delete")
+            ],
+        ),
+    ),
+    (
+        "0013_decision_rebaseline_move",
+        _every(
+            *(_column("decision", column) for column in MOVE_FIELDS),
+            _guarding(
+                "decision",
+                ("decision_reject_mutation", "decision_reject_update"),
+                "to_fingerprint",
+            ),
+            _triggers(
+                [("decision", "decision_reject_delete")],
+                [
+                    ("decision", f"decision_reject_{guard}")
+                    for guard in ("reused_id", "replace", "rowid_replace", "nonpositive_rowid")
+                ],
+            ),
+        ),
+    ),
 )
 
 
@@ -333,24 +571,31 @@ class ChannelPlan:
 
 def _verified_prefix(engine: Engine, shipped: list[contracts.Upgrade]) -> list[contracts.Upgrade]:
     """The prefix of the shipped channel the store verifiably carries, in order."""
-    dialect = Dialect.of(engine)
-    postgres = dialect == Dialect.POSTGRES
+    postgres = Dialect.of(engine) == Dialect.POSTGRES
     inspector = sa.inspect(engine)
     by_name = {upgrade.name: upgrade for upgrade in shipped}
     verified: list[contracts.Upgrade] = []
-    for name, table, column, ops in _CHANNEL_PREFIX_SENTINELS:
+    sentinels = iter(_CHANNEL_PREFIX_SENTINELS)
+    for name, carries in sentinels:
         upgrade = by_name.get(name)
         if upgrade is None:
-            break
-        schema = ("traust_ops" if ops else "traust") if postgres else None
-        qualified = table if postgres else (f"ops_{table}" if ops else table)
-        columns = (
-            inspector.get_columns(qualified, schema=schema)
-            if inspector.has_table(qualified, schema=schema)
-            else []
-        )
-        if not any(c["name"] == column for c in columns):
-            break
+            return verified
+        if not carries(inspector, postgres):
+            # the runner would replay every later script, so a store carrying one of them
+            # lacks an earlier script's objects (dropped or disabled since): refused, never
+            # half-replayed
+            later = [n for n, c in sentinels if n in by_name and _some(c, inspector, postgres)]
+            if isinstance(carries, (_Every, _Triggers)) and _some(carries, inspector, postgres):
+                later = [*later, name]
+            if later:
+                carried = f"part of {name}" if later[0] == name else later[0]
+                log.error("store refused: it carries %s but lacks %s's objects", carried, name)
+                raise StoreRefused(
+                    f"the store carries {carried} but lacks {name}'s objects (missing or "
+                    f"disabled): restore them as {name} creates them before it joins the "
+                    "upgrade channel"
+                )
+            return verified
         verified.append(upgrade)
     return verified
 
@@ -381,7 +626,7 @@ def _stamp_verified(
                 f"VALUES ('{upgrade.name}', '{upgrade.sha256}')"
             )
         dbapi.execute("COMMIT")  # type: ignore[attr-defined]
-    except Exception:
+    except Exception as failure:
         with contextlib.suppress(Exception):  # rollback is best-effort
             dbapi.execute("ROLLBACK")  # type: ignore[attr-defined]
         try:
@@ -391,8 +636,11 @@ def _stamp_verified(
                     f"SELECT name, sha256 FROM {stamp_table}"
                 ).fetchall()
             }
-        except Exception:
-            raise  # no table, nothing read as enrolled: the failure stands alone
+        except Exception as lookup:
+            # no table to confirm a winner: the stamping's own failure, its cause kept and the
+            # lookup chained behind it
+            failure.add_note(f"the stamp table could not be read back ({type(lookup).__name__})")
+            raise failure from (failure.__cause__ or lookup)
         if verified and all(stamped.get(upgrade.name) == upgrade.sha256 for upgrade in verified):
             return []  # a concurrent open stamped the store first
         # an empty table after a crash reads as nothing enrolled, so the next
@@ -456,7 +704,7 @@ def run_channel(engine: Engine, *, local: bool) -> list[contracts.Upgrade]:
                 "count": len(pending),
             },
         )
-        raise ConfigError(
+        raise StoreRefused(
             f"the database is behind the db contract ({len(pending)} upgrade(s) pending: "
             f"{upgrade_plan(pending)}): a configured database's upgrades are its "
             "deployment's - plan them with Context.pending_db_upgrades(), apply with "

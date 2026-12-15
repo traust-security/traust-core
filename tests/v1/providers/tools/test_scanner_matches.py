@@ -272,3 +272,37 @@ def test_a_scanner_gap_carries_only_the_coverage_gap_never_a_verdict(verdict: ob
         ScannerGap(scanner=MatchScanner.OSV, gap=verdict, failure=FailureReason.ERROR)
     gap = ScannerGap(scanner=MatchScanner.OSV, failure=FailureReason.ERROR)
     assert gap.model_dump(mode="json")["gap"] == "coverage_unknown"
+
+
+def _osv(**more: object) -> dict[str, object]:
+    stated = {
+        "osv_id": "GHSA-a",
+        "ecosystem": "npm",
+        "package": "example-widget",
+        "found_version": "1.0.0",
+        "version_basis": "locked",
+    }
+    return {"candidates": [stated | more]}
+
+
+@pytest.mark.parametrize("sources", [7, "lockfile", {"path": "package-lock.json"}, None])
+def test_an_osv_candidate_states_locations_only_as_a_list_of_paths(sources: object) -> None:
+    """`sources` is untyped data: only a list's non-empty strings are locations. A number, a
+    string (never split into characters) or an object leaves none, and never stops the read."""
+    [match], _ = from_osv(_osv(sources=sources))
+    assert match.locations == ()
+    [listed], _ = from_osv(_osv(sources=["package-lock.json", 7, "", "package-lock.json"]))
+    assert listed.locations == ("package-lock.json",)
+
+
+@pytest.mark.parametrize(
+    "purl",
+    [7, "not a purl", "pkg:npm/another-widget@1.0.0", "pkg:pypi/example-widget@1.0.0"],
+)
+def test_a_scanner_purl_naming_no_package_of_the_match_is_left_out(purl: object) -> None:
+    """A purl is carried only when it parses and names the matched package in its ecosystem:
+    anything else would be refused by report intake once copied to the dependency block."""
+    [match], _ = from_osv(_osv(purl=purl))
+    assert match.purl is None
+    [named], _ = from_osv(_osv(purl="pkg:npm/Example-Widget@1.0.0"))
+    assert named.purl == "pkg:npm/Example-Widget@1.0.0"  # npm names ignore case

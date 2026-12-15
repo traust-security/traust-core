@@ -17,7 +17,7 @@ import yaml
 from tests.v1.conftest import NoCheckouts
 from tests.v1.providers.tools.opengrep_fixtures import native_output, write_rule
 from traust_core.v1.context.documents import yaml_documents
-from traust_core.v1.errors import ScannerError, ScannerFailure, ValidationError
+from traust_core.v1.errors import ScannerError, ScannerFailure, ServiceError, ValidationError
 from traust_core.v1.models.rule_mining import RuleFile, SweepRepo
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.process import (
@@ -1583,3 +1583,49 @@ def test_the_skeleton_check_never_renders_a_non_string_pattern(
     skeleton.write_text(skeleton.read_text().replace("dangerous($X)", "'  TODO: author'"))
     with checked_rules([skeleton], NativeRunner(), load=yaml_documents, offline=offline) as checked:
         assert "example-rule is an unauthored skeleton" in checked.report.checks[0].detail
+
+
+class _NeverRuns:
+    def run(self, argv: Sequence[str], **kwargs: Any) -> ProcessResult:
+        raise AssertionError("opengrep must not start without its temp dir")
+
+
+class _Records:
+    def __init__(self) -> None:
+        self.env: dict[str, str] = {}
+
+    def run(self, argv: Sequence[str], **kwargs: Any) -> ProcessResult:
+        self.env = kwargs["env"]
+        return ProcessResult(tuple(argv), 0, b"", b"", 0.0)
+
+
+def test_run_opengrep_without_a_temp_dir_is_a_service_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full or unwritable temp dir fails like a process that could not start, so callers'
+    ServiceError handling (scanner failures, optional-rule refusals) still applies."""
+    real = tempfile.mkdtemp
+
+    def mkdtemp(
+        suffix: str | None = None, prefix: str | None = None, dir: str | None = None
+    ) -> str:
+        if prefix == "opengrep-run-":
+            raise OSError(28, "No space left on device")
+        return real(suffix, prefix, dir)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+    with pytest.raises(ServiceError, match="no temp dir"):
+        quality.run_opengrep(_NeverRuns(), ["opengrep", "scan"])  # type: ignore[arg-type]
+
+
+def test_a_temp_dir_that_cannot_be_removed_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(shutil, "rmtree", lambda *a, **k: None)
+    runner = _Records()
+    with caplog.at_level("WARNING", logger=quality.__name__):
+        quality.run_opengrep(runner, ["opengrep", "scan"], check=False)  # type: ignore[arg-type]
+    left = Path(runner.env["TMPDIR"])
+    assert left.parent == tmp_path and left.is_dir()
+    assert f"opengrep temp dir could not be removed: {left}" in caplog.text

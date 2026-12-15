@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Any, Generic, Protocol, TypeVar
@@ -180,9 +180,9 @@ def _record_imported_with_status(
 
 
 def stored_bytes(objects: ObjectStore, row: Artifact) -> bytes:
-    """An artifact row's bytes, checked against the digest it was recorded with."""
-    ref = objects.stat(ObjectKey.parse(row.uri))
-    return objects.get(replace(ref, sha256=row.digest))
+    """An artifact row's bytes, checked against the digest it was recorded with: one read of
+    the object (a `stat` first would read it all again on the local and S3 stores)."""
+    return objects.read(ObjectKey.parse(row.uri), row.digest)
 
 
 class ArtifactLane:

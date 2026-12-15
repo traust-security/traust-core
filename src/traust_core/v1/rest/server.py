@@ -14,6 +14,7 @@ from pathlib import Path
 
 from traust_core.v1.context import Config, Context, StoreState
 from traust_core.v1.context.serve import hand_config, hand_role, handed_config, handed_role
+from traust_core.v1.data_migrations import DataMigration, DataMigrationError
 from traust_core.v1.errors import ConfigError
 from traust_core.v1.models.operations import WorkerId
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
@@ -167,13 +168,14 @@ def _token(config: Config, identity: str, *, machine: bool) -> str:
 
 
 def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
-    """Plan the store's db-contract upgrades; ``--apply`` runs them, the operator's call.
+    """Plan the store's db-contract upgrades and data-channel entries; ``--apply`` runs them,
+    the operator's call.
 
     The command an operator (or deploy job) runs against a pinned store: names, hashes and
     declared destructive reasons first, application only when asked, destructive work only
     when acknowledged. A store from before the channel starts on it verified: the plan shows
-    what it carries (stamped) and what the runner applies, in order. Exit 0: current, applied,
-    or no local store yet. Exit 1:
+    what it carries (stamped) and what the runner applies, in order. The data channel applies
+    after the db contract's scripts. Exit 0: current, applied, or no local store yet. Exit 1:
     pending without ``--apply``, an empty configured database (its deployment provisions
     it), or a channel refusal.
     """
@@ -194,6 +196,7 @@ def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
                 "command (core README, Two setups, one API)"
             )
             return 1
+        waiting = context.pending_data_migrations()
         if status.state is StoreState.PRE_CHANNEL:
             verified, remainder = context.channel_plan()
             if not args.apply:
@@ -208,38 +211,56 @@ def _db_upgrade(context: Context, args: argparse.Namespace) -> int:
                 for upgrade in remainder:
                     mark = f"  [destructive: {upgrade.destructive}]" if upgrade.destructive else ""
                     print(f"    {upgrade.name}  sha256:{upgrade.sha256[:12]}{mark}")
+                _print_data_plan(waiting)
                 print("rerun with --apply to bring it on")
                 if any(upgrade.destructive for upgrade in remainder):
                     print("(the destructive scripts apply only with --allow-destructive)")
                 return 1
             applied = context.apply_db_upgrades(allow_destructive=args.allow_destructive)
-            ran = applied[len(verified) :]
+            # by name, not by the plan's count: a concurrent open may have stamped them first
+            carried = {upgrade.name for upgrade in verified}
+            stamped = [upgrade for upgrade in applied if upgrade.name in carried]
+            ran = [upgrade for upgrade in applied if upgrade.name not in carried]
             print(
-                f"on the channel: {len(verified)} script(s) stamped as applied (verified): "
-                f"{', '.join(upgrade.name for upgrade in verified) or 'nothing'}"
+                f"on the channel: {len(stamped)} script(s) stamped as applied (verified): "
+                f"{', '.join(upgrade.name for upgrade in stamped) or 'nothing'}"
             )
             print(
                 f"applied {len(ran)} upgrade(s): "
                 f"{', '.join(upgrade.name for upgrade in ran) or 'nothing'}"
             )
-            return 0
-        if not status.pending:
-            print("up to date")
-            return 0
-        print(f"{len(status.pending)} upgrade(s) pending:")
-        for upgrade in status.pending:
-            mark = f"  [destructive: {upgrade.destructive}]" if upgrade.destructive else ""
-            print(f"  {upgrade.name}  sha256:{upgrade.sha256[:12]}{mark}")
-        if not args.apply:
-            print("pending upgrades - rerun with --apply to run them")
-            return 1
-        applied = context.apply_db_upgrades(allow_destructive=args.allow_destructive)
-    except ConfigError as error:
+        else:
+            if not status.pending and not waiting:
+                print("up to date")
+                return 0
+            if status.pending:
+                print(f"{len(status.pending)} upgrade(s) pending:")
+            for upgrade in status.pending:
+                mark = f"  [destructive: {upgrade.destructive}]" if upgrade.destructive else ""
+                print(f"  {upgrade.name}  sha256:{upgrade.sha256[:12]}{mark}")
+            _print_data_plan(waiting)
+            if not args.apply:
+                print("pending upgrades - rerun with --apply to run them")
+                return 1
+            if status.pending:
+                applied = context.apply_db_upgrades(allow_destructive=args.allow_destructive)
+                names = ", ".join(upgrade.name for upgrade in applied) or "nothing"
+                print(f"applied {len(applied)} upgrade(s): {names}")
+        if waiting:
+            entries = context.apply_data_migrations()
+            names = ", ".join(entry.name for entry in entries) or "nothing"
+            print(f"applied {len(entries)} data migration(s): {names}")
+    except (ConfigError, DataMigrationError) as error:
         print(str(error), file=sys.stderr)
         return 1
-    names = ", ".join(upgrade.name for upgrade in applied) or "nothing"
-    print(f"applied {len(applied)} upgrade(s): {names}")
     return 0
+
+
+def _print_data_plan(waiting: list[DataMigration]) -> None:
+    if waiting:
+        print(f"{len(waiting)} data migration(s) pending, applied after the upgrades:")
+    for entry in waiting:
+        print(f"  {entry.name}  sha256:{entry.sha256[:12]}")
 
 
 def _parser() -> argparse.ArgumentParser:

@@ -50,20 +50,43 @@ class FingerprintInput(Model):
     cwe: str | None = None
     check_id: str | None = None
     locations: tuple[FingerprintLocation, ...] = ()
+    # the finding's dependency is a fork (`dependency.fork`), never an import of the package
+    fork: bool = False
+    # the distro package's distribution (`pkg:rpm/vendor-a/x`: `vendor-a`), only when one is set
+    distribution: str | None = None
 
     @classmethod
     def from_report(cls, finding: Mapping[str, Any], repo: str | None) -> FingerprintInput:
         def text(value: object) -> str | None:
             return value if isinstance(value, str) else None
 
+        dependency = finding.get("dependency")
         return cls(
+            distribution=_stated_distribution(dependency),
             repo=repo or "",
             cwes=tuple(c for c in finding.get("cwes") or () if isinstance(c, str)),
             cwe=text(finding.get("cwe")),
             check_id=text(finding.get("check_id")),
+            fork=isinstance(dependency, Mapping) and dependency.get("fork") is True,
             locations=tuple(
                 FingerprintLocation(path=text(loc.get("path")), resource=text(loc.get("resource")))
                 for loc in finding.get("locations") or ()
                 if isinstance(loc, Mapping)
             ),
         )
+
+
+def _stated_distribution(dependency: object) -> str | None:
+    """The distribution a dependency block's purl names for its module (`pkg:rpm/vendor-a/x`:
+    `vendor-a`), as intake keys a distro package's path finding (`stated_purl`); None else."""
+    from traust_core.v1.models.purl import stated_purl  # models.purl imports this module
+
+    if not isinstance(dependency, Mapping) or not isinstance(
+        module := dependency.get("module"), str
+    ):
+        return None
+    ecosystem = dependency.get("ecosystem") or None
+    if ecosystem is not None and not isinstance(ecosystem, str):
+        return None
+    purl = stated_purl(dependency.get("purl"), module, ecosystem)
+    return purl.distribution if purl is not None else None

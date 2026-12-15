@@ -7,8 +7,8 @@ from uuid import UUID
 from traust_core.v1.models.dependencies import AdvisoryPackage
 from traust_core.v1.repositories.tables import (
     TRAUST,
-    MutableRecordRepository,
-    SqlMutableRepository,
+    RecordRepository,
+    SqlTableRepository,
     TableSpec,
     uuid_column,
 )
@@ -18,7 +18,9 @@ ADVISORY_PACKAGE = TableSpec(
 )
 
 
-class AdvisoryPackageRepository(MutableRecordRepository[AdvisoryPackage], Protocol):
+class AdvisoryPackageRepository(RecordRepository[AdvisoryPackage], Protocol):
+    """Append-only (contracts 0012): a row is added once and never changed or removed."""
+
     def find(self, advisory_id: UUID, package_id: UUID) -> AdvisoryPackage | None: ...
     def list_for_advisory(self, advisory_id: UUID) -> list[AdvisoryPackage]: ...
     def list_for_advisories(self, advisory_ids: Collection[UUID]) -> list[AdvisoryPackage]: ...
@@ -27,7 +29,7 @@ class AdvisoryPackageRepository(MutableRecordRepository[AdvisoryPackage], Protoc
     def get_or_add(self, record: AdvisoryPackage) -> AdvisoryPackage: ...
 
 
-class SqlAdvisoryPackageRepository(SqlMutableRepository[AdvisoryPackage]):
+class SqlAdvisoryPackageRepository(SqlTableRepository[AdvisoryPackage]):
     spec = ADVISORY_PACKAGE
     record = AdvisoryPackage
 

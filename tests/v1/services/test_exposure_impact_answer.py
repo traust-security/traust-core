@@ -61,7 +61,7 @@ from traust_core.v1.providers.tools import ToolRequest
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
 from traust_core.v1.services.artifact_publishing import ArtifactPublisher, PublishSpec, PublishSpecs
-from traust_core.v1.services.exposure import ExposureService
+from traust_core.v1.services.exposure import ExposureService, StoredPackages
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 from traust_core.v1.services.operations import OpsService
 from traust_core.v1.services.portfolio import Inventory, PortfolioPolicy, PortfolioService
@@ -141,7 +141,7 @@ def exposure(
     uow = SqlTraustUnitOfWork(engine)
     return ExposureService(
         uow,
-        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),
+        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages()),
         feeds=ProviderRegistry[FeedProvider]("feed"),
         objects=objects,
         advisories=Lookup(*(records or (LODASH,))),  # type: ignore[arg-type]

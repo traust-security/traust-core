@@ -23,6 +23,7 @@ from traust_core.v1.models.dependencies import (
     VersionKey,
     version_key,
 )
+from traust_core.v1.models.vocabulary import BelowRangeVerdict as BelowRangeVerdict
 from traust_core.v1.models.vocabulary import Ecosystem
 
 MAX_PATCHES = 6  # a fix often has one commit per release branch
@@ -253,12 +254,6 @@ class BelowRangeInput(Model):
     packets: tuple[Packet, ...]
     coverage_gaps: tuple[CoverageGap, ...]
     status: BelowRangeStatus
-
-
-class BelowRangeVerdict(StrEnum):
-    APPLICABLE = "applicable"
-    NOT_APPLICABLE = "not_applicable"
-    UNDETERMINED = "undetermined"
 
 
 class BelowRangeScan(Model):

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 from traust_core.v1.models.assessment import CensusAssessment
-from traust_core.v1.models.cvss import CvssScore, CvssSource
+from traust_core.v1.models.cvss import CvssPublisher, CvssScore, CvssSource
 from traust_core.v1.models.findings import (
     CensusDecision,
     Disposition,
@@ -73,6 +73,7 @@ class FindingCensusRow:
     cvss_score: Decimal | None
     sla_due: datetime | None
     cvss_source: CvssSource | None = None
+    cvss_publisher: CvssPublisher | None = None
     # closed as false_positive state, judged not_affected: the rollup counts it apart
     not_affected: bool = False
 
@@ -336,4 +337,5 @@ class FindingCensus:
                 if chosen is not None
                 else CvssSource.SCANNER
             ),
+            cvss_publisher=None if published is None or chosen is None else chosen.publisher,
         )

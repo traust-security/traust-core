@@ -17,11 +17,14 @@ from traust_core.v1.models.findings import (
     Decision,
     Finding,
     FindingExternalRef,
+    FindingSort,
     RecordDecision,
     Restatement,
     ReviewFilter,
+    SortDirection,
 )
 from traust_core.v1.models.identity import IdentitySource, Principal, Role
+from traust_core.v1.models.integrity import Fingerprint
 from traust_core.v1.models.vocabulary import (
     ActorKind,
     EvidenceGrade,
@@ -633,6 +636,58 @@ def test_retained_claim_candidate_query_at_volume(explained: Profile) -> None:
     assert statement.execution_ms < 100, statement.plan
 
 
+def test_rebaseline_moves_query_at_volume(explained: Profile) -> None:
+    """A document read takes its admitted findings' recorded moves once (`row_candidates`)."""
+
+    def lookup(unit: SqlTraustUnitOfWork) -> None:
+        finding_id = _decision(unit).finding_id
+        assert unit.decisions.list_moves([finding_id]) == []
+
+    *_, moves = explained(lookup)  # the finding's lookups first, then the moves
+    fast(moves, "idx_decision_finding_occurred", 5)
+
+
+def test_the_moves_clock_check_at_volume(explained: Profile) -> None:
+    """Admitting a finding checks the clock against its newest recorded move (`accept`)."""
+
+    def check(unit: SqlTraustUnitOfWork) -> None:
+        finding_id = _decision(unit).finding_id
+        assert unit.decisions.newest_move_lead([finding_id]) is None
+
+    *_, clock = explained(check)  # the finding's lookups first, then the clock
+    fast(clock, "idx_decision_finding_occurred", 5)
+
+
+def test_a_claims_re_key_updates_one_finding_by_its_key_at_volume(explained: Profile) -> None:
+    """D37's re-key is a compare-and-set on the finding's primary key (`FindingIntake._rekey`)."""
+
+    def rekey(unit: SqlTraustUnitOfWork) -> None:
+        finding = _finding(unit)
+        assert finding.id is not None
+        elsewhere, to = Fingerprint("v3", "0" * 64), Fingerprint("exposure-v1", "1" * 64)
+        assert not unit.findings.rekey(finding.id, elsewhere, to)  # it holds another identity
+
+    *_, update = explained(rekey)
+    fast(update, "finding_pkey", 5)
+
+
+def test_a_later_filings_package_updates_one_finding_by_its_key_at_volume(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    """A later filing fills in the package on the finding's primary key (`record_package`)."""
+
+    with SqlTraustUnitOfWork(engine) as uow:  # a seeded package: the replay can't see one added
+        package_id = uow.connection.scalar(sa.select(uow.packages.table.c.id).limit(1))
+
+    def record(unit: SqlTraustUnitOfWork) -> None:
+        finding = _finding(unit)
+        assert finding.id is not None
+        assert unit.findings.record_package(finding.id, package_id, "vendor-a")
+
+    *_, update = explained(record)
+    fast(update, "finding_pkey", 5)
+
+
 def test_the_cross_repository_page_uses_the_repository_index_at_volume(
     engine: sa.Engine, explained: Profile
 ) -> None:
@@ -674,3 +729,23 @@ def test_the_advisories_findings_name_are_read_from_the_advisory_index(
     """The daily document refresh's estate-wide read (`refresh_advisory_documents`)."""
     (linked,) = explained(lambda uow: uow.findings.linked_advisory_ids())
     fast(linked, "idx_finding_advisory", 100)
+
+
+@pytest.mark.parametrize("column", [FindingSort.SEVERITY, FindingSort.CVSS])
+@pytest.mark.parametrize(
+    "cuts",
+    [{}, {"states": ("open",), "severities": ("critical", "high")}],
+    ids=["uncut", "dashboard"],
+)
+def test_the_estate_top_n_window_at_volume(
+    explained: Profile, column: FindingSort, cuts: dict[str, tuple[str, ...]]
+) -> None:
+    # no repository set: the whole estate's top 10, the dashboard card's shape and the uncut one
+    def window(unit: SqlTraustUnitOfWork) -> None:
+        ids = unit.findings.window_ids_for_repositories(
+            None, column, SortDirection.DESC, 10, **cuts
+        )
+        assert len(ids) == 10
+
+    (statement,) = explained(window)
+    assert statement.execution_ms < 100, statement.plan

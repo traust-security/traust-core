@@ -4,6 +4,7 @@ import csv
 import hashlib
 import logging
 import shutil
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from traust_core.v1.context.feeds import (
     DEPS_DEV_CACHE,
     ObjectCache,
     check_api_key_sources,
+    declared_publishers,
     load_advisory_lookup,
     load_feed_sources,
     load_feeds,
@@ -56,6 +58,7 @@ from traust_core.v1.errors import (
     ConfigError,
     DocumentError,
     NotFoundError,
+    StoreRefused,
     ValidationError,
 )
 from traust_core.v1.models.artifacts import (
@@ -100,6 +103,7 @@ from traust_core.v1.models.assessment import AtlasCatalog, AttackCatalog
 from traust_core.v1.models.below_range import GapReason
 from traust_core.v1.models.cloud_config import CHECKOV
 from traust_core.v1.models.compliance import DocsTarget
+from traust_core.v1.models.cvss import CvssPublisher
 from traust_core.v1.models.insight import SlaPolicy, ViewName
 from traust_core.v1.models.operations import IMPACT_INVESTIGATE, Invoice, Requirement
 from traust_core.v1.providers.analysis import Step
@@ -195,6 +199,8 @@ from traust_core.v1.services.exposure import (
     AdvisoryCvssReader,
     ExposureService,
     StoredAdvisories,
+    document_publishers,
+    vendor_publishers,
 )
 from traust_core.v1.services.findings import (
     FindingDecisions,
@@ -377,6 +383,9 @@ class Context:
         self.sources: ProviderRegistry[SourceProvider] = ProviderRegistry("source")
         self.feeds: ProviderRegistry[FeedProvider] = ProviderRegistry("feed")
         self.feed_sources: ProviderRegistry[FeedSource] = ProviderRegistry("feed-source")
+        # the vendor publishers the feeds registry declares, as last registered (None: the
+        # shipped registry's, read on first use): a snapshot, never the file read again
+        self._declared_publishers: dict[str, CvssPublisher | None] | None = None
         self.advisories: AdvisoryLookup | None = None
         self.package_sources: PackageSources | None = None
         self.pqc_scanner: PqcScanner | None = None
@@ -404,6 +413,7 @@ class Context:
         # The ATT&CK coverage view raises without its catalog; threat-model lint requires both
         self.attack_catalog: AttackCatalog | None = None
         self.atlas_catalog: AtlasCatalog | None = None
+        self._opening = threading.Lock()
 
     def preflight(self, requirements: Iterable[Requirement]) -> None:
         """Refuse before any work when an enabled asset's requirement is unmet, listing every
@@ -582,6 +592,8 @@ class Context:
         api_keys = self.config.feeds.api_key_values()
         unset = self.config.feeds.unset_api_keys()
         feeds = load_feeds(registry, http=self.http, clock=self.clock)
+        # the publishers come from the same read as the providers, never a later one
+        declared: dict[str, CvssPublisher | None] = {}
         sources = load_feed_sources(
             registry,
             http=self.http,
@@ -590,6 +602,7 @@ class Context:
             api_keys=api_keys,
             api_key_variables=self.config.feeds.api_keys,
             unset_api_keys=unset,
+            declared=declared,
         )
         package_sources = load_package_sources(
             registry, http=HttpFetcher(PACKAGE_SOURCE_AGENT, self._http_policy, clock=self.clock)
@@ -607,6 +620,7 @@ class Context:
             self.feed_sources.register(source.name, lambda source=source: source)
         self.package_sources = package_sources
         self.advisories = advisories
+        self._declared_publishers = declared
         # only once the feeds registered: a failed load runs nothing, keyless or not
         for source, variable in unset.items():
             log.error(
@@ -679,7 +693,15 @@ class Context:
     def advisory_cvss_cache(self) -> AdvisoryCvssCache:
         """The advisory CVSS build's parse, shared by every wired ExposureService: services are
         built per request, the parse is once per publication."""
-        return AdvisoryCvssCache()
+        return AdvisoryCvssCache(self._vendor_publishers)
+
+    def _vendor_publishers(self) -> dict[str, CvssPublisher]:
+        """The publishers an older build's vendor statements take: every one the feeds registry
+        declares, a disabled feed's or one not yet registered included (in-process reads
+        register none), with each registered feed's own on top."""
+        if self._declared_publishers is None:
+            self._declared_publishers = declared_publishers(SHIPPED_FEEDS)
+        return document_publishers(self._declared_publishers) | vendor_publishers(self.feed_sources)
 
     @cached_property
     def window_memo(self) -> WindowMemo:
@@ -874,6 +896,14 @@ class Context:
 
     @cached_property
     def database(self) -> Engine:
+        # cached_property no longer serializes its first call (3.12): threadpool routes race it
+        with self._opening:
+            engine: Engine | None = self.__dict__.get("database")
+            if engine is None:
+                engine = self.__dict__["database"] = self._open_store()
+            return engine
+
+    def _open_store(self) -> Engine:
         engine = self._store_engine
         local = self.config.database.url is None
         populated = data_migrations.store_populated(engine)
@@ -909,7 +939,7 @@ class Context:
                     "deployment brings it on, not this open",
                     extra={"operation": "store.bootstrap", "outcome": "refused_off_channel"},
                 )
-                raise ConfigError(
+                raise StoreRefused(
                     "the database predates the upgrade channel: bring it on with "
                     "`traust-server db upgrade --apply` (it is verified and brought "
                     "on - what it carries stamped, the rest applied), or "
@@ -946,12 +976,11 @@ class Context:
         """The db-contract upgrades this store has not run, planned not applied:
         names, hashes and declared destructive reasons. Touches no schema -
         not even the stamp table - so an operator looks before committing.
-        A store from before the channel has nothing pending yet: the first
-        ``apply`` verifies and brings it on (the scripts it carries stamped,
-        the rest applied)."""
+        A store from before the channel answers what its first ``apply`` runs:
+        the scripts it verifiably carries are stamped then, never pending."""
         engine = self._planable_store_engine()
         if not data_migrations.channel_stamped(engine):
-            return []  # off the channel: the first apply brings it on
+            return list(data_migrations.plan_channel(engine).remainder)
         try:
             return on_driver_connection(
                 engine, lambda dbapi: contracts.pending_db_upgrades(dbapi, Dialect.of(engine))
@@ -1009,6 +1038,21 @@ class Context:
                 f"the db contract's upgrade channel refused this store: {error}"
             ) from error
         return stamped + ran
+
+    def apply_data_migrations(self) -> list[data_migrations.DataMigration]:
+        """Apply the data channel's pending entries after the db contract's upgrades - the
+        operator's call, never an open's."""
+        if not data_migrations.channel_stamped(self._planable_store_engine()):
+            raise ConfigError(
+                "the store is not on the db contract's channel: bring it on with "
+                "apply_db_upgrades() first (the data channel applies after it)"
+            )
+        if pending := self.pending_db_upgrades():
+            raise ConfigError(
+                f"the store is behind the db contract ({data_migrations.upgrade_plan(pending)}): "
+                "the data channel applies after its upgrades"
+            )
+        return data_migrations.run(self._planable_store_engine(), cvss=self._advisory_cvss())
 
     def store_status(self) -> StoreStatus:
         """The store's standing against the db contract, read without opening
@@ -1093,6 +1137,7 @@ class Context:
             ledger=None
             if self.config.ledger is None
             else partial(LedgerService, config=self.config.ledger),
+            packages=cvss.packages,
         )
         identity = self.config.identity
         spend = SpendService(
@@ -1148,6 +1193,8 @@ class Context:
             hosts=hosts,
             recording=ops,
             cvss=cvss,
+            intake=intake,
+            advisories=StoredAdvisories(uow),
         )
         views = FindingViewQuery(rating, self.object_store, cvss)
         findings = FindingService(

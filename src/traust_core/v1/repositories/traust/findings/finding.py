@@ -11,7 +11,9 @@ import sqlalchemy as sa
 from traust_core.v1.errors import ConflictError, NotFoundError, ValidationError
 from traust_core.v1.models.common import RecordBudget
 from traust_core.v1.models.findings import Finding, FindingSort, SortDirection
+from traust_core.v1.models.integrity import Fingerprint
 from traust_core.v1.models.vocabulary import Severity, Validity
+from traust_core.v1.repositories.sql import db_now
 from traust_core.v1.repositories.tables import (
     TRAUST,
     MutableRecordRepository,
@@ -32,8 +34,13 @@ FINDING = TableSpec(
         text_column("fingerprint"),
         text_column("kind", nullable=True),
         text_column("title"),
+        uuid_column("package_id", nullable=True),
+        text_column("distribution", nullable=True),
+        sa.Column("fork", sa.Boolean, nullable=False),
     ),
 )
+# stored columns the finding's serialized form leaves out (`Finding`), written all the same
+_PACKAGE_FACTS = ("package_id", "distribution", "fork")
 
 
 class FindingRepository(MutableRecordRepository[Finding], Protocol):
@@ -101,10 +108,52 @@ class FindingRepository(MutableRecordRepository[Finding], Protocol):
         """Write the fold's state, effective severity, decided, validity and score onto the row."""
         ...
 
+    def rekey(self, finding_id: UUID, current: Fingerprint, to: Fingerprint) -> bool:
+        """Move a legacy finding (no package recorded) from `current` to `to` only if it still
+        holds `current` and no package, stamping `updated_at`; whether it moved (False: another
+        writer moved it or filed its package first)."""
+        ...
+
+    def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> bool:
+        """Fill in what a later filing states (contracts 0011): the package of a row filed
+        against none, or the distribution of a row filed against this package and none;
+        `updated_at` stamped, as no trigger does. Whether it filled anything in."""
+        ...
+
 
 class SqlFindingRepository(SqlMutableRepository[Finding]):
     spec = FINDING
     record = Finding
+
+    def rekey(self, finding_id: UUID, current: Fingerprint, to: Fingerprint) -> bool:
+        c = self.table.c
+        stmt = (
+            sa.update(self.table)
+            .where(
+                c.id == finding_id,
+                c.fingerprint_algo == current.algo,
+                c.fingerprint == current.value,
+                c.package_id.is_(None),
+                c.distribution.is_(None),
+            )
+            .values(fingerprint_algo=to.algo, fingerprint=to.value, updated_at=db_now())
+        )
+        return bool(self._execute(f"re-key finding {finding_id}", stmt).rowcount)
+
+    def record_package(self, finding_id: UUID, package_id: UUID, distribution: str | None) -> bool:
+        c = self.table.c
+        unfiled = c.package_id.is_(None)
+        if distribution is not None:
+            unfiled = sa.or_(unfiled, sa.and_(c.package_id == package_id, c.distribution.is_(None)))
+        stmt = (
+            sa.update(self.table)
+            .where(c.id == finding_id, unfiled)
+            .values(package_id=package_id, distribution=distribution, updated_at=db_now())
+        )
+        return bool(self._execute(f"record package of finding {finding_id}", stmt).rowcount)
+
+    def _values(self, record: Finding) -> dict[str, Any]:
+        return super()._values(record) | {name: getattr(record, name) for name in _PACKAGE_FACTS}
 
     def stamp_current(
         self,

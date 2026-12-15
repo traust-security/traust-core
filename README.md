@@ -6,11 +6,11 @@ All modules live under `traust_core.v1` (see [Versioning](#versioning)).
 
 | API | Module | Use it for | Instead of |
 |---|---|---|---|
-| **Contracts** | `contracts` | the pinned traust-contracts dependency, read as data: `validate(name, doc)` (exact JSON Schema gate), `schema_errors(name, doc)` (every violation as path and message), `risk_rating` (the contracts' OWASP Risk Rating arithmetic: `rate`, `problems`), `validate_config(name, doc)` (the `config/v1` gate: packs, policies), `schema()`, `schema_dir()` / `schema_path(name)` (the artifact schema files), `enum_values()`, `normalize_enum(name, value)` (registry read view), `database_ddl(dialect)` (every namespace, bootstrap order) | skills remembering to run `reporting validate` |
+| **Contracts** | `contracts` | the pinned traust-contracts dependency, read as data: `validate(name, doc)` (exact JSON Schema gate), `schema_errors(name, doc)` (every violation as path and message), `risk_rating` (the contracts' OWASP Risk Rating arithmetic: `rate`, `problems`), `validate_config(name, doc)` (the `config/v1` gate: packs, policies), `schema()`, `schema_dir()` / `schema_path(name)` (the artifact schema files), `enum_values()`, `normalize_enum(name, value)` (registry read view), `is_view_value(view, definition, value)` (whether a value read from outside fits one of a view schema's `$defs`), `database_ddl(dialect)` (every namespace, bootstrap order) | skills remembering to run `reporting validate` |
 | **Errors** | `errors` | the exception hierarchy every layer raises (`ValidationError`, `NotFoundError`, …) | ad hoc exceptions |
 | **Models** | `models` | one model per contract table, grouped by section — `inventory`, `dependencies`, `assessment`, `findings`, `operations`, `ledger` (fields = columns) — next to that section's service types; `base` (`Model` strict, `Dto` tolerant, `Entity` with a database-generated UUIDv4 id, `AppendOnly` for tables that are never updated), `values` (`HttpsRepoUrl`, `GitSha`, `CveId`, `to_rfc3339` / `TimestampError`: the contracts' one RFC 3339 rule), `integrity` | dicts passed between scripts |
 | **Validation rules** | `models.validation` | `ValidationScope.permits(action, target, as_of=…)`, `ValidationPlan.requires_approval()`, `ValidationAttempt.soundness()` — pure scope, approval and refutation rules | duplicated harness scope and soundness rules |
-| **CVSS sources** | `models.cvss`, `services.findings.cvss`, `models.feed_documents`, `services.exposure` | the per-source documents kept daily (`exposure.refresh_documents`: one manifest snapshot per source, a failed fetch keeping the last document; `exposure.stored_document` reads one back, digest-checked); `exposure.advisory_names` is the batched door every advisory join goes through (canonical name plus aliases, CVEs split out), and `exposure.refresh_advisory_documents` keeps every linked advisory's documents, then ranks their scores into the daily `advisory-cvss` build that every finding view reads (`exposure.AdvisoryCvssReader`); each advisory source's CVSS from its stored document (`cve_list_scores`, `nvd_scores`, `osv_scores`, `rh_cve_scores`, `csaf_scores`, `scanner_score`; `score_of` refuses a malformed vector, a version that disagrees with it, a score outside 0–10 or one its vector doesn't compute; FIRST's 3.x and 4.0 formulas through the `cvss` library), and the one a finding shows: `effective(scores)` ranks NIST > GitHub-reviewed GHSA > CNA > ADP > Red Hat > scanner, takes a source's 3.1 before its 3.0, and a 4.0 score only when no source has a 3.x one (the highest-ranked 4.0 shown alongside) | `AdvisoryRecord.cvss_score`, which reads only one feed's 3.x vectors |
+| **CVSS sources** | `models.cvss`, `services.findings.cvss`, `models.feed_documents`, `services.exposure` | the per-source documents kept daily (`exposure.refresh_documents`: one manifest snapshot per source, a failed fetch keeping the last document; `exposure.stored_document` reads one back, digest-checked); `exposure.advisory_names` is the batched door every advisory join goes through (canonical name plus aliases, CVEs split out), and `exposure.refresh_advisory_documents` keeps every linked advisory's documents, then ranks their scores into the daily `advisory-cvss` build that every finding view reads (`exposure.AdvisoryCvssReader`); each advisory source's CVSS from its stored document (`cve_list_scores`, `nvd_scores`, `osv_scores`, `rh_cve_scores`, `csaf_scores`, `scanner_score`; `score_of` refuses a malformed vector, a version that disagrees with it, a score outside 0–10 or one its vector doesn't compute; FIRST's 3.x and 4.0 formulas through the `cvss` library), and the one a finding shows: `effective(scores)` ranks NIST > GitHub-reviewed GHSA > CNA > ADP > vendor > scanner, takes a source's 3.1 before its 3.0, and a 4.0 score only when no source has a 3.x one (the highest-ranked 4.0 shown alongside) | `AdvisoryRecord.cvss_score`, which reads only one feed's 3.x vectors |
 | **Validation recording** | `services.validation`, `models.validation` | `record_order(doc, provenance, bindings, run_order_id, principal, lease_generation=…)` binds machine reports to a live order lease; trusted-local `record(doc, provenance, bindings)` and `evidence(artifact_id)` retain their existing semantics | re-running probes, interpreting source labels as database IDs |
 | **Artifacts** | `models.artifacts` | the `ArtifactDocument` base + `SchemaView` (fields from the installed schema, `doc.findings[0].verdict`, unknown names raise) and the named documents (`TriageArtifact`, `SecurityAuditArtifact`, …, `Verdict`, `Severity`) | `json.load` + `.get("key")` |
 | **Artifact publishing** | `services.artifact_publishing` | `ctx.artifact_publisher(specs).publish(name, raw)` or `.publish_artifact(artifact)`: exact gate → content-addressed objects → an artifact UUID on SQLite and Postgres; `get(artifact_id)` verifies the persisted digest; `list_for_assessment(id, kind=…)` reads metadata | writing `analysis-results` files by hand or optional indexing |
@@ -34,7 +34,7 @@ All modules live under `traust_core.v1` (see [Versioning](#versioning)).
 | **Verification records** | `rest.remediation` | `POST /v1/verification-records`: exact UTF-8 report text, native `Provenance`, and `run_order_id` → `VerificationService.record_order` → native `Verification`; a verified machine must own a live lease for the report repository and a server-allowed verification asset | event envelopes, caller-supplied actor/signer, human countersigns |
 | **Remediation records** | `rest.remediation`, `services.remediation` | `POST /v1/remediation-records`: exact report bytes, provenance and a live `remediate_finding` lease; the order's named work item scopes recording and replay | accepting a different attempt or a triage lease as remediation authority |
 | **Validation report REST** | `rest.validation` | `POST /v1/validation-records` → `services.validation.record_order`; live leased `run_order_id`, exact report text, `Provenance`, native `ValidationRecordInput` bindings → `ValidationRecordResult` | source-label lookups, route-owned authorization or verdict rules, human decision commands |
-| **Reporting** | `services.reporting`, `providers.report_files` | `ctx.reporting` (the same instance as `ctx.services().reporting`; it never opens the record store, so file-only callers use it) over a report document the caller holds, nothing stored: `validate(payload, XArtifact)` → contract `Issue`s; `validate_reports(path, strict=, schema=)` → a `ReportValidation` (errors, warnings) per report file at `path` (a directory sweeps its .json files; the schema comes from each file name unless a contract schema is named): the contract schema, then the family's content checks (`services.reporting.checks`: counts against findings, canonical ids, `metadata.repository`, dispositions, review surfaces, OWASP threat ratings) and, with `strict`, the audit-report warnings; `lint(doc, files=None)` runs every core `Lint` registered for the type; `render(doc, RenderFormat.MARKDOWN \| HTML)` (triage in both; security reports and threat models as Markdown: `services.reporting.report_markdown`, `services.reporting.threat_model`); `lint_threat_models(paths, strict=)` lints THREAT_MODEL.md prose (`threat_model.lint_threat_model`, OWASP cells via `services.reporting.threat_rating`; ATT&CK and ATLAS ids against the registered catalogs, which the pack always pins; without them the door raises naming the register doors); `lost_sections(existing, rendered)` (the render guard); `sarif_reports(root)` is the SARIF sweep's report selection; `sarif(doc)` for report and cloud-config audits (`SarifExport.report`, `locations.sarif_tool_uri` as `informationUri`). `ctx.services().redaction.redact(payload)` scrubs secrets (`RedactionPolicy`; `scan(text)` finds them without redacting) | `traust_engine.reporting` (`validate`, `lint`, `render`, `sarif`), `_util/redact.py` |
+| **Reporting** | `services.reporting`, `providers.report_files` | `ctx.reporting` (the same instance as `ctx.services().reporting`; it never opens the record store, so file-only callers use it) over a report document the caller holds, nothing stored: `validate(payload, XArtifact)` → contract `Issue`s; `validate_reports(path, strict=, schema=)` → a `ReportValidation` (errors, warnings) per report file at `path` (a directory sweeps its .json files; the schema comes from each file name unless a contract schema is named): the contract schema, then the family's content checks (`services.reporting.checks`: counts against findings, canonical ids, `metadata.repository`, dispositions, review surfaces, OWASP threat ratings; for reports and vuln-findings dated from `checks.SEVERITY_EVIDENCE_SINCE`, `check_severity_evidence`: each severity is `severity_of` its own vector, an `advisory_backed` finding carries `dependency`, a classification has its `impact_artifact`, a filed `version_not_in_range` / `not_imported` match carries `dependency.gap`, and `metadata.additional.precision_gates` is present) and, with `strict`, the audit-report warnings; `lint(doc, files=None)` runs every core `Lint` registered for the type; `render(doc, RenderFormat.MARKDOWN \| HTML)` (triage in both; security reports and threat models as Markdown: `services.reporting.report_markdown`, `services.reporting.threat_model`); `lint_threat_models(paths, strict=)` lints THREAT_MODEL.md prose (`threat_model.lint_threat_model`, OWASP cells via `services.reporting.threat_rating`; ATT&CK and ATLAS ids against the registered catalogs, which the pack always pins; without them the door raises naming the register doors); `lost_sections(existing, rendered)` (the render guard); `sarif_reports(root)` is the SARIF sweep's report selection; `sarif(doc)` for report and cloud-config audits (`SarifExport.report`, `locations.sarif_tool_uri` as `informationUri`). `ctx.services().redaction.redact(payload)` scrubs secrets (`RedactionPolicy`; `scan(text)` finds them without redacting) | `traust_engine.reporting` (`validate`, `lint`, `render`, `sarif`), `_util/redact.py` |
 | **Rendering** | `rendering` | `Report` → `MarkdownRenderer` → `publish()`; `markdown_table()`; `markdown_text()` escapes a structured cell as plain text (no HTML, links or inline formatting) | 18 copies of `render_md` |
 | **Detection-quality and compliance renderers** | `rendering.benchmark`, `rendering.compliance`, `rendering.compliance_precision` | `benchmark_markdown(run)` (scoring a runs dir; recorded scorecards are the `benchmark-scorecards` view) and `compliance_precision_markdown(calibration)` render typed results with untrusted cells escaped; `rendering.compliance.assessment_report(document)` → `ComplianceService.render_assessment(document)` Markdown bytes | consumer-owned report renderers |
 | **Compliance field precision** | `models.insight`, `services.insight` | `insight.publish(ViewName.COMPLIANCE_PRECISION, ViewFilter(framework=…, precision_gate=…))`: native calibration under `calibration`, with shared Markdown/HTML and a packaged view schema | standalone Markdown helpers or consumer-owned precision calculations |
@@ -157,10 +157,17 @@ The remaining correctness changes are:
 - Executive language grouping respects the requested historical cutoff. Historical PQC
   remains explicitly unavailable; no current readiness is substituted.
 - Verification baselines require the original commit and affirmative line identity:
-  the same recorded ref, or a matching non-null ref name. Null names alone do not
+  the line of the work item whose fix the report verified (the leased order's own, when it
+  names one; opened by the verification on the original commit and on the report's original
+  `ref` when stated; its recorded fix branch and commit the report's patched ref and commit;
+  covering every verified finding), else the patched ref's own line: the same recorded ref,
+  or a matching non-null ref name. A fix verified on
+  an unmerged fix branch therefore resolves the audited line, with `fixed_repository_ref_id`
+  naming the fix branch, and never a sibling line. Null names alone do not
   establish ancestry. Without a matching audit, the baseline remains unset; assessed
   resolutions stay bound to their recorded refs, including unnamed refs, rather than
   becoming line-free decisions that can close main. Exact replay retains its baseline.
+  A person's resolution is admitted against the verdicts on the line reads place them on.
 - Container image provenance is escaped as literal text inside authored report bodies.
   Stored provenance is unchanged, and container selection retains the existing
   `assessment_id` / `report_stem` contract.
@@ -393,7 +400,7 @@ order with a usable CVSS 3.x score wins:
 | 2 | GitHub (`ghsa`) | OSV record (`osv_scores`) | a `GHSA-` record with `github_reviewed: true`; OSV's copy of a CVE record ranks nowhere (it can drop the CNA's scores) |
 | 3 | CNA (`cna`) | the CVE List record from cve.org (`cve_list_scores`); NVD's copy as a backup | the record's `cna` container, named by its `shortName`; an NVD `Secondary` metric from the record's own `sourceIdentifier` |
 | 4 | ADP (`adp`), e.g. CISA Vulnrichment, Red Hat's SADP | the CVE List record; NVD's copy as a backup | each `adp` container, by name; any other NVD `Secondary` metric (one from `nvd@nist.gov` ranks nowhere) |
-| 5 | Red Hat (`red-hat`) | the Security Data CVE record (`rh_cve_scores`), then CSAF VEX (`csaf_scores`) | `cvss3`; `vulnerabilities[].scores[].cvss_v3` |
+| 5 | A vendor (`vendor`), named by `publisher` (name and namespace, as CSAF's `document.publisher` names one), which the vendor's feed declares in `feeds.yaml`; an `advisory-cvss` build stored before the rename reads its `red-hat` statements as `vendor` with that publisher (none declared: left out, its documents listed unreadable) | a vendor's CVE-wide record (`rh_cve_scores`), then CSAF VEX (`csaf_scores`) | `cvss3`; `vulnerabilities[].scores[].cvss_v3` |
 | 6 | Scanner (`scanner`) | the occurrence (`scanner_score`) | the vector the scanner reported |
 
 - **Version.** Within the winning source, its CVSS 3.1 score, else its 3.0 score. Any source's
@@ -421,6 +428,64 @@ order with a usable CVSS 3.x score wins:
   source said. A CNA or ADP score that both the CVE List and NVD carry appears once per
   document; ranking is unaffected, since both are the same source.
 - **Unscored.** No usable 3.x or 4.0 score anywhere is `None`, never 0.
+
+**A finding's package (D28, D33, D37).** Intake records a dependency finding's package from the
+report's or scan's `finding.dependency` block (contracts `0011`), through the package door
+(`StoredPackages.file`, wired from `AdvisoryCvssReader.packages`; intake with no door refuses a
+package filing): `finding.package_id` (the one `package` row for its ecosystem and canonical
+name, added when none exists), `finding.distribution` (a distro package's purl namespace, in
+lower case; no purl is stored) and `finding.fork` (`dependency.fork`; absent means an import).
+The package is recorded whether or not the advisory is stored, when the block names its
+ecosystem, the stored advisory settles it, or (when it doesn't) the purl's own type names it.
+A purl that doesn't parse or names another package than the filing's is refused, and so is a
+fork whose block names no ecosystem and no purl of a known one, whatever the store settles.
+Package names keep the case the report spells (`Purl.names` casefolds only to compare, for the
+case-insensitive purl types). A later filing fills in a package the first didn't state, never
+replacing one; a finding filed before `0011` gains its package only when a report files it
+again (no backfill). Recording checks the purl; reading a recorded report back never does.
+
+- **Identity.** A distro package (`rpm`, `deb`, `apk`) is one distribution's: its exposure key
+  adds the distribution its purl names, then a fork's marker, each only when set, so another
+  distribution's package of the same name, or a fork of the package, is another finding, and a
+  filing stating no purl is neither's. The path recipe (when the advisory isn't stored) adds
+  them the same way. A `|` in a package name is escaped, so no name reads as a marker. An import's and an undistributed finding's fingerprints never move
+  (`ALGO_VERSION` stays `v3`), and a producer's stamp on a fork or distro row may be the recipe
+  without the marker or distribution (`FindingIntake.stamps`); the row is filed under its own.
+- **Re-key on first claim (D37).** A distro finding filed by its exposure before Core recorded a
+  finding's package (no package, no distribution) is the first distribution's to claim, once
+  per intake: recording moves it to that distribution's key (`FindingRepository.rekey`, a
+  compare-and-set on its fingerprint and on its having no package), the move recorded as
+  Core's `baseline_rewrite` with the claiming audit, as a settled rebaseline is. So a later
+  filing stating no package URL is its own finding, and the first report's rows still bind the
+  moved finding through the recorded `from`. A claim that loses a race, a bare filing a claim
+  re-keyed after it looked the finding up, and a claim that would be dated before a report
+  that admitted the finding, are refused to retry. A path finding with no package recorded is
+  never claimed (it may be a code finding at the same path and weakness): a distro row there
+  is held as its rebaseline move. The check before recording keys a claim as recording does.
+- **Older reports.** A row its own identity names no finding for falls back to its key as a
+  Core before package identity keyed it (no distribution, no fork marker), only onto a finding
+  no row of the report names by its own identity: a row held for review beside its sibling
+  then binds nothing. Two findings there bind none, as on any read naming two; D31's exact
+  read replaces this. The doors (`intake_bindings`, a finding's page row) read rows through the
+  stored advisories, as recording filed them.
+- **The rebaseline ladder** never proposes a fork as an import's move, nor one distribution's
+  package as another's, nor a distribution's package as a row stating none (a finding with no
+  distribution may take one). A held move names its exact row (`move_key`: label and
+  identity), so another row sharing its label is still admitted, and settling admits the held
+  row itself. A settled move onto a distribution's identity records that distribution on the
+  finding; a held row naming another package than the finding's (a module stating no
+  ecosystem is read in the finding's), or (once the finding has one) another distribution,
+  settles as its own finding.
+- **Correlation.** The adjudicator groups scanner matches by (ecosystem, name, distribution,
+  fork marker, installed version), the distribution read from the package URL a tool states
+  (lower case), cites every tool and location, and carries the purl and fork marker to the
+  dependency block, only when the purl names the matched package. A package or distribution is
+  never inferred from a bare advisory id. An impact analysis reads the imported package of no
+  distribution, so it neither eliminates nor verifies a fork's or a distribution's match, which
+  stays undecided and never cites the import's finding or evidence.
+- **Views.** The finding views and the REST `Finding` leave the three columns out (the
+  contracts views don't carry them); a prepared triage item carries the marker as
+  `TriageItem.fork`.
 
 A finding's own audit-authored vector (a code finding) is not ranked against feeds; only
 advisory-backed findings take the feed-ranked score. No view reads the ranking yet: the
@@ -724,16 +789,19 @@ traust-server --config traust.yaml db upgrade            # plan: names, hashes, 
 traust-server --config traust.yaml db upgrade --apply    # the deliberate call
 ```
 
-Exit 0: current, applied, or no local store yet (a local open creates it; a configured
-database is its deployment's to provision). Exit 1: pending without
-`--apply`, version 0, or a channel refusal. The Python behind it, for embedders:
+The same command applies core's data channel (the Python backfills in
+`traust_core.v1.data_migrations`) after the db contract's scripts, since a configured open
+refuses a store behind either. Exit 0: current, applied, or no local store yet (a local open
+creates it; a configured database is its deployment's to provision). Exit 1: pending
+without `--apply`, version 0, or a channel refusal. The Python behind it, for embedders:
 
 ```python
 ctx = Context.from_file(Path("traust.yaml"))
 plan = ctx.store_status()  # empty | version_0 | behind | current
-for upgrade in ctx.pending_db_upgrades():
+for upgrade in ctx.pending_db_upgrades():  # a pre-channel store: what its first apply runs
     print(upgrade.name, upgrade.sha256[:12], upgrade.destructive or "")
 applied = ctx.apply_db_upgrades()  # the deliberate call
+entries = ctx.apply_data_migrations()  # then the data channel (ctx.pending_data_migrations())
 ```
 
 A script that declares a destructive reason (`-- destructive: …` in its header) applies
@@ -1028,6 +1096,36 @@ them through the finding-intake identity owner. Only matches with an occurrence
 on this assessment are returned; a row held for rebaseline has no binding until
 admitted. An occurrence that no report row identifies is an integrity error.
 
+**A row's finding after a move (D31).** A settled rebaseline move is recorded by Core's own
+`baseline_rewrite` decision (`REBASELINER`, contracts `0013`: `from_fingerprint_algo`,
+`from_fingerprint`, `to_fingerprint_algo`, `to_fingerprint` and `move_assessment_id`, the held
+audit the step is settled from), beside the person's decision and proved in the ledger in the
+move's transaction; its `statement_key` covers the five and its time. A move's audit is an
+assessment of the finding's own repository; another repository's is refused. Each identity a
+row is tried by, under every URL the repository has had, is looked up exactly among the
+identities the findings its assessment admitted held when it was admitted, and retained
+claims'. A move applies to its own audit's report and to a report that admitted the finding
+after the move's decision, its settlement (the occurrence's time); any other report reads the
+move's `from`, and one admitted in the same millisecond reads its `from` too. So the first
+report's rows still bind a moved finding, a report admitted while the review was pending reads
+the identity the finding held then, and two findings swapping identities through a third leave
+each report one reading. Intake never files under a recorded `from`: a new filing there is a
+new finding. Settling goes audit by audit, oldest first: the finding takes each audit's
+identity (one step per audit, onto its last held move; a step repeating one its review and audit
+recorded is refused), then that audit's held rows are admitted, so it ends on the newest; an exposure
+identity links its own advisory, and leaving one for a path identity takes back the link the
+finding had on its path. Intake takes no lock of its own on the findings it admits; until PR-C's
+transaction lock serialises recordings and settlements (traust-core#592), a settlement committing
+a move between a recording's lookup and its admission on PostgreSQL leaves that report's row
+binding none (an interim gap; SQLite has one writer). Admitting a recorded finding, and each settlement step (before it
+locks the finding), sleeps until the database clock has passed that finding's newest recorded
+move (SQLite's is millisecond-grained, and either may be set back); a move further ahead than
+the bound is refused at once, to retry. A replay admits nothing new and never waits, and another
+finding's move never holds a recording. A recording whose finding would be dated at or before a
+move settled for it, a move dated before a report that already admitted its finding, and a step
+dated before the finding's earlier move, are refused, to retry. A row two admitted findings name
+still binds none: which one recording bound is computed from stored rows later (D31).
+
 For triage assessments, `AssessmentService` delegates to
 `FindingDecisions.intake_bindings`. That owner verifies the original triage artifact
 and shares the recording path's exact fingerprint join against findings reported by
@@ -1210,7 +1308,10 @@ Prepublishing a legacy artifact does not authorize a new deprecated write.
 ### Native triage REST records
 
 `GET /v1/assessments/{assessment_id}/triage-input` returns the existing
-`TriageInput`, including native finding and occurrence bindings.
+`TriageInput`, including native finding and occurrence bindings. Each item's `stated` lists, in row order,
+the `advisory_backed` marker and `dependency` block (with any `gap`) of every report or scan row
+bound to it, by the identity recording used; `stated` is null when no readable row binds, so an
+absent gap is unknown.
 `POST /v1/assessments/{assessment_id}/triage-records` accepts strict
 `{"run_order_id": "<owned order UUID>", "lease_generation": 1, "payload": "<original UTF-8 JSON text>", "provenance": {...}}` and calls
 `FindingDecisions.record_triage`. Its `TriageRecordResult` always includes the
@@ -1308,7 +1409,7 @@ Services own their domain's use cases and declare the section unit of work they 
 |---|---|---|
 | Portfolio: what we protect | `services.portfolio` · `PortfolioService`, `PortfolioSync` (forge org listings and single repositories into the inventory; `import_owners` mirrors the one declared ownership source; `owner_hints` are OWNERS / contributor handles, never stored), `RepoStateQuery` | `InventoryUnitOfWork` (product, release, component, repository, repository_ref, team, ownership) |
 | Onboarding: bring a project under the platform | `services.onboarding` · `OnboardingService` (`plan` dry run with gaps, `onboard` registers product, repositories, branches, teams and plans the baseline orders) | none: composes `PortfolioService`, `PortfolioSync`, `OpsService` |
-| Exposure: known vulns reaching us | `services.exposure` · `ExposureService` (`refresh_feed` snapshots a feed, `refresh_feeds` every registered one (a failed feed keeps its last snapshot and reports `last_error`); an incremental feed (`providers.feeds.PagedJsonFeed`, Red Hat CVEs) builds on its last snapshot; staleness is the latest `feed_snapshot`; `exploit_signals` reads EPSS and KEV per advisory from the latest snapshots; `exploit_context` joins them onto the CVE-bearing items of an artifact's `findings` / `candidates` list, with the repository's product reach and owning teams (through `PortfolioService`); `source_document` returns a registered feed source's document for one identifier (`providers.feeds.FeedSource`: NVD, Red Hat CSAF and VEX documents, Scorecard; one over the source's `max_document_bytes`, default 32 MiB, is refused after reading one byte past it), whose declared probes are `ProviderCatalog` readiness (`feed-source:*`); `find_advisory` fetches an advisory through `providers.osv` and keeps its identity, aliases and packages, ranges stay on the `AdvisoryRecord`; `ingest_sbom` reads CycloneDX / SPDX JSON (`models.sbom_formats`) into a commit's manifest SBOM; `dependencies(ref_id)` reads it back as package + version rows (`NoManifestSbomError` when none was ingested); `ingest_image_sbom` / `image_dependencies(digest)` do the same for an image's SBOM on its append-only `image` row (`NoImageSbomError`); `affected` is the blast radius through base images and internal libraries; `impact` answers for the whole tracked fleet (each attached branch line's latest commit — default, release-imported or user-attached, `PortfolioService.tracked_refs`; `PortfolioSync.attach_branch` / `POST /v1/repositories/{id}/branches` attaches a line, the Snyk-style "scan this branch"): rows for the refs whose SBOM uses the advisory's ecosystems (affected, fixed, not using, unresolved manifest, undetermined when a version can't be ordered), counts for the proven rest and every gap (stale line, no SBOM, coverage unknown), never silently missing, with `complete`, `fixable` and `as_of`; a repository group's `suggested_products` names what the product-definitions registry's repo-url tier says ships an unmapped repository, as a read-only hint (a slug match never suggests); `investigate` plans each repository of the answer with a gap or evidence due (a scan — `repo_state` then `manifest_sbom` — when one is due, else `impact_evidence` when evidence is due, else nothing, saying why) and queues the orders in one `impact_investigate` `run_batch` a poll can watch — an order's work walks every tracked line of its repository; `prepare` / `record` are the impact-analysis skill doors: one commit's evidence and classification (`ImpactEvidence.classification`); `record` takes the caller's order lease — `run_order_id`, `worker`, `lease_generation` — and a lost lease refuses the record, with the `providers.analysis` pipeline (`PIPELINE`, cheapest first: govulncheck, source scans) over a checkout the caller passes; `resolve_symbols` returns the functions the advisory's fix touched (OSV-published, else mined from fix commits through `SourceProvider.commit`); `consumes_fix` says whether a commit's SBOMs carry a fix released elsewhere; `scanner_matches` reads scanner outputs through those readers, and `adjudicate` files one commit's matches by the CVSS plan's D8 table from the same per-ref answer as `impact` (a finding at the published score unless a recorded impact analysis eliminates it; an `unanalysed` advisory is never eliminated; `read_only` looks advisories up without keeping them and writes nothing; severity is never set)), then an `impact` assessment and, for an affected commit, its dependency finding) | `TraustUnitOfWork` (package, sbom, dependency, image, advisory, advisory_package, feed_snapshot + findings) |
+| Exposure: known vulns reaching us | `services.exposure` · `ExposureService` (`refresh_feed` snapshots a feed, `refresh_feeds` every registered one (a failed feed keeps its last snapshot and reports `last_error`); an incremental feed (`providers.feeds.PagedJsonFeed`, Red Hat CVEs) builds on its last snapshot; staleness is the latest `feed_snapshot`; `exploit_signals` reads EPSS and KEV per advisory from the latest snapshots; `exploit_context` joins them onto the CVE-bearing items of an artifact's `findings` / `candidates` list, with the repository's product reach and owning teams (through `PortfolioService`); `source_document` returns a registered feed source's document for one identifier (`providers.feeds.FeedSource`: NVD, Red Hat CSAF and VEX documents, Scorecard; one over the source's `max_document_bytes`, default 32 MiB, is refused after reading one byte past it), whose declared probes are `ProviderCatalog` readiness (`feed-source:*`); `find_advisory` fetches an advisory through `providers.osv` and keeps its identity, aliases and packages, ranges stay on the `AdvisoryRecord`; `ingest_sbom` reads CycloneDX / SPDX JSON (`models.sbom_formats`) into a commit's manifest SBOM; `dependencies(ref_id)` reads it back as package + version rows (`NoManifestSbomError` when none was ingested); `ingest_image_sbom` / `image_dependencies(digest)` do the same for an image's SBOM on its append-only `image` row (`NoImageSbomError`); `affected` is the blast radius through base images and internal libraries; `impact` answers for the whole tracked fleet (each attached branch line's latest commit — default, release-imported or user-attached, `PortfolioService.tracked_refs`; `PortfolioSync.attach_branch` / `POST /v1/repositories/{id}/branches` attaches a line, the Snyk-style "scan this branch"): rows for the refs whose SBOM uses the advisory's ecosystems (affected, fixed, not using, unresolved manifest, undetermined when a version can't be ordered), counts for the proven rest and every gap (stale line, no SBOM, coverage unknown), never silently missing, with `complete`, `fixable` and `as_of`; a repository group's `suggested_products` names what the product-definitions registry's repo-url tier says ships an unmapped repository, as a read-only hint (a slug match never suggests); `investigate` plans each repository of the answer with a gap or evidence due (a scan — `repo_state` then `manifest_sbom` — when one is due, else `impact_evidence` when evidence is due, else nothing, saying why) and queues the orders in one `impact_investigate` `run_batch` a poll can watch — an order's work walks every tracked line of its repository; `prepare` / `record` are the impact-analysis skill doors: one commit's evidence and classification (`ImpactEvidence.classification`); `record` takes the caller's order lease — `run_order_id`, `worker`, `lease_generation` — and a lost lease refuses the record, with the `providers.analysis` pipeline (`PIPELINE`, cheapest first: govulncheck, source scans) over a checkout the caller passes; `resolve_symbols` returns the functions the advisory's fix touched (OSV-published, else mined from fix commits through `SourceProvider.commit`); `consumes_fix` says whether a commit's SBOMs carry a fix released elsewhere; `scanner_matches` reads scanner outputs through those readers, and `adjudicate` files one commit's matches by the CVSS plan's D8 table from the same per-ref answer as `impact` (a finding at the published score unless a recorded impact analysis eliminates it; a filed match whose row would eliminate it carries `dependency.gap: undetermined`, and a match with no row carries no classification; an `unanalysed` advisory is never eliminated; `read_only` looks advisories up without keeping them and writes nothing; severity is never set)), then an `impact` assessment and, for an affected commit, its dependency finding) | `TraustUnitOfWork` (package, sbom, dependency, image, advisory, advisory_package, feed_snapshot + findings) |
 | Assessment: what we looked at | `services.assessment` · `AssessmentService` | `AssessmentsUnitOfWork` (assessment, artifact, occurrence, location) |
 | Findings: what's wrong and every decision on it | `services.findings` · `FindingService` + `intake`, `decisions`, `review`, `precedents`, `cvss` (which source's CVSS a finding shows); `FindingViewQuery` shares rich views/history; `IdentityPolicy`, `RatingPolicy` | `TraustUnitOfWork` (finding, cwe, finding_cwe, finding_label, finding_external_ref, decision, decision_approver, decision_divergence, review_item); `Disposition.fold` interprets historical classifiers and explicit evidence strength |
 | Attestation: human sign-off | `services.attestation` · `AttestationService` | `FindingsUnitOfWork` — a human answer is a `decision` that resolves a `review_item` |

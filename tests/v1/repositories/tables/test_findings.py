@@ -11,6 +11,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, Engine, ExecutionContext
 
+from tests.v1.conftest import lift_append_only_guards
 from tests.v1.repositories.tables.conftest import T0, Seed, apart, same_rows
 from traust_core.v1.errors import ConflictError, RepositoryError, ValidationError
 from traust_core.v1.models.findings import Finding
@@ -597,6 +598,90 @@ def test_claim_candidate_query_is_distinct_and_requires_retained_artifact(seed: 
     assert seed.uow.decisions.list_finding_ids_with_claims() == [first.id]
 
 
+def test_rebaseline_moves_are_the_baseline_rewrites_recording_from_and_to(seed: Seed) -> None:
+    """Contracts 0013: Core's own `baseline_rewrite` of a settled move, oldest first; a
+    person's `baseline_rewrite` and a claim's carry no move."""
+    finding, other = seed.finding(), seed.finding()
+    audit = seed.assessment()
+    move = {
+        "from_fingerprint_algo": "v3",
+        "to_fingerprint_algo": "v3",
+        "move_assessment_id": audit.id,
+    }
+    seed.decision(finding, reason="baseline_rewrite", validity=None)
+    seed.decision(finding, reason="baseline_rewrite", artifact_id=seed.artifact().id)
+    first = seed.decision(
+        finding,
+        reason="baseline_rewrite",
+        validity=None,
+        actor="machine:traust-core-rebaseline",
+        from_fingerprint="fp-a",
+        to_fingerprint="fp-b",
+        **move,
+    )
+    apart()
+    second = seed.decision(
+        other,
+        reason="baseline_rewrite",
+        validity=None,
+        actor="machine:traust-core-rebaseline",
+        from_fingerprint="fp-c",
+        to_fingerprint="fp-d",
+        **move,
+    )
+    found = seed.uow.decisions.list_moves([finding.id, other.id])
+    assert [d.id for d in found] == [first.id, second.id]
+    assert [d.id for d in seed.uow.decisions.list_moves([other.id])] == [second.id]
+    assert seed.uow.decisions.list_moves([]) == []
+    assert (found[0].from_fingerprint, found[0].to_fingerprint) == ("fp-a", "fp-b")
+    assert seed.uow.decisions.get(second.id) == second
+
+
+def test_a_findings_newest_move_lead_is_how_far_it_is_ahead_of_the_clock(seed: Seed) -> None:
+    """None with no move recorded for the findings; negative once the database clock has passed
+    the newest; positive while it is dated ahead (the clock set back since), for its own finding
+    only: another finding's move never counts."""
+    u = seed.uow
+    finding, other = seed.finding(), seed.finding()
+    assert u.decisions.newest_move_lead([finding.id]) is None
+    assert u.decisions.newest_move_lead([]) is None
+    moved = seed.decision(
+        finding,
+        reason="baseline_rewrite",
+        validity=None,
+        actor="machine:traust-core-rebaseline",
+        from_fingerprint_algo="v3",
+        from_fingerprint="fp-a",
+        to_fingerprint_algo="v3",
+        to_fingerprint="fp-b",
+        move_assessment_id=seed.assessment().id,
+    )
+    apart()
+    passed = u.decisions.newest_move_lead([finding.id])
+    assert passed is not None and passed < timedelta(0)
+    lift_append_only_guards(u.connection, "decision")
+    table = u.decisions.table
+    ahead = moved.created_at + timedelta(days=1)
+    u.connection.execute(table.update().where(table.c.id == moved.id).values(created_at=ahead))
+    lead = u.decisions.newest_move_lead([other.id, finding.id])
+    assert lead is not None and timedelta(hours=23) < lead <= timedelta(days=1)
+    assert u.decisions.newest_move_lead([other.id]) is None
+
+
+def test_a_report_admitted_in_the_moves_own_instant_never_refuses_the_move(seed: Seed) -> None:
+    """A report that admitted the finding in a move's own instant reads the move's `from`, the
+    safe side: only one admitted strictly after it counts, and never the move's own audit."""
+    finding = seed.finding()
+    audit = seed.assessment()
+    occurrence = seed.occurrence(finding, audit)
+    at = occurrence.created_at
+    u = seed.uow
+    assert not u.occurrences.admitted_after(finding.id, at, uuid4())  # a tie is not after
+    assert u.occurrences.admitted_after(finding.id, at - timedelta(milliseconds=1), uuid4())
+    assert not u.occurrences.admitted_after(finding.id, at - timedelta(milliseconds=1), audit.id)
+    assert not u.occurrences.admitted_after(seed.finding().id, at - timedelta(days=1), uuid4())
+
+
 def test_external_refs_of_many_findings_read_in_bounded_batches(seed: Seed) -> None:
     """A whole scope's finding ids in one call (the remediation index's batched walk): the
     read stays under the bind limit and keeps its global (created_at, id) order."""
@@ -715,3 +800,87 @@ def test_finding_census_counts_group_per_repository(seed: Seed) -> None:
     found = u.findings.census_counts_for_repositories([repo.id, other.id, repo.id])
     assert sorted(found) == sorted([(other.id, 1), (repo.id, 3)])
     assert u.findings.census_counts_for_repositories([]) == []
+
+
+def test_a_finding_saves_and_reads_its_package_facts(seed: Seed) -> None:
+    """Contracts 0011's columns: off the finding's serialized form, but saved and read back."""
+    u = seed.uow
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    fork = seed.finding(package_id=package.id, distribution="vendor-a", fork=True)
+    plain = seed.finding()
+    got = u.findings.get(fork.id)
+    assert (got.package_id, got.distribution, got.fork) == (package.id, "vendor-a", True)
+    assert (u.findings.get(plain.id).package_id, u.findings.get(plain.id).fork) == (None, False)
+    assert "fork" not in got.model_dump() and "package_id" not in got.model_dump(mode="json")
+    assert "distribution" not in got.model_dump(mode="json")
+
+
+def test_record_package_fills_only_a_finding_filed_without_one(seed: Seed) -> None:
+    u = seed.uow
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    other = seed.package(ecosystem="rpm", name="example-other")
+    bare = seed.finding()
+    named = seed.finding(package_id=package.id)
+    apart()
+    assert u.findings.record_package(bare.id, package.id, "vendor-a")
+    assert not u.findings.record_package(named.id, other.id, "vendor-b")  # never another package
+    assert not u.findings.record_package(named.id, package.id, None)  # nothing to fill in
+    got = {f.id: f for f in u.findings.list_by_ids([bare.id, named.id])}
+    assert (got[bare.id].package_id, got[bare.id].distribution) == (package.id, "vendor-a")
+    assert (got[named.id].package_id, got[named.id].distribution) == (package.id, None)
+    assert got[named.id].updated_at == named.updated_at  # an unchanged row isn't touched
+    assert got[bare.id].updated_at > bare.updated_at  # a filled one is stamped
+
+
+def test_record_package_fills_a_missing_distribution_and_never_replaces_one(seed: Seed) -> None:
+    """A finding filed against its package with no distribution takes the distribution of the
+    identity a move gave it, for that package only; a recorded one is never replaced."""
+    u = seed.uow
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    other = seed.package(ecosystem="rpm", name="example-other")
+    named = seed.finding(package_id=package.id)
+    assert not u.findings.record_package(named.id, other.id, "vendor-a")  # another package
+    assert u.findings.record_package(named.id, package.id, "vendor-a")
+    assert not u.findings.record_package(named.id, package.id, "vendor-b")  # never replaced
+    got = u.findings.get(named.id)
+    assert (got.package_id, got.distribution) == (package.id, "vendor-a")
+
+
+def test_rekey_moves_a_finding_only_from_the_identity_it_still_holds(seed: Seed) -> None:
+    """Compare-and-set: a finding another writer moved first is left as that writer left it."""
+    from traust_core.v1.models.integrity import Fingerprint
+
+    u = seed.uow
+    held = Fingerprint("exposure-v1", "a" * 64)
+    finding = seed.finding(fingerprint_algo=held.algo, fingerprint=held.value)
+    to, elsewhere = Fingerprint("exposure-v1", "b" * 64), Fingerprint("v3", "c" * 64)
+    apart()
+    assert not u.findings.rekey(finding.id, elsewhere, to)
+    assert u.findings.get(finding.id).updated_at == finding.updated_at
+    assert u.findings.rekey(finding.id, held, to)
+    moved = u.findings.get(finding.id)
+    assert (moved.fingerprint_algo, moved.fingerprint) == (to.algo, to.value)
+    assert moved.updated_at is not None and moved.updated_at > finding.updated_at
+    assert not u.findings.rekey(finding.id, held, elsewhere)  # it holds `held` no more
+
+
+@pytest.mark.parametrize("distribution", [None, "vendor-a"])
+def test_rekey_never_moves_a_finding_that_has_since_been_filed(
+    seed: Seed, distribution: str | None
+) -> None:
+    """A claim re-keys only a legacy finding: one a concurrent filing has recorded its package
+    on (with or without a distribution, which the contract records only beside a package)
+    since the claim read it is left where it is, for the claim to retry."""
+    from traust_core.v1.models.integrity import Fingerprint
+
+    u = seed.uow
+    held = Fingerprint("exposure-v1", "d" * 64)
+    package = seed.package(ecosystem="rpm", name="example-lib")
+    finding = seed.finding(
+        fingerprint_algo=held.algo,
+        fingerprint=held.value,
+        package_id=package.id,
+        distribution=distribution,
+    )
+    assert not u.findings.rekey(finding.id, held, Fingerprint("exposure-v1", "e" * 64))
+    assert u.findings.get(finding.id).fingerprint == held.value

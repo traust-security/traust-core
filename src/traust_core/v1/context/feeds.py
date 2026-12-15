@@ -12,8 +12,10 @@ from urllib.parse import urlsplit
 import pydantic
 import yaml
 
+from traust_core.v1 import contracts
 from traust_core.v1.context.redaction import yaml_cause, yaml_where
 from traust_core.v1.errors import ConfigError
+from traust_core.v1.models.cvss import CvssPublisher
 from traust_core.v1.providers.clock import Clock
 from traust_core.v1.providers.feeds import (
     DOCUMENT_BYTES,
@@ -82,6 +84,23 @@ class _License(_Strict):
     verified: date | str | None = None
 
 
+class _Publisher(_Strict):
+    """The vendor a source's CVSS statements are published by, as CSAF names one."""
+
+    name: str = pydantic.Field(min_length=1)
+    namespace: str
+
+    @pydantic.field_validator("namespace")
+    @classmethod
+    def _absolute(cls, value: str) -> str:
+        # checked here, so a refusal goes through the loader's redaction like any other field
+        if not contracts.is_view_value(
+            "finding-records", "cvss_publisher", {"name": "x", "namespace": value}
+        ):
+            raise ValueError("publisher.namespace is not an absolute URI")
+        return value
+
+
 class _Source(_Strict):
     tier: str
     mode: str | None = None
@@ -107,6 +126,8 @@ class _Source(_Strict):
     # the header an API key travels in; the key's variable is the deployment's (traust.yaml
     # `feeds.api_keys`), never this registry
     api_key_header: str | None = None
+    # the vendor that publishes a source's CVSS statements (its CVE records, its CSAF VEX)
+    publisher: _Publisher | None = None
     # documentation the registry carries for adopters; nothing acts on it
     summary: str | None = None
     consumers: tuple[str, ...] = ()
@@ -192,7 +213,7 @@ def _load(path: Path) -> _Registry:
 
 
 def _registry_fields() -> frozenset[str]:
-    models = (_Registry, _Source, _Paginate, _Incremental, _Probe, _License)
+    models = (_Registry, _Source, _Paginate, _Incremental, _Probe, _License, _Publisher)
     return frozenset(name for model in models for name in model.model_fields)
 
 
@@ -298,12 +319,16 @@ def load_feed_sources(
     api_keys: Mapping[str, str] | None = None,
     api_key_variables: Mapping[str, str] | None = None,
     unset_api_keys: Mapping[str, str] | None = None,
+    declared: dict[str, CvssPublisher | None] | None = None,
 ) -> tuple[FeedSource, ...]:
     """A provider per source queried per identifier (a live source, or a cached one's documents)
     or carrying a probe: documents on demand, liveness from its probe. `access: disabled` opts a
-    source out."""
+    source out. `declared`, when given, is filled with every source's publisher (a disabled
+    one's included) from the same read the providers come from."""
     found = []
     registry = _load(path).sources
+    if declared is not None:
+        declared.update(_publishers(registry))
     keys = dict(api_keys or {})
     # every configured source, its variable set or not: an unset one runs keyless only on a
     # source that could carry the key
@@ -343,6 +368,8 @@ def load_feed_sources(
         )
         if post and probe is not None and (probe.identifier is None or probe.ecosystem is None):
             raise ConfigError(f"feeds registry {path}: {name} probes a package and an ecosystem")
+        declared = source.publisher
+        publisher = None if declared is None else CvssPublisher(**declared.model_dump())
         found.append(
             FeedSource(
                 name,
@@ -358,9 +385,23 @@ def load_feed_sources(
                 http=http,
                 probe_http=probe_http,
                 clock=clock,
+                publisher=publisher,
             )
         )
     return tuple(found)
+
+
+def declared_publishers(path: Path) -> dict[str, CvssPublisher | None]:
+    """The publisher each source of the registry at `path` declares, by source name, read now
+    and without registering anything: a caller keeps the result as its snapshot."""
+    return _publishers(_load(path).sources)
+
+
+def _publishers(sources: Mapping[str, _Source]) -> dict[str, CvssPublisher | None]:
+    return {
+        name: None if source.publisher is None else CvssPublisher(**source.publisher.model_dump())
+        for name, source in sources.items()
+    }
 
 
 def check_api_key_sources(path: Path, names: Iterable[str]) -> None:

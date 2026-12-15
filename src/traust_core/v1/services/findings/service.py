@@ -105,7 +105,7 @@ from traust_core.v1.services.findings.claims import FindingClaims, retained_clai
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts
-from traust_core.v1.services.findings.identity import primary_cwe
+from traust_core.v1.services.findings.identity import moved, primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
     CWE_IDENTIFIER,
@@ -414,7 +414,7 @@ class FindingService:
         for assessment, artifact in self._reports.held(assessments):
             try:
                 report = self._reports.read(artifact)
-                rows = self.intake.row_findings(assessment, report)
+                rows = self.intake.row_findings(assessment, report, advisories=self._advisories)
             except (ConflictError, IntegrityError):
                 # the stored report contradicts what intake admitted: someone must act
                 log.error(
@@ -535,9 +535,9 @@ class FindingService:
     def settle_move(self, review_item_id: UUID) -> IntakeResult:
         """After a person answers a held move's `rebaseline_mapping` review, in one transaction
         (the caller's, when it answered the review in it): accepted, the recorded finding takes
-        the newest re-audit's identity and every held occurrence (same id, so its decisions
-        follow); rejected, each held candidate is admitted as the finding it is. Settling again
-        admits nothing more."""
+        each held re-audit's identity in turn, ending on the newest, and every held occurrence
+        (same id, so its decisions follow); rejected, each held candidate is admitted as the
+        finding it is. Settling again admits nothing more."""
         with self._uow.write() as uow:
             item = uow.review_items.get(review_item_id)
             if item.reason != REBASELINE_MAPPING:
@@ -551,14 +551,37 @@ class FindingService:
                 raise ConflictError(f"review item {review_item_id} is still pending")
             held = self._held(item)
             accepted = item.status == ReviewItemStatus.ACCEPTED
-            if held and accepted:
-                self.intake.rebaseline([held[-1][2]], review_item_id)
+            # each audit's held rows settle in one intake, as recording admits rows
+            by_audit: dict[UUID, list[tuple[FindingCandidate, IdentityMove]]] = {}
+            for assessment_id, candidate, move in held:
+                by_audit.setdefault(assessment_id, []).append((candidate, move))
             findings: dict[Label, UUID] = {}
             created: list[UUID] = []
-            for assessment_id, candidate, _ in held:
-                if accepted:
-                    candidate = candidate.model_copy(update={"finding_id": item.finding_id})
-                taken = self.intake.accept(assessment_id, [candidate])
+            # audit by audit, oldest first: accepted, the finding takes the audit's identity (a
+            # step onto the one it holds moves none), then that audit's rows are admitted after
+            # its move (`accept` waits out the move's millisecond) and before the next: a move
+            # applies to a report that admitted the finding after it, so each audit reads its
+            # own step and the finding ends on the newest. A step leaving an exposure for a
+            # path identity takes back the link the finding had on its path before any step.
+            before = self.intake.get(item.finding_id)
+            path_link = (before.advisory_id, before.advisory_match)
+            for assessment_id, rows in by_audit.items():
+                # a row naming another package, or (once a step gave the finding one) another
+                # distribution's, never takes the finding (D28, D33): its own finding
+                current = self.intake.get(item.finding_id)
+                step = accepted and all(self.intake.fits(current, c) for c, _ in rows)
+                if step:  # an audit gives the finding one identity: its last held move
+                    self.intake.rebaseline(
+                        [rows[-1][1]],
+                        review_item_id,
+                        assessment_id=assessment_id,
+                        path_link=path_link,
+                    )
+                candidates = [
+                    c.model_copy(update={"finding_id": item.finding_id}) if step else c
+                    for c, _ in rows
+                ]
+                taken = self.intake.accept(assessment_id, candidates)
                 findings |= taken.findings
                 created += taken.created
             uow.commit()
@@ -588,7 +611,7 @@ class FindingService:
         held = []
         for assessment, artifact in sorted(
             self._log.documents(audits, schemas),
-            key=lambda pair: (pair[0].created_at, pair[0].occurred_at),
+            key=lambda pair: (pair[0].created_at, pair[0].id),  # as moves are read back
         ):
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
             candidates = with_exposures(
@@ -596,10 +619,11 @@ class FindingService:
                 REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id),
                 self._advisories,
             )
-            by_label = {c.label: c for c in candidates}
+            # each move names its exact row (label and identity): rows may share a label
+            by_row = dict(zip(self.intake.identities(candidates), candidates, strict=True))
             assert assessment.id is not None
             held += [
-                (assessment.id, by_label[m.label], m)
+                (assessment.id, by_row[moved(m)], m)
                 for m in self.intake.moves(previous, candidates)
                 if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
             ]

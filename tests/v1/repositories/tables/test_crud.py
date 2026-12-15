@@ -14,9 +14,21 @@ import sqlalchemy as sa
 from tests.v1.repositories.tables.conftest import Seed, apart, repository_for
 from traust_core.v1.errors import ConflictError, NotFoundError
 from traust_core.v1.repositories.contract import CONTRACT_TABLES, SqlTraustUnitOfWork
+from traust_core.v1.repositories.tables import SqlMutableRepository
 
 TABLES = [spec.name for spec in CONTRACT_TABLES]
-MUTABLE = [spec.name for spec in CONTRACT_TABLES if not spec.append_only]
+
+
+def _repositories(base: type) -> list[type]:
+    return [c for sub in base.__subclasses__() for c in (sub, *_repositories(sub))]
+
+
+# the tables whose repository updates a row: neither an append-only one, nor one the contract
+# guards append-only while keeping its timestamps (contracts 0012: advisory, advisory_package)
+MUTABLE = sorted(
+    {cls.spec.name for cls in _repositories(SqlMutableRepository) if hasattr(cls, "spec")}
+    & {spec.name for spec in CONTRACT_TABLES}
+)
 
 
 @pytest.mark.parametrize("table", TABLES)

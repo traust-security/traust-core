@@ -136,6 +136,12 @@ class RunOrderRepository(MutableRecordRepository[RunOrder], Protocol):
         given): identical inputs are one artifact, so this is the last run of the same request."""
         ...
 
+    def list_with_input(
+        self, asset: str, input_artifact_id: UUID, states: Collection[OrderState], limit: int
+    ) -> list[RunOrder]:
+        """The asset's newest `limit` orders in `states` for exactly this input, newest first."""
+        ...
+
     def scheduling_orders(self, work_item_ids: Collection[UUID]) -> dict[UUID, RunOrder]:
         """Each work item's scheduling order: the oldest carrying both fork facts."""
         ...
@@ -204,13 +210,18 @@ class SqlRunOrderRepository(SqlMutableRepository[RunOrder]):
     def latest_with_input(
         self, asset: str, input_artifact_id: UUID, states: Collection[OrderState] = ()
     ) -> RunOrder | None:
+        return next(iter(self.list_with_input(asset, input_artifact_id, states, 1)), None)
+
+    def list_with_input(
+        self, asset: str, input_artifact_id: UUID, states: Collection[OrderState], limit: int
+    ) -> list[RunOrder]:
         c = self.table.c
         where = [c.input_artifact_id == input_artifact_id, c.asset == asset]
         if states:
             where.append(c.state.in_(list(states)))
-        stmt = self._select().where(*where).order_by(c.created_at.desc(), c.id.desc()).limit(1)
-        row = self._execute(f"latest {asset} for input", stmt).mappings().one_or_none()
-        return None if row is None else self._to_record(row)
+        stmt = self._select().where(*where).order_by(c.created_at.desc(), c.id.desc()).limit(limit)
+        rows = self._execute(f"latest {asset} for input", stmt).mappings()
+        return [self._to_record(row) for row in rows]
 
     def claim(
         self,

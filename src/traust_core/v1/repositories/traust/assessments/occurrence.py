@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
@@ -38,6 +39,10 @@ class OccurrenceRepository(RecordRepository[Occurrence], Protocol):
         self, assessment_id: UUID, *, read_budget: RecordBudget | None = None
     ) -> list[Occurrence]: ...
     def list_for_finding(self, finding_id: UUID) -> list[Occurrence]: ...
+    def admitted_after(self, finding_id: UUID, at: datetime, excluding: UUID) -> bool:
+        """Whether a report other than `excluding` admitted the finding strictly after `at`."""
+        ...
+
     def list_for_findings(
         self, finding_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
     ) -> list[Occurrence]: ...
@@ -70,6 +75,15 @@ class SqlOccurrenceRepository(SqlAppendOnlyRepository[Occurrence]):
 
     def list_for_finding(self, finding_id: UUID) -> list[Occurrence]:
         return self._many(f"list for finding {finding_id}", self.table.c.finding_id == finding_id)
+
+    def admitted_after(self, finding_id: UUID, at: datetime, excluding: UUID) -> bool:
+        c = self.table.c
+        stmt = (
+            sa.select(sa.literal(1))
+            .where(c.finding_id == finding_id, c.assessment_id != excluding, c.created_at > at)
+            .limit(1)
+        )
+        return self._execute(f"admitted after {finding_id}", stmt).first() is not None
 
     def list_for_findings(
         self, finding_ids: Collection[UUID], *, read_budget: RecordBudget | None = None

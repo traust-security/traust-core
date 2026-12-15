@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -26,7 +27,14 @@ def _directory_descriptor(path: Path) -> int:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as error:
-        raise ConfigError(f"logging directory {path} must be a real directory") from error
+        # a symlink (ELOOP) or a non-directory (ENOTDIR) is the wrong type; any
+        # other errno - a 0700 directory owned by another uid reports EACCES -
+        # names its real cause, never a type it doesn't have
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ConfigError(f"logging directory {path} must be a real directory") from error
+        raise ConfigError(
+            f"logging directory {path} is not accessible: {error.strerror}"
+        ) from error
     mode = stat.S_IMODE(os.fstat(descriptor).st_mode)
     if mode & 0o022:
         os.close(descriptor)
@@ -56,7 +64,13 @@ def _private_descriptor(path: Path, *, create: bool) -> int | None:
     except OSError as error:
         if descriptor is not None:
             os.close(descriptor)
-        raise ConfigError(f"logging file {path} must not be a symlink") from error
+        # O_NOFOLLOW rejects a symlink with ELOOP; every other errno (an
+        # unwritable directory reports EACCES) must name its real cause —
+        # a permission failure mislabeled as a symlink sent stage debugging
+        # down the wrong path.
+        if error.errno == errno.ELOOP:
+            raise ConfigError(f"logging file {path} must not be a symlink") from error
+        raise ConfigError(f"logging file {path} is not writable: {error.strerror}") from error
     finally:
         os.close(directory)
 

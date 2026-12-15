@@ -802,6 +802,11 @@ def scan(repo: Path, advisories: OsvAdvisoryLookup, clock: Clock) -> AdapterResu
     )
 
 
+def _sources(listed: object) -> list[str]:
+    """Where the pre-scan read the package: a list's non-empty strings, nothing else."""
+    return [s for s in listed if isinstance(s, str) and s] if isinstance(listed, list) else []
+
+
 def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLead]]:
     """The candidates this module writes (`scan_api`, `parse_output`, and `osv_sbom`'s alike)
     as scanner matches: a locked or SBOM-read version is a match; a declared floor, a deps.dev
@@ -822,6 +827,9 @@ def candidate_matches(doc: ScanOutput) -> tuple[list[ScannerMatch], list[MatchLe
                 text(c.get("found_version")),
                 installed=text(c.get("version_basis")) in INSTALLED_BASES,
                 basis=text(c.get("version_basis")),
+                purl=c.get("purl") if isinstance(c.get("purl"), str) else None,
+                fork=c.get("fork") if isinstance(c.get("fork"), bool) else None,
+                locations=_sources(c.get("sources")),
             )
             for c in listed(doc, "candidates", "OSV pre-scan")
         ]

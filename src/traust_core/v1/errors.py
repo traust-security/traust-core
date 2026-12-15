@@ -40,6 +40,10 @@ class ConfigError(TraustError):
     pass
 
 
+class StoreRefused(ConfigError):
+    """An open refused the store for its upgrade state, having logged why."""
+
+
 class PreflightError(ConfigError):
     """A deployment lacks something an enabled pack asset requires; the message lists every
     gap with its fix."""

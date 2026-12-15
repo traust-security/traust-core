@@ -22,7 +22,7 @@ from traust_core.v1.models.assessment import Artifact, Assessment, AssessmentKin
 from traust_core.v1.models.common import ArtifactRef, TimeWindow
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import RepositoryRef
-from traust_core.v1.repositories import InMemoryObjectStore
+from traust_core.v1.repositories import InMemoryObjectStore, ObjectKey
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
@@ -276,6 +276,37 @@ def test_stored_bytes_are_checked_against_the_recorded_digest(uow: SqlTraustUnit
     assert stored_bytes(store, row) == doc.payload
     with pytest.raises(IntegrityError):
         stored_bytes(store, row.model_copy(update={"digest": "0" * 64}))
+
+
+class _CountingStore(InMemoryObjectStore):
+    """An in-memory store that counts how often each object's bytes are read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads: dict[ObjectKey, int] = {}
+
+    def _read(self, key: ObjectKey) -> bytes:
+        self.reads[key] = self.reads.get(key, 0) + 1
+        return super()._read(key)
+
+
+def test_stored_bytes_read_the_object_once_and_still_refuse_corrupt_bytes(
+    uow: SqlTraustUnitOfWork,
+) -> None:
+    store = _CountingStore()
+    service = ArtifactPublisher(example_specs(), store, uow)
+    doc = triage()
+    row = AssessmentLog(uow).get_artifact(service.publish_ref(doc).id)
+    key = ObjectKey.parse(row.uri)
+    store.reads.clear()
+
+    assert stored_bytes(store, row) == doc.payload
+    assert store.reads == {key: 1}
+
+    store.put(key, doc.payload + b" ")  # the bytes behind the row change after recording
+    with pytest.raises(IntegrityError):
+        stored_bytes(store, row)
+    assert store.reads == {key: 2}
 
 
 def test_log_documents_without_a_kind_filter_include_every_companion(

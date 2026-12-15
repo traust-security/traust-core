@@ -12,6 +12,7 @@ The counting rules under test, from the plan's resolved decisions:
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -601,13 +602,10 @@ def test_the_worklist_leaves_out_the_corrections_records():
 
 
 def test_onboarding_plans_nothing_for_a_dispositioned_repository(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The collector re-registering a vacated URL must not re-enter the repository
     through onboarding's baseline: the universe rule covers the onboarding door."""
-    import pathlib
-    import tempfile
-
     from tests.v1.providers.test_forge_inventory import forge
     from tests.v1.repositories.tables.conftest import Seed
     from tests.v1.services.test_operations import OPERATOR
@@ -617,8 +615,7 @@ def test_onboarding_plans_nothing_for_a_dispositioned_repository(
     from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
     from traust_core.v1.services.identity import IdentityConfig
 
-    home = pathlib.Path(tempfile.mkdtemp())
-    context = Context(Config(home=home, identity=IdentityConfig(trust_local=True)))
+    context = Context(Config(home=tmp_path, identity=IdentityConfig(trust_local=True)))
     with SqlTraustUnitOfWork(context.database) as uow:
         repo = Seed(uow).repository()
         uow.repositories.update(

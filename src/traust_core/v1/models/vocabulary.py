@@ -1,18 +1,20 @@
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from traust_core.v1 import contracts
+from traust_core.v1.errors import ConfigError
 
 # Closed vocabularies owned by traust-contracts; type checkers see StrEnum.
 if TYPE_CHECKING:
-    from enum import StrEnum
-
     ActorKind = StrEnum
     AdrDeclaredStatus = StrEnum
     AliasMatchedBy = StrEnum
     AssessmentKind = StrEnum
     AuditProfile = StrEnum
+    BelowRangeVerdict = StrEnum
+    DependencyGap = StrEnum
     BenchmarkTargetEmbargo = StrEnum
     BenchmarkTargetEvidenceKind = StrEnum
     BenchmarkTargetInjectionClass = StrEnum
@@ -107,6 +109,7 @@ else:
     AliasMatchedBy = contracts.enum("alias-matched-by")
     AssessmentKind = contracts.enum("assessment-kind")
     AuditProfile = contracts.enum("audit-profile")
+    BelowRangeVerdict = contracts.enum("below-range-verdict")
     BenchmarkTargetEmbargo = contracts.enum("benchmark-target-embargo")
     BenchmarkTargetEvidenceKind = contracts.enum("benchmark-target-evidence-kind")
     BenchmarkTargetInjectionClass = contracts.enum("benchmark-target-injection-class")
@@ -195,3 +198,24 @@ else:
     Validity = contracts.enum("validity")
     Verdict = contracts.enum("verdict")
     VerificationVerdict = contracts.enum("verification-verdict")
+
+
+def _dependency_gap() -> type[StrEnum]:
+    """The below-range verdicts the report contract admits as a dependency's `gap`: its own
+    named enum, so the spec offers exactly the values a row can state. A value the contract
+    admits that is no verdict refuses to load, never narrowing the enum silently."""
+    from enum import StrEnum
+
+    block = contracts.schema("report")["$defs"]["finding"]["properties"]["dependency"]
+    admitted = block["properties"]["gap"]["enum"]
+    missing = set(admitted) - {v.value for v in BelowRangeVerdict}
+    if missing:
+        raise ConfigError(
+            f"traust-contracts report dependency.gap admits {sorted(missing)!r}, which "
+            "below-range-verdict does not list"
+        )
+    return StrEnum("DependencyGap", {v.name: v.value for v in BelowRangeVerdict if v in admitted})
+
+
+if not TYPE_CHECKING:
+    DependencyGap = _dependency_gap()

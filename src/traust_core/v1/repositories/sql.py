@@ -136,6 +136,11 @@ class _DbNow(sa.FunctionElement[datetime]):
     inherit_cache = True
 
 
+def db_now() -> _DbNow:
+    """The database's own clock as a column value: an `updated_at` no touch trigger stamps."""
+    return _DbNow()
+
+
 @compiles(_DbNow, "postgresql")
 def _postgres_now(element: Any, compiler: Any, **kw: Any) -> str:
     return "statement_timestamp()"
@@ -320,7 +325,12 @@ class SqlRepository:
         if "updated_at" in table.c:
             returning.append(table.c.updated_at)
         stmt = sa.insert(table).values(**values).returning(*returning)
-        return dict(self._execute(operation, stmt).mappings().one())
+        row = self._execute(operation, stmt).mappings().first()
+        if row is None:
+            # a guard that ignores an insert conflicting with a recorded row (SQLite's
+            # `decision_reject_replace`, contracts 0013) leaves no row: the conflict it was
+            raise ConflictError(f"{type(self).__name__}: {operation}: a recorded row holds it")
+        return dict(row)
 
     def _update_record(
         self, operation: str, table: sa.Table, record_id: UUID, values: Mapping[str, Any]

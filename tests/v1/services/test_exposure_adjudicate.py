@@ -41,6 +41,7 @@ from traust_core.v1.models.dependencies import (
     ScannerMatch,
     Version,
 )
+from traust_core.v1.models.findings import DependencyGap
 from traust_core.v1.models.vocabulary import Ecosystem, ImpactClassification, ImpactGovulncheck
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore
@@ -118,15 +119,18 @@ def test_not_observed_is_a_finding_for_triage_never_an_elimination(
     assert "D8a" in result.rationale
 
 
-def test_no_recorded_analysis_in_range_is_the_manifest_ceiling(
+def test_no_recorded_analysis_in_range_is_a_finding_with_no_classification(
     engine: Engine, tmp_path: Path
 ) -> None:
+    # no impact row, no classification: a classification always has its artifact behind it
     service, head = scanned(engine, tmp_path, AFFECTED)
     [result] = service.adjudicate(head, [match()]).results
     assert (result.outcome, result.unverified) == (MatchOutcome.FINDING, True)
-    assert result.dependency.classification is ImpactClassification.LIKELY_AFFECTED
-    assert result.dependency.evidence_level is DependencyEvidenceLevel.MANIFEST
+    assert result.dependency.classification is None
+    assert result.dependency.evidence_level is None
     assert result.dependency.impact_artifact is None
+    assert result.dependency.gap is None
+    assert "impact analyze" in result.rationale
 
 
 def test_a_recorded_out_of_range_analysis_is_not_affected(engine: Engine, tmp_path: Path) -> None:
@@ -172,6 +176,55 @@ def test_sources_disagreeing_on_the_range_are_cited_on_the_finding(
         (CVE, False),
         (GHSA, True),
     }
+
+
+def test_a_range_conflict_over_a_recorded_out_of_range_row_is_an_undetermined_finding(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # the row says out of range, one source still says affected (D7): filed, marked why
+    aliased = LODASH.model_copy(update={"aliases": (GHSA,)})
+    wider = AdvisoryRecord(
+        identifier=GHSA,
+        aliases=(CVE,),
+        source="ghsa",
+        affected=(
+            AffectedPackage(
+                ecosystem=Ecosystem.NPM,
+                name="lodash",
+                spans=(AffectedSpan(introduced=Version("0"), fixed=Version("4.17.22")),),
+            ),
+        ),
+    )
+    service, head = scanned(engine, tmp_path, FIXED, aliased, wider)
+    artifact = record(service, head, "4.17.21", l1_version_in_range=False)
+    [result] = service.adjudicate(head, [match("4.17.21")]).results
+    assert result.outcome is MatchOutcome.FINDING
+    assert result.range_conflict
+    assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
+    assert result.dependency.impact_artifact == str(artifact)
+    assert result.dependency.gap is DependencyGap.UNDETERMINED
+
+
+def test_a_recorded_safe_verdict_on_an_in_range_pin_is_an_undetermined_finding(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # the manifest holds the pin in range; the row says not imported: undecided, never safe
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    artifact = record(service, head, "4.17.20", l1_depends_on=False)
+    [result] = service.adjudicate(head, [match()]).results
+    assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
+    assert result.dependency.classification is ImpactClassification.NOT_IMPORTED
+    assert result.dependency.impact_artifact == str(artifact)
+    assert result.dependency.gap is DependencyGap.UNDETERMINED
+
+
+def test_an_eliminated_match_and_a_settled_finding_carry_no_gap(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head = scanned(engine, tmp_path, FIXED)
+    record(service, head, "4.17.21")
+    [eliminated] = service.adjudicate(head, [match("4.17.21")]).results
+    assert (eliminated.outcome, eliminated.dependency.gap) == (MatchOutcome.NOT_AFFECTED, None)
 
 
 def test_a_package_the_sbom_lacks_is_eliminated_only_on_a_recorded_not_imported(
@@ -302,6 +355,7 @@ def test_an_uncovered_other_ecosystem_keeps_an_out_of_range_pin_a_finding(
     [result] = service.adjudicate(head, [match("4.17.21")]).results
     assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
     assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
+    assert result.dependency.gap is DependencyGap.UNDETERMINED  # filed, though its row is out
     assert "maven" in result.rationale
 
 
@@ -369,8 +423,12 @@ def test_an_advisory_whose_analysis_failed_is_never_eliminated(
         ImpactState.UNDETERMINED,
     )
     assert "failed this run" in result.rationale
+    # its block still names the eliminating row, so it says why the match stands
+    assert result.dependency.classification is ImpactClassification.VERSION_NOT_IN_RANGE
+    assert result.dependency.gap is DependencyGap.UNDETERMINED
     [other] = service.adjudicate(head, [match("4.17.21")], unanalysed=[GHSA]).results
     assert other.outcome is MatchOutcome.NOT_AFFECTED
+    assert other.dependency.gap is None
 
 
 ALIASED = LODASH.model_copy(update={"aliases": (GHSA,)})
@@ -441,7 +499,7 @@ def test_a_read_only_adjudication_keeps_nothing_and_still_reads_the_analyses(
 ) -> None:
     service, head = scanned(engine, tmp_path, AFFECTED)
     [result] = service.adjudicate(head, [match()], read_only=True).results
-    assert result.dependency.classification is ImpactClassification.LIKELY_AFFECTED
+    assert result.dependency.classification is None
     with SqlTraustUnitOfWork(engine) as uow:
         assert uow.advisories.find_by_identifier(CVE) is None  # looked up, never kept
     artifact = record(service, head, "4.17.20", govulncheck=ImpactGovulncheck.SYMBOL_REACHABLE)
@@ -524,3 +582,120 @@ def test_a_failed_osv_document_read_with_grype_reaches_the_adjudication_as_its_g
     assert [(g.scanner, g.gap, g.failure) for g in report.coverage_gaps] == [
         (MatchScanner.OSV, ImpactState.COVERAGE_UNKNOWN, FailureReason.COVERAGE_UNKNOWN)
     ]
+
+
+def _rpm(
+    distribution: str | None,
+    arch: str = "x86_64",
+    *,
+    location: str = "/var/lib/rpm/rpmdb.sqlite",
+    scanner: MatchScanner = MatchScanner.GRYPE,
+    fork: bool | None = None,
+) -> ScannerMatch:
+    purl = f"pkg:rpm/{distribution}/libexample@1.0-1?arch={arch}" if distribution else None
+    return ScannerMatch(
+        advisory=CVE,
+        ecosystem=Ecosystem.RPM,
+        module="libexample",
+        installed_version=Version("1.0-1"),
+        scanner=scanner,
+        purl=purl,
+        fork=fork,
+        locations=(location,),
+    )
+
+
+def test_matches_group_by_distribution_and_fork_citing_every_tool_and_location(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """The plan's correlation key (2026-12-10): canonical advisory, ecosystem, package name,
+    distribution, fork marker and installed version. Two architectures of one distribution's
+    build are one result citing both locations and both tools; another distribution's build, a
+    fork, and a match stating no package URL are each their own, and the result carries the
+    package URL and fork marker the report's dependency block needs (D33)."""
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    results = service.adjudicate(
+        head,
+        [
+            _rpm("vendor-a", "x86_64"),
+            _rpm("Vendor-A", "aarch64", location="/usr/lib/sysimage/rpm", scanner=MatchScanner.OSV),
+            _rpm("vendor-b"),
+            _rpm("vendor-a", fork=True, location="third_party/libexample"),
+            _rpm(None, location="Containerfile"),
+        ],
+    ).results
+    from traust_core.v1.models.purl import Purl
+
+    def keyed(r: Any) -> tuple[str | None, bool | None]:
+        stated = Purl.parse(r.dependency.purl) if r.dependency.purl else None
+        return (stated.distribution if stated else None, r.dependency.fork)
+
+    by = {keyed(r): r for r in results}
+    assert len(results) == 4
+    one = by[("vendor-a", None)]
+    assert one.scanners == (MatchScanner.OSV, MatchScanner.GRYPE)
+    assert one.locations == ("/usr/lib/sysimage/rpm", "/var/lib/rpm/rpmdb.sqlite")
+    assert by[("vendor-b", None)].locations == ("/var/lib/rpm/rpmdb.sqlite",)
+    assert by[("vendor-a", True)].locations == ("third_party/libexample",)
+    bare = by[(None, None)]
+    assert bare.dependency.purl is None  # never a distribution guessed from the advisory
+
+
+def test_a_bare_advisory_names_no_package_url() -> None:
+    """A match is only what its scanner states: none states a package URL, none is made."""
+    assert match().purl is None and match().distribution is None and match().fork is None
+
+
+@pytest.mark.parametrize("fork", [True, False, None])
+def test_an_import_s_recorded_elimination_never_clears_a_fork(
+    engine: Engine, tmp_path: Path, fork: bool | None
+) -> None:
+    """An impact analysis reads the imported package: its out-of-range verdict eliminates the
+    import's match, never a fork's (D28, D7). A tool's explicit "not a fork" is kept on the
+    dependency block, never read as unstated."""
+    service, head = scanned(engine, tmp_path, FIXED)
+    record(service, head, "4.17.21")
+    [result] = service.adjudicate(
+        head, [match("4.17.21").model_copy(update={"fork": fork})]
+    ).results
+    assert result.dependency.fork is fork
+    if fork is True:
+        assert (result.outcome, result.gap) == (MatchOutcome.FINDING, ImpactState.UNDETERMINED)
+        assert result.dependency.classification is None  # a fork is never not_imported
+    else:
+        assert result.outcome is MatchOutcome.NOT_AFFECTED
+
+
+@pytest.mark.parametrize("fork", [True, False])
+def test_a_forks_match_never_cites_the_imports_impact_analysis(
+    engine: Engine, tmp_path: Path, fork: bool
+) -> None:
+    """An affected impact analysis reads the imported package: a fork's match of the same
+    version is never verified by it, nor linked to the import's finding or evidence; the
+    import's own match still is (its twin)."""
+    service, head = scanned(engine, tmp_path, AFFECTED)
+    record(
+        service,
+        head,
+        "4.17.20",
+        govulncheck=ImpactGovulncheck.SYMBOL_REACHABLE,
+        govulncheck_trace=("app.main", "lodash.template"),
+    )
+    [result] = service.adjudicate(head, [match().model_copy(update={"fork": fork})]).results
+    assert result.outcome is MatchOutcome.FINDING
+    if fork:
+        assert (result.unverified, result.finding_id, result.gap) == (
+            True,
+            None,
+            ImpactState.UNDETERMINED,
+        )
+        assert result.dependency.impact_artifact is None and result.govulncheck_trace == ()
+    else:
+        assert result.unverified is False and result.finding_id is not None
+
+
+def test_a_distributions_match_never_cites_the_imports_impact_analysis() -> None:
+    """The adjudicator treats a match stating a distro package URL as that distribution's
+    build: the rule `test_a_forks_match_never_cites_the_imports_impact_analysis` checks for a
+    fork applies (an rpm impact row names no distribution)."""
+    assert _rpm("vendor-a").distribution == "vendor-a" and _rpm(None).distribution is None

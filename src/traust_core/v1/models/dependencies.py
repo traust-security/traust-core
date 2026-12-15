@@ -21,7 +21,7 @@ from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
 from traust_core.v1.models.base import AppendOnly, Entity, Model
 from traust_core.v1.models.common import RepoPath
 from traust_core.v1.models.cvss import cvss_base_score
-from traust_core.v1.models.findings import SkillInput
+from traust_core.v1.models.findings import FindingDependency, SkillInput
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import ProductMembership
 from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS, AssetName, OrderState
@@ -1256,13 +1256,25 @@ class MatchScanner(StrEnum):
 
 class ScannerMatch(Model):
     """One scanner's match: an advisory against an installed package version, copied from the
-    tool's output and never typed (D7)."""
+    tool's output and never typed (D7). `purl`, `fork` and `locations` are what the tool states,
+    None or empty when it states none: a package URL is never made up from an advisory id."""
 
     advisory: AdvisoryIdentifier
     ecosystem: Ecosystem
     module: str
     installed_version: Version
     scanner: MatchScanner
+    purl: str | None = None
+    fork: bool | None = None
+    locations: tuple[str, ...] = ()
+
+    @property
+    def distribution(self) -> str | None:
+        """The distro package's distribution its stated package URL names (D33)."""
+        from traust_core.v1.models.purl import Purl  # models.purl imports this module
+
+        parsed = Purl.try_parse(self.purl) if self.purl else None
+        return parsed.distribution if parsed is not None else None
 
 
 class LeadReason(StrEnum):
@@ -1299,6 +1311,9 @@ def scanner_candidate(
     installed: bool = True,
     identified: bool = True,
     basis: str | None = None,
+    purl: str | None = None,
+    fork: bool | None = None,
+    locations: Sequence[str] = (),
 ) -> ScannerMatch | MatchLead:
     """One scanner candidate as a match when its advisory id, package and installed version are
     readable (`installed`: the tool read the version off a lockfile or SBOM), else a lead
@@ -1317,12 +1332,18 @@ def scanner_candidate(
     )
     if reason is None:
         assert found is not None and ecosystem is not None and module and version
+        from traust_core.v1.models.purl import stated_purl  # models.purl imports this module
+
         return ScannerMatch(
             advisory=found,
             ecosystem=ecosystem,
             module=module,
             installed_version=Version(version),
             scanner=scanner,
+            # carried only as the matched package's own: report intake refuses any other
+            purl=purl if stated_purl(purl, module, ecosystem.value) is not None else None,
+            fork=fork,
+            locations=tuple(sorted(set(locations))),
         )
     return MatchLead(
         advisory=advisory,
@@ -1362,18 +1383,13 @@ class MatchOutcome(StrEnum):
     NOT_AFFECTED = "not_affected"
 
 
-class MatchDependency(Model):
+class MatchDependency(FindingDependency):
     """The report's `finding.dependency` block for the match, filled from the impact row."""
 
     advisory: AdvisoryIdentifier
-    module: str
     ecosystem: Ecosystem
     installed_version: Version
-    vulnerable_range: str | None = None
     fixed_version: Version | None = None
-    classification: ImpactClassification | None = None
-    evidence_level: DependencyEvidenceLevel | None = None
-    impact_artifact: str | None = None
 
 
 class RangeStatement(Model):
@@ -1387,13 +1403,15 @@ class RangeStatement(Model):
 
 
 class MatchAdjudication(Model):
-    """One correlated match (same advisory or alias, ecosystem, module and installed version,
-    every scanner cited) joined to its impact row, filed by the D8 table. `unverified` is every
+    """One correlated match (same advisory or alias, ecosystem, module, distribution, fork
+    marker and installed version, every scanner and location cited) joined to its impact row,
+    filed by the D8 table. `unverified` is every
     finding but an `affected` one; `gap` names why no row decides it (D11 gap names)."""
 
     dependency: MatchDependency
     aliases: tuple[AdvisoryIdentifier, ...] = ()
     scanners: tuple[MatchScanner, ...]
+    locations: tuple[str, ...] = ()
     outcome: MatchOutcome
     unverified: bool
     gap: ImpactState | None = None

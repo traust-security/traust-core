@@ -148,7 +148,7 @@ def test_readyz_reports_ready_with_s3_configured(tmp_path, monkeypatch) -> None:
 
 def test_readyz_names_the_data_channel_when_migrations_are_pending(
     client: TestClient,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from traust_core.v1.context import Context
     from traust_core.v1.data_migrations import DataMigration
@@ -168,3 +168,97 @@ def test_readyz_runs_in_the_threadpool_not_on_the_event_loop() -> None:
 
     assert not inspect.iscoroutinefunction(routes.readyz)
     assert inspect.iscoroutinefunction(routes.healthz)
+
+
+def test_readyz_logs_a_pending_migration_once_without_a_traceback(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from traust_core.v1.data_migrations import DataMigration
+
+    entry = DataMigration("0099_future_backfill", lambda engine, cvss: None)
+    monkeypatch.setattr(Context, "pending_data_migrations", lambda self: [entry])
+
+    with caplog.at_level("WARNING", logger="traust_core.v1.rest.health.routes"):
+        assert client.get("/v1/readyz").status_code == 503
+
+    warnings = [r for r in caplog.records if r.name == "traust_core.v1.rest.health.routes"]
+    assert [r.getMessage() for r in warnings] == [
+        "readyz: 1 pending data migration(s): 0099_future_backfill"
+    ]
+    assert all(r.exc_info is None for r in warnings)
+
+
+def test_readyz_tells_a_failed_migration_read_from_a_store_behind(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import sqlalchemy as sa
+
+    def unreadable(self: Context) -> list[object]:
+        raise sa.exc.OperationalError("SELECT name, sha256 FROM core_upgrade", {}, Exception())
+
+    monkeypatch.setattr(Context, "pending_data_migrations", unreadable)
+
+    with caplog.at_level("WARNING", logger="traust_core.v1.rest.health.routes"):
+        response = client.get("/v1/readyz")
+
+    assert response.status_code == 503
+    assert response.json()["checks"]["migrations"] == "failed"
+    warnings = [r for r in caplog.records if r.name == "traust_core.v1.rest.health.routes"]
+    assert [r.getMessage() for r in warnings] == [
+        "readyz: could not read the migration channels (OperationalError)"
+    ]
+    assert all(r.exc_info is None for r in warnings)
+    assert "core_upgrade" not in caplog.text
+
+
+def test_readyz_logs_a_configured_store_that_refuses_to_open_without_a_traceback(
+    tmp_path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from traust_core.v1.context import Config
+    from traust_core.v1.context.config import DatabaseConfig
+    from traust_core.v1.rest.app import create_app
+    from traust_core.v1.services.identity import IdentityConfig
+
+    engine = Context(Config(home=tmp_path / "seed")).database  # behind on the data channel
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "DELETE FROM core_upgrade WHERE name = '0005_artifact_role_backfill'"
+        )
+    engine.dispose()
+    configured = Context(
+        Config(
+            home=tmp_path,
+            database=DatabaseConfig(url=f"sqlite:///{tmp_path / 'seed' / 'traust.db'}"),
+            identity=IdentityConfig(trust_local=True),
+        )
+    )
+    with (
+        TestClient(create_app(configured), raise_server_exceptions=False) as client,
+        caplog.at_level("DEBUG", logger="traust_core.v1.rest.health.routes"),
+    ):
+        response = client.get("/v1/readyz")
+
+    assert response.status_code == 503
+    assert response.json()["checks"]["database"] == "failed"
+    ours = [r for r in caplog.records if r.name == "traust_core.v1.rest.health.routes"]
+    assert ours and not [r for r in ours if r.exc_info]  # a refusal names itself, no traceback
+    refusals = [r for r in ours if "refused to open" in r.getMessage()]
+    assert refusals and all(r.levelname == "DEBUG" for r in refusals)  # the open warned already
+
+
+def test_readyz_warns_with_a_setup_error_nothing_has_logged(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from traust_core.v1.errors import ConfigError
+
+    def unconfigured(self: object) -> None:
+        raise ConfigError("database.url names TRAUST_DB_PASSWORD, which is not set")
+
+    monkeypatch.setattr(Context, "database", property(unconfigured))
+    with caplog.at_level("WARNING", logger="traust_core.v1.rest.health.routes"):
+        response = client.get("/v1/readyz")
+
+    assert response.status_code == 503
+    warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("TRAUST_DB_PASSWORD" in message for message in warned)
+    assert not [r for r in caplog.records if r.exc_info]

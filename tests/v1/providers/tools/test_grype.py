@@ -195,3 +195,47 @@ def test_a_grype_lead_keeps_the_purls_version_and_names_a_missing_one() -> None:
         LeadReason.ADVISORY_ID_UNMODELLED,
     )
     assert (versionless.module, versionless.reason) == ("openssl", LeadReason.NO_INSTALLED_VERSION)
+
+
+def test_a_distro_matchs_distribution_is_its_purls_namespace_in_lower_case() -> None:
+    """The distribution is read from the package URL grype states (rpm, deb, apk namespace,
+    case-insensitive per the PURL spec), with the artifact's locations; never inferred."""
+    doc = {
+        "matches": [
+            {
+                "artifact": {
+                    "purl": "pkg:rpm/Vendor-A/libexample@1.0-1?arch=x86_64",
+                    "locations": [{"path": "/var/lib/rpm/rpmdb.sqlite"}],
+                },
+                "vulnerability": {"id": "CVE-2099-0101"},
+            },
+            {
+                "artifact": {"purl": "pkg:npm/example-widget@1.0.0"},
+                "vulnerability": {"id": "CVE-2099-0101"},
+            },
+        ]
+    }
+    distro, npm = grype.scanner_matches(doc)[0]
+    assert (distro.distribution, distro.locations) == ("vendor-a", ("/var/lib/rpm/rpmdb.sqlite",))
+    assert distro.purl == "pkg:rpm/Vendor-A/libexample@1.0-1?arch=x86_64"
+    assert (npm.distribution, npm.fork) == (None, None)
+
+
+def test_a_package_location_is_a_stated_path_and_nothing_else() -> None:
+    """grype's JSON is read as untyped data: a location counts only as a string path, kept as
+    grype reports it (a trailing space is part of a file's name); a number, an object, a blank
+    or a missing path is left out."""
+    from traust_core.v1.providers.tools.grype import _paths
+
+    artifact: dict[str, object] = {
+        "locations": [
+            {"path": "/usr/lib/libexample.so "},
+            {"path": 7},
+            {"path": {"nested": "x"}},
+            {"path": "  "},
+            {},
+            "not-a-location",
+        ]
+    }
+    assert _paths(artifact) == ["/usr/lib/libexample.so "]  # the name as grype reports it
+    assert _paths({"locations": "not-a-list"}) == []

@@ -34,7 +34,7 @@ from traust_core.v1.errors import (
 from traust_core.v1.models.artifacts import FindingsLayerArtifact
 from traust_core.v1.models.base import Model
 from traust_core.v1.models.common import Cursor, Page, PageRequest
-from traust_core.v1.models.findings import Decision
+from traust_core.v1.models.findings import MOVE_FIELDS, Decision
 from traust_core.v1.models.identity import Principal, Role
 from traust_core.v1.models.ledger import (
     AppendReceipt,
@@ -230,6 +230,9 @@ class LedgerService:
             dumped = decision.model_dump(mode="json")
             if dumped.get("challenged_cvss_vector") is None:  # unchallenged bytes never move
                 dumped.pop("challenged_cvss_vector", None)
+            for field in MOVE_FIELDS:  # a decision recording no move: its bytes never move
+                if dumped.get(field) is None:
+                    dumped.pop(field, None)
             payload = canonical_event_bytes(dumped)
             event = self._uow.events.add(
                 Event(layer_id=layer.id, decision_id=decision.id, seq=size, event_payload=payload)
