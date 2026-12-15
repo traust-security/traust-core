@@ -23,6 +23,7 @@ from traust_core.v1.providers.package_source import (
     cargo_requires,
     extract,
     go_direct_requires,
+    go_replaced_pins,
     go_requires,
     importers,
     nuget_version,
@@ -594,4 +595,35 @@ def test_go_direct_requires_skips_indirect_and_walks_workspaces(tmp_path: Path) 
     assert sorted(go_direct_requires(tmp_path)) == [
         ("github.com/google/uuid", "1.6.0"),
         ("gopkg.in/yaml.v3", "3.0.1"),
+    ]
+
+
+def test_go_replaced_pins_name_the_declared_require_behind_a_non_local_replace(
+    tmp_path: Path,
+) -> None:
+    """A replace to other code hides the declared module from an SBOM scan (the tool follows
+    the replace), so the manifest holds the declared pin: (module, declared version, target,
+    direct). A replace to the checkout's own code builds the declared module and holds
+    nothing."""
+    (tmp_path / "go.mod").write_text(
+        "module github.com/example/widget\n\n"
+        "go 1.22\n\n"
+        "require (\n"
+        "\tgolang.org/x/net v0.29.0\n"
+        "\tk8s.io/apimachinery v0.31.0 // indirect\n"
+        "\tgithub.com/local/dep v2.0.0\n"
+        "\tgithub.com/replaced/dep v1.0.0\n"
+        ")\n\n"
+        "replace (\n"
+        "\tgolang.org/x/net => github.com/openshift-sustaining/net v0.35.0-sec.4\n"
+        "\tk8s.io/apimachinery => github.com/example/apimachinery\n"
+        "\tgithub.com/local/dep => ./staging/local\n"
+        ")\n\n"
+        "replace github.com/replaced/dep => ../forked/dep\n"
+        "replace github.com/replaced/dep v1.0.0 => github.com/example/forked-dep v1.0.1\n"
+    )
+    assert sorted(go_replaced_pins(tmp_path)) == [
+        ("github.com/replaced/dep", "v1.0.0", "github.com/example/forked-dep v1.0.1", True),
+        ("golang.org/x/net", "v0.29.0", "github.com/openshift-sustaining/net v0.35.0-sec.4", True),
+        ("k8s.io/apimachinery", "v0.31.0", "github.com/example/apimachinery", False),
     ]

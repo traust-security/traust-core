@@ -881,6 +881,18 @@ GRPC = AdvisoryRecord(
     ),
 )
 
+X_NET = AdvisoryRecord(
+    identifier=AdvisoryIdentifier("CVE-2026-0004"),
+    source="osv",
+    affected=(
+        AffectedPackage(
+            ecosystem=Ecosystem.GO,
+            name="golang.org/x/net",
+            spans=(AffectedSpan(introduced=Version("0"), fixed=Version("0.30.0")),),
+        ),
+    ),
+)
+
 
 LIB = AdvisoryRecord(
     identifier=AdvisoryIdentifier("CVE-2026-0004"),
@@ -1103,6 +1115,44 @@ def test_go_absence_is_proven_by_a_complete_go_mod_or_none_at_all(
         ImpactGap.REPOSITORY,
     )
     assert not any("absence is unproven" in c for c in answer.caveats)
+
+
+def test_a_module_replaced_by_a_fork_reads_on_its_declared_pin(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """A go.mod replace to another module hides the declared module from the scan (syft follows
+    the replace; seen live: openshift/kubernetes release-4.19 read not_imported for
+    golang.org/x/net advisories while master read likely_affected on the declared module): the
+    held declared pin reads in range where the replacement does not match the advisory."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"purl": "pkg:golang/github.com/example/forked-net@v0.35.0-sec.4"}],
+        }
+    ).encode()
+    exposure(engine, tool, objects, X_NET).ingest_dependencies(
+        head,
+        go_checkout(
+            tmp_path / "a",
+            "module github.com/example/widget\n\ngo 1.22\n\n"
+            "require golang.org/x/net v0.29.0\n\n"
+            "replace golang.org/x/net => github.com/example/forked-net v0.35.0-sec.4\n",
+        ),
+    )
+    answer = exposure(engine, tool, objects, X_NET).impact(X_NET.identifier)
+    [group] = answer.repositories
+    [row] = group.branches
+    assert row.state is ImpactState.LIKELY_AFFECTED
+    [dep] = row.dependencies
+    assert (dep.name, dep.version, dep.vulnerable, dep.via) == (
+        "golang.org/x/net",
+        Version("v0.29.0"),
+        True,
+        DependencyVia.DIRECT,
+    )
 
 
 def test_a_scan_from_before_the_go_rule_is_due_and_its_gap_is_a_scan(

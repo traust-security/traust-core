@@ -446,6 +446,68 @@ def go_direct_requires(root: Path) -> list[tuple[str, Version]]:
     return found
 
 
+_GO_REQUIRE_BLOCK = re.compile(r"(?ms)^require\s*\((.*?)^\)")
+_GO_REQUIRE_LINE = re.compile(r"(?m)^\s*require\s+\S+\s+v\S+")
+_GO_REPLACE_DIRECTIVE = re.compile(r"(?m)^[ \t]*replace\s*(\([^)]*\)|[^\n(]+)")
+
+
+def _go_requires(text: str) -> dict[str, tuple[Version, bool]]:
+    """module → (declared version as written, direct), every require form: block and
+    single-line, indirect entries kept — a pin governs the build whatever its directness."""
+    lines = [line for block in _GO_REQUIRE_BLOCK.findall(text) for line in block.splitlines()]
+    lines += [line.strip() for line in text.splitlines() if _GO_REQUIRE_LINE.match(line)]
+    requires: dict[str, tuple[Version, bool]] = {}
+    for line in lines:
+        if match := re.match(r"\s*(?:require\s+)?(\S+)\s+(v\S+)", line):
+            requires[match.group(1)] = (Version(match.group(2)), "// indirect" not in line)
+    return requires
+
+
+def _local_replace_target(target: str) -> bool:
+    """Whether a replace target is the checkout's own code — a relative or absolute path,
+    never a module path."""
+    return target.startswith(("./", "../", "/")) or target in (".", "..")
+
+
+def _go_replaces(text: str) -> dict[str, str]:
+    """module → its replacement as written, across every replace directive form (single
+    line, versioned left side, parenthesized block); a local-path target builds the declared
+    module's own code, so it replaces nothing the scan would drop."""
+    out: dict[str, str] = {}
+    for directive in _GO_REPLACE_DIRECTIVE.findall(text):
+        for line in directive.replace("(", "\n").replace(")", "\n").splitlines():
+            fields = line.split("//", 1)[0].split()
+            if "=>" not in fields:
+                continue
+            left = fields[: fields.index("=>")]
+            target = " ".join(fields[fields.index("=>") + 1 :])
+            # only the left side names what is replaced; a versioned left side still replaces
+            # the module's declared pin when the require matches it
+            if left and target and not _local_replace_target(target):
+                out[left[0]] = target
+    return out
+
+
+def go_replaced_pins(root: Path) -> list[tuple[str, Version, str, bool]]:
+    """(module, declared version, replacement target, direct) for every go.mod require a
+    replace directive points at other code: the SBOM tool follows the replace, so the declared
+    module reads absent from its scan — the declared pin is what a range check must read.
+    A local-path target (a checkout's staging directories) builds the declared module and
+    holds nothing."""
+    pins: list[tuple[str, Version, str, bool]] = []
+    for top, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        if "go.mod" not in names:
+            continue
+        text = (Path(top) / "go.mod").read_text(errors="replace")
+        requires = _go_requires(text)
+        for module, target in _go_replaces(text).items():
+            if (found := requires.get(module)) is not None:
+                version, direct = found
+                pins.append((module, version, target, direct))
+    return pins
+
+
 def cargo_requires(root: Path) -> list[tuple[str, str | None]]:
     """Every crate a Cargo.toml's `[dependencies]` table declares, as (crate, version-or-None):
     the version is the exact pin Cargo.lock records for the root package's dependency — a

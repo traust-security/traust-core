@@ -115,6 +115,7 @@ from traust_core.v1.models.dependencies import (
     RepositoryReach,
     Sbom,
     SbomContents,
+    SbomEntry,
     ScannerGap,
     ScannerMatch,
     SweepStatus,
@@ -199,6 +200,7 @@ from traust_core.v1.providers.feeds import (
 from traust_core.v1.providers.package_source import (
     cargo_requires,
     go_direct_requires,
+    go_replaced_pins,
     requirements_names,
 )
 from traust_core.v1.providers.sources import CheckoutRequest, SourceError, SourceProvider
@@ -698,6 +700,9 @@ class ExposureService:
             for name in requirements_names(checkout)
         }
         contents = parse_sbom(scanned.data, frozenset(declared))
+        # syft follows a go.mod replace, so a module replaced by other code reads absent from
+        # its scan: the declared pin is held — the declared identity never reads absent
+        contents = _hold_replaced(contents, go_replaced_pins(checkout))
         with guard, self._uow as uow:
             sbom = uow.sboms.find_by_digest(contents.digest) or self._add_sbom(
                 uow, scanned.data, contents
@@ -4358,6 +4363,25 @@ def _recorded_evidence(recorded: _Recorded, state: ImpactState) -> DependencyEvi
     if state in (ImpactState.AFFECTED, ImpactState.NOT_OBSERVED):
         return None
     return DependencyEvidenceLevel.MANIFEST
+
+
+def _hold_replaced(
+    contents: SbomContents, pins: Sequence[tuple[str, Version, str, bool]]
+) -> SbomContents:
+    """The declared pins a go.mod replace points at other code, held at the version the
+    manifest declares when the scan dropped them: the declared identity never reads absent,
+    so the in-range check runs on the declared pin."""
+    scanned = {(e.ecosystem, e.name, e.version) for e in contents.entries}
+    held: list[SbomEntry] = []
+    for module, version, target, direct in pins:
+        if (Ecosystem.GO, module, version) in scanned:
+            continue
+        scanned.add((Ecosystem.GO, module, version))
+        held.append(SbomEntry(ecosystem=Ecosystem.GO, name=module, version=version, direct=direct))
+        log.info("manifest scan holds %s@%s: go.mod replaces it with %s", module, version, target)
+    if not held:
+        return contents
+    return contents.model_copy(update={"entries": (*contents.entries, *held)})
 
 
 def _coverage(unresolved: Sequence[UnresolvedManifest]) -> dict[str, dict[str, str]]:
