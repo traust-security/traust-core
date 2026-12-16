@@ -2036,3 +2036,53 @@ def test_a_scope_records_whole_stamped_with_its_preparation_time(
     [row] = service.summary(ExposureFilter(), ExposureDimension.ADVISORY)
     assert (row.commits, row.exposed, row.affected) == (1, 1, 0)
     assert dict(row.by_classification) == {"likely_affected": 1}
+
+
+def test_the_summary_names_the_advisory_by_its_cve_alias(engine: Engine, tmp_path: Path) -> None:
+    """The summary's row key is the advisory's CVE alias when it has one, else the canonical
+    identifier — the same rule as the answer's display_id, so the list and its drill-down
+    name the same advisory the same way. A GHSA registered first stays the canonical; only
+    the displayed name follows the CVE."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    ghsa_alias = LODASH.model_copy(
+        update={
+            "identifier": AdvisoryIdentifier("GHSA-2026-0001-0001"),
+            "aliases": (LODASH.identifier,),
+        }
+    )
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        head, other_head = default_ref(uow, seed), default_ref(uow, seed)
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+    service = exposure(engine, tool, objects, ghsa_alias, findings=True)
+    asked = service.find_advisory(ghsa_alias.identifier)
+    assert asked is not None and asked.advisory_id is not None  # the GHSA is kept canonical
+    prepared = list(service.prepare(asked.advisory_id, head))
+    docs = [item.document("4.17.20") for item in prepared]
+    service.record_scope(head, prepared, docs)
+
+    [row] = service.summary(ExposureFilter(), ExposureDimension.ADVISORY)
+    assert row.key == "CVE-2026-0001"
+    assert row.commits == 1
+
+    [bare] = service.summary(
+        ExposureFilter(advisory_id=asked.advisory_id),
+        ExposureDimension.ADVISORY,
+    )
+    assert bare.key == "CVE-2026-0001"
+
+    without_cve = LODASH.model_copy(
+        update={
+            "identifier": AdvisoryIdentifier("GHSA-2026-0002-0002"),
+            "aliases": (AdvisoryIdentifier("GO-2026-0002"),),
+        }
+    )
+    other = exposure(engine, tool, objects, without_cve, findings=True)
+    ingest(engine, tool, objects, other_head, AFFECTED, tmp_path / "b", locked=True)
+    prepared = list(
+        other.prepare(other.find_advisory(without_cve.identifier).advisory_id, other_head)
+    )
+    docs = [item.document("4.17.20") for item in prepared]
+    other.record_scope(other_head, prepared, docs)
+    rows = {r.key: r for r in other.summary(ExposureFilter(), ExposureDimension.ADVISORY)}
+    assert "GHSA-2026-0002-0002" in rows  # no CVE alias: the canonical names the row

@@ -562,9 +562,17 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
             .group_by(member.c.advisory_id, member.c.repository_ref_id)
             .cte("commit_verdict")
         )
+        cve_alias = tables.table(ADVISORY).alias("cve_alias")
+        # the row's name is the advisory's CVE alias when it has one, else the canonical
+        # identifier — the same rule as AdvisoryRecord.display_id, so the list matches the
+        # drill-down answer that already shows the CVE. An advisory with several CVEs
+        # (a GHSA folding two) shows the first one, deterministically.
+        key = sa.func.coalesce(sa.func.min(cve_alias.c.identifier), advisory.identifier).label(
+            "identifier"
+        )
         stmt = (
             sa.select(
-                advisory.identifier,
+                key,
                 sa.func.count().label("commits"),
                 sa.func.sum(sa.case((verdict.c.rank == 4, 1), else_=0)).label("affected"),
                 sa.func.sum(sa.case((verdict.c.rank == 3, 1), else_=0)).label("likely_affected"),
@@ -573,7 +581,14 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
             )
             .select_from(verdict)
             .join(advisory_t, advisory.id == verdict.c.advisory_id)
-            .group_by(advisory.identifier)
+            .outerjoin(
+                cve_alias,
+                sa.and_(
+                    cve_alias.c.alias_of_id == advisory.id,
+                    cve_alias.c.identifier.like("CVE-%"),
+                ),
+            )
+            .group_by(advisory.id, advisory.identifier)
         )
         rows = self._execute("impact summary", stmt).all()
         return [ImpactSummaryRow(*row) for row in rows]
