@@ -554,6 +554,13 @@ class Suppression(Model):
         return self.status == SuppressionStatus.ACCEPTED
 
 
+class AdvisoryMatch(StrEnum):
+    """How surely a finding is the advisory it names (`finding.advisory_match`)."""
+
+    CONFIRMED = "confirmed"
+    PROBABLE = "probable"
+
+
 class FindingCandidate(Model):
     """A reported finding before intake; a scanner that gives no severity reports `unrated`."""
 
@@ -575,6 +582,10 @@ class FindingCandidate(Model):
     cvss_score: Decimal | None = None
     confidence: Confidence | None = None
     exposure: ExposureKey | None = None
+    # How surely the finding is the advisory its exposure names (finding.advisory_match);
+    # defaults to confirmed — the scanner lanes never qualify theirs, an impact analysis
+    # reaching only the manifest tier files probable
+    advisory_match: AdvisoryMatch = AdvisoryMatch.CONFIRMED
     package: StatedPackage | None = None
     # A policy check: identity is `rule` on `resources` (every resource the check names, located
     # or not), on the locations' paths only when it names none.

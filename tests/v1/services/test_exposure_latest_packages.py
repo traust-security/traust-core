@@ -200,7 +200,7 @@ def mixed(engine: Engine, tmp_path: Path) -> ExposureService:
         (3, 0, {"not_observed": 1}),
         (4, 0, {"not_observed": 1}),
         (5, -1, {"not_observed": 1}),
-        (5, 0, {"version_not_in_range": 1}),
+        (5, 0, {"not_observed": 1}),
     ],
 )
 def test_complete_snapshot_replaces_obsolete_versions_only_at_its_completion_boundary(
@@ -224,7 +224,7 @@ def test_latest_complete_multi_package_snapshot_aggregates_worst_not_last_safe_p
     packages = mixed.summary(at, ExposureDimension.PACKAGE)
     assert {row.key: dict(row.by_classification) for row in packages} == {
         "go/lib": {"affected": 1},
-        "go/other": {"version_not_in_range": 1},
+        "go/other": {"not_observed": 1},
         "npm/lib": {"likely_affected": 1},
     }
     ecosystems = mixed.summary(at, ExposureDimension.ECOSYSTEM)
@@ -272,6 +272,8 @@ def test_timeline_preserves_history_while_complete_corrected_inventory_clears_ol
         ExposureFilter(as_of=AT + timedelta(days=5, microseconds=-1)),
         TimeBucket.DAY,
     )
+    # the four-bucket map rides the summary-shaped reads; the timeline's last standing
+    # verdict was version_not_in_range, whose bucket is not_observed
     assert dict(bounded[-1].by_classification) == {"not_observed": 1}
     assert bounded[-1].analysed == 0
     npm = mixed.timeline(ExposureFilter(ecosystem=NPM), TimeBucket.DAY)

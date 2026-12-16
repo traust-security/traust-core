@@ -21,7 +21,7 @@ from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
 from traust_core.v1.models.base import AppendOnly, Entity, Model
 from traust_core.v1.models.common import RepoPath
 from traust_core.v1.models.cvss import cvss_base_score
-from traust_core.v1.models.findings import FindingDependency, SkillInput
+from traust_core.v1.models.findings import AdvisoryMatch, FindingDependency, SkillInput
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import ProductMembership
 from traust_core.v1.models.operations import MAX_ORDER_QUERY_IDS, AssetName, OrderState
@@ -696,13 +696,6 @@ class AdvisorySweep(Model):
     rejected: tuple[str, ...] = ()
     advisories: tuple[SweptAdvisory, ...] = ()
     detail: str = ""
-
-
-class AdvisoryMatch(StrEnum):
-    """How surely a finding is the advisory it names (`finding.advisory_match`)."""
-
-    CONFIRMED = "confirmed"
-    PROBABLE = "probable"
 
 
 class ProvenanceMatch(Model):

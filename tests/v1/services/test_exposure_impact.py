@@ -747,13 +747,15 @@ def test_record_retains_supported_l4_evidence_and_legacy_precedence(
 
     recorded = exposure.record(app.id, doc, reported)
     assert recorded.classification == expected
-    affected = int(expected == "affected")
+    # both positive tiers file a finding the summary can count without a doc parse:
+    # affected is confirmed, likely_affected probable (the four-bucket ruling)
+    filed = int(expected in ("affected", "likely_affected"))
     assert record_counts(engine) == before | {
         "assessments": before["assessments"] + 1,
         "artifacts": before["artifacts"] + 1,
-        "findings": before["findings"] + affected,
-        "occurrences": before["occurrences"] + affected,
-        "finding_labels": before["finding_labels"] + affected,
+        "findings": before["findings"] + filed,
+        "occurrences": before["occurrences"] + filed,
+        "finding_labels": before["finding_labels"] + filed,
     }
     with SqlTraustUnitOfWork(engine) as uow:
         assessment = uow.assessments.get(recorded.assessment_id)
@@ -774,7 +776,9 @@ def test_record_retains_supported_l4_evidence_and_legacy_precedence(
         assert json.loads(payload)["repos"][0]["evidence"] == evidence.model_dump(
             mode="json", exclude_none=True
         )
-        if expected == "affected":
+        if expected in ("affected", "likely_affected"):
+            # both positive tiers file their finding (confirmed | probable), so the
+            # summary counts them without parsing a doc
             assert recorded.finding_id is not None
             finding = uow.findings.get(recorded.finding_id)
             assert (finding.advisory_id, finding.kind) == (found, None)

@@ -894,7 +894,7 @@ class FindingIntake:
                     title=candidate.title,
                     kind=kind,
                     advisory_id=exposure.advisory_id if exposure else None,
-                    advisory_match=AdvisoryMatch.CONFIRMED if exposure else None,
+                    advisory_match=candidate.advisory_match if exposure else None,
                     package_id=package.id if package else None,
                     distribution=distribution,
                     fork=candidate.fork,

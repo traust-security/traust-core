@@ -162,6 +162,9 @@ def test_impacts_skip_analyses_naming_an_advisory_the_registry_never_kept(
     assert len(exposure.impacts(ImpactFilter(), PageRequest()).items) == 2
     with SqlTraustUnitOfWork(engine) as uow:  # the registry emptied before 0012 guarded it
         lift_append_only_guards(uow.connection, "advisory", "advisory_package")
+        # 0014's FK links the analyses to the advisory: a store from before it carried no
+        # link, so the simulation drops the link's enforcement for the delete
+        uow.connection.exec_driver_sql("PRAGMA foreign_keys = OFF")
         advisory = uow.advisories.table
         uow.connection.execute(sa.delete(advisory).where(advisory.c.alias_of_id.is_not(None)))
         uow.connection.execute(sa.delete(uow.advisory_packages.table))
@@ -196,7 +199,12 @@ def test_an_affected_impact_needs_the_finding_service(engine: Engine) -> None:
 @pytest.mark.parametrize(
     ("group_by", "expected"),
     [
-        (ExposureDimension.CLASSIFICATION, {"inconclusive": 1, "version_not_in_range": 2}),
+        (
+            ExposureDimension.CLASSIFICATION,
+            # the four-bucket map: version_not_in_range and the healed/not-imported reads
+            # merge into not_observed; inconclusive is the undetermined bucket
+            {"inconclusive": 1, "not_observed": 2},
+        ),
         (ExposureDimension.ADVISORY, {"GHSA-m425-mq94-257g": 3}),
         (ExposureDimension.ECOSYSTEM, {"go": 3}),
         (ExposureDimension.PACKAGE, {"go/google.golang.org/grpc": 3}),
@@ -220,7 +228,7 @@ def test_summary_counts_exposure_and_verdicts(engine: Engine) -> None:
     assert rollup.by_classification == {
         ImpactClassification.AFFECTED: 1,
         ImpactClassification.INCONCLUSIVE: 1,
-        ImpactClassification.VERSION_NOT_IN_RANGE: 1,
+        ImpactClassification.NOT_OBSERVED: 1,  # version_not_in_range's bucket
     }
     by_repo = exposure.summary(ExposureFilter(), ExposureDimension.REPOSITORY)
     assert len(by_repo) == 3
@@ -251,7 +259,7 @@ def test_summary_narrows_to_the_repositories_the_caller_named(engine: Engine) ->
     [one] = exposure.summary(
         ExposureFilter(repository_ids=(repos[ids[2]],)), ExposureDimension.CLASSIFICATION
     )
-    assert one.key == "version_not_in_range" and one.commits == 1
+    assert one.key == "not_observed" and one.commits == 1  # version_not_in_range's bucket
     both = exposure.summary(
         ExposureFilter(repository_ids=(repos[ids[0]], repos[ids[1]])),
         ExposureDimension.CLASSIFICATION,

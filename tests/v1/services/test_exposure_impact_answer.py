@@ -30,12 +30,14 @@ from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.dependencies import (
     AdvisoryIdentifier,
+    AdvisoryMatch,
     AdvisoryRecord,
     AffectedPackage,
     AffectedSpan,
     DependencyEvidenceLevel,
     DependencyVia,
     ImpactAnswer,
+    ImpactClassification,
     ImpactEvidence,
     ImpactGap,
     ImpactState,
@@ -1211,6 +1213,24 @@ def test_an_uppercase_module_path_reads_on_its_declared_pin(engine: Engine, tmp_
     )
 
 
+def test_a_likely_affected_verdict_files_a_probable_finding(engine: Engine, tmp_path: Path) -> None:
+    """Both positive tiers file a finding the summary can count without parsing a doc:
+    affected is confirmed, the manifest-tier likely_affected is probable."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+    service = exposure(engine, tool, objects)
+    answer = service.impact(CVE)
+    [prepared] = service.prepare(answer.advisory_id, head)  # type: ignore[arg-type]
+    recorded = service.record(head, prepared.document("4.17.20"), provenance())
+    assert recorded.classification is ImpactClassification.LIKELY_AFFECTED
+
+    with SqlTraustUnitOfWork(engine) as uow:
+        [finding] = uow.findings.list_for_advisory(recorded.advisory_id)
+    assert finding.advisory_match == AdvisoryMatch.PROBABLE
+
+
 def test_a_degraded_run_names_its_gap_and_never_reads_clean(engine: Engine, tmp_path: Path) -> None:
     """etcd-io/etcd's govulncheck fails every pass (exit 4): the run used to raise, record
     nothing and leave the failure undiscoverable from the answer. The degraded analysis now
@@ -1256,6 +1276,35 @@ def test_a_degraded_run_names_its_gap_and_never_reads_clean(engine: Engine, tmp_
     with SqlTraustUnitOfWork(engine) as uow:
         ref = uow.repository_refs.get(head)
     assert service.evidence_due([ref.id])[head] == ()
+
+
+def test_a_recorded_impact_assessment_names_the_advisory_it_examined(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """S3.1: the subject of the examination lands on the assessment row, so per-advisory
+    reads query by column and never parse the corpus; a manifest scan's assessment names
+    none (the store's gate keeps every other kind null)."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    tool.raw = json.dumps(
+        {
+            "bomFormat": "CycloneDX",
+            "components": [{"purl": "pkg:golang/google.golang.org/grpc@v1.56.2"}],
+        }
+    ).encode()
+    root = go_checkout(tmp_path / "a", "module github.com/example/widget\n\ngo 1.22\n")
+    service = exposure(engine, tool, objects, GRPC)
+    service.ingest_dependencies(head, root)
+    answer = service.impact(GRPC.identifier)
+    [prepared] = service.prepare(answer.advisory_id, head, root)
+    recorded = service.record(head, prepared.document("1"), provenance())
+
+    [assessment] = service._log.list_of(AssessmentKind.IMPACT, [head])
+    assert assessment.advisory_id == recorded.advisory_id
+    with SqlTraustUnitOfWork(engine) as uow:
+        [scan] = [a for a in uow.assessments.list_for_refs([head], None) if a.kind != "impact"]
+        assert scan.advisory_id is None
 
 
 def test_a_degraded_rows_reason_is_stripped_again_on_the_read(
@@ -1618,7 +1667,7 @@ def test_an_impact_record_after_lease_loss_is_refused(engine: Engine, tmp_path: 
     )
     service = ExposureService(
         uow,
-        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy()),
+        FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages()),
         feeds=ProviderRegistry[FeedProvider]("feed"),
         objects=objects,
         advisories=Lookup(LODASH),  # type: ignore[arg-type]
@@ -1691,6 +1740,7 @@ def test_a_degraded_analysis_at_a_head_is_not_due_again(engine: Engine, tmp_path
             status="degraded",
             assessor="impact-analysis",
             occurred_at=AT,
+            advisory_id=answer.advisory_id,  # what record() writes: the gate reads the column
         )
         service._attach_document(uow, degraded, ImpactAnalysisArtifact.from_document(payload))
         uow.commit()

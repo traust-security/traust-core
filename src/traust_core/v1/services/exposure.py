@@ -12,7 +12,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 from uuid import UUID
 
 from pydantic import JsonValue, TypeAdapter, computed_field
@@ -1244,14 +1244,25 @@ class ExposureService:
                 # a run that observed nothing it owed degrades: the retry gate reads it, so a
                 # head the tooling cannot analyse is never re-queued unchanged
                 ASSESSMENT_DEGRADED if _reachability_owed(eco, stated) else ASSESSMENT_COMPLETED,
+                advisory_id=record.advisory_id,
             )
             canonical = uow.advisories.get(record.advisory_id)
             assert (
                 assessment.id is not None and artifact.id is not None and canonical.id is not None
             )
             finding_id = None
-            if classification == ImpactClassification.AFFECTED:
+            if classification in _POSITIVE_TIERS:
                 candidate = _exposure_candidate(repository.id, doc, record, canonical)
+                candidate = candidate.model_copy(
+                    update={
+                        # a verdict resting on the manifest tier names the advisory
+                        # probably: the finding carries the exposure either way, so the
+                        # summary counts it from findings, never from a doc parse
+                        "advisory_match": AdvisoryMatch.CONFIRMED
+                        if classification == ImpactClassification.AFFECTED
+                        else AdvisoryMatch.PROBABLE
+                    }
+                )
                 finding_id = self._intake.accept(assessment.id, [candidate]).findings[
                     candidate.label
                 ]
@@ -1284,6 +1295,8 @@ class ExposureService:
         assessor_version: str,
         occurred_at: datetime,
         status: str = ASSESSMENT_COMPLETED,
+        *,
+        advisory_id: UUID | None = None,
     ) -> tuple[Assessment, Artifact, bool]:
         """`doc` as the artifact of a `kind` assessment on the commit; the same bytes again are
         the assessment already recorded."""
@@ -1300,6 +1313,7 @@ class ExposureService:
                 assessor=assessor,
                 assessor_version=assessor_version,
                 occurred_at=occurred_at,
+                advisory_id=advisory_id,
             )
         )
         return assessment, self._attach_document(uow, assessment, doc), True
@@ -3118,10 +3132,24 @@ class ExposureService:
                 )
                 if wanted:
                     statements[advisory.id] = wanted
-            verdicts_at: defaultdict[UUID, dict[UUID, dict[_Member, _Recorded]]] = defaultdict(dict)
-            last: defaultdict[UUID, dict[UUID, tuple[_Recorded, str, ImpactClassification]]] = (
-                defaultdict(dict)
+            # the retry gate reads the columns: an advisory-bearing assessment whose
+            # newest run degraded settles the head until a new head or an Investigate
+            # reopens it — never re-queued unchanged, whatever the pass's size
+            last: defaultdict[UUID, dict[UUID, tuple[tuple[datetime, UUID], str]]] = defaultdict(
+                dict
             )
+            for assessment in uow.assessments.list_for_refs(
+                list(refs), AssessmentKind.IMPACT.value
+            ):
+                if assessment.advisory_id is None or assessment.advisory_id not in named_ids:
+                    continue
+                assert assessment.id is not None
+                at = (assessment.occurred_at, assessment.id)
+                newest_row = last[assessment.repository_ref_id]
+                held = newest_row.get(assessment.advisory_id)
+                if held is None or at > held[0]:
+                    newest_row[assessment.advisory_id] = (at, assessment.status)
+            verdicts_at: defaultdict[UUID, dict[UUID, dict[_Member, _Recorded]]] = defaultdict(dict)
             for assessment, artifact in self._log.documents(
                 self._log.list_of(AssessmentKind.IMPACT, list(refs)),
                 [ImpactAnalysisArtifact.schema],
@@ -3150,9 +3178,10 @@ class ExposureService:
                 known = by_member.get(member)
                 if known is None or row.at > known.at:
                     by_member[member] = row
-                newest = last[assessment.repository_ref_id]
-                if advisory_id not in newest or row.at > newest[advisory_id][0].at:
-                    newest[advisory_id] = (row, assessment.status, classification)
+                if classification is ImpactClassification.INCONCLUSIVE:
+                    newest_row = last[assessment.repository_ref_id]
+                    if advisory_id not in newest_row or row.at >= newest_row[advisory_id][0]:
+                        newest_row[advisory_id] = (row.at, ASSESSMENT_DEGRADED)
         stated = {
             advisory_id: {
                 pid: wanted[(package.ecosystem, package.name)]
@@ -3172,13 +3201,14 @@ class ExposureService:
             newest = last[ref_id]
             still_due: list[AdvisoryIdentifier] = []
             for advisory_id, found in stated.items():
-                if not force and (gone := newest.get(advisory_id)) is not None:
-                    _, status, classification = gone
-                    if (
-                        status == ASSESSMENT_DEGRADED
-                        or classification is ImpactClassification.INCONCLUSIVE
-                    ):
-                        continue  # the tools left this head undecidable: a retry changes nothing
+                if (
+                    not force
+                    and (gone := newest.get(advisory_id)) is not None
+                    and gone[1] == ASSESSMENT_DEGRADED
+                ):
+                    # a degraded run, or one whose verdict judged nothing: the tools left
+                    # this head undecidable and a retry changes nothing
+                    continue
                 direct = [d for d in pins if d.package_id in found]
                 direct_pins = {(d.package_id, d.version) for d in direct}
                 for dep in (
@@ -3598,19 +3628,38 @@ class ExposureService:
             repos=tuple(exported),
         )
 
+    _SUMMARY_BUCKET: ClassVar[Mapping[ImpactClassification, ImpactClassification]] = {
+        ImpactClassification.AFFECTED: ImpactClassification.AFFECTED,
+        ImpactClassification.LIKELY_AFFECTED: ImpactClassification.LIKELY_AFFECTED,
+        ImpactClassification.INCONCLUSIVE: ImpactClassification.INCONCLUSIVE,
+        ImpactClassification.NOT_OBSERVED: ImpactClassification.NOT_OBSERVED,
+        ImpactClassification.VERSION_NOT_IN_RANGE: ImpactClassification.NOT_OBSERVED,
+        ImpactClassification.NOT_IMPORTED: ImpactClassification.NOT_OBSERVED,
+    }
+
     def summary(self, filter: ExposureFilter, group_by: ExposureDimension) -> list[ExposureRollup]:
         """The latest complete preparation of each commit for each advisory (as of `as_of`),
-        counted per group at its worst verdict, largest first. A commit counts in each product
-        that ships it."""
+        counted per group at its bucket, largest first: the three safe verdicts merge into
+        `not_observed` (the four-bucket ruling — the drill-down answer keeps the full
+        split); everything else keeps its own bucket. A commit counts in each product that
+        ships it."""
         every = _scoped(self._advisory_rows(filter))
         latest = [r for r in _latest(every, filter.as_of) if _of(r, filter)]
         groups: defaultdict[str | None, list[_Recorded]] = defaultdict(list)
         for row in _worst(latest) if group_by == ExposureDimension.CLASSIFICATION else latest:
             for key in self._exposure_keys(row, group_by):
-                groups[key].append(row)
+                # a CLASSIFICATION group is a bucket: the worst verdict's own mapping
+                groups[
+                    self._SUMMARY_BUCKET[ImpactClassification(key)].value
+                    if group_by == ExposureDimension.CLASSIFICATION
+                    else key
+                ].append(row)
         return sorted(
             (
-                ExposureRollup.of([r.analysis.classification for r in _worst(found)], key=key)
+                ExposureRollup.of(
+                    [self._SUMMARY_BUCKET[r.analysis.classification] for r in _worst(found)],
+                    key=key,
+                )
                 for key, found in groups.items()
             ),
             key=lambda r: (-r.commits, r.key is None, r.key or ""),
@@ -4244,6 +4293,10 @@ def _worst(rows: Sequence[_Recorded]) -> list[_Recorded]:
         ):
             worst[key] = row
     return list(worst.values())
+
+
+# Both tiers a positive verdict files a finding for: confirmed | probable.
+_POSITIVE_TIERS = (ImpactClassification.AFFECTED, ImpactClassification.LIKELY_AFFECTED)
 
 
 @dataclass(frozen=True)
