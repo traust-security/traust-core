@@ -159,7 +159,7 @@ from traust_core.v1.models.findings import (
 from traust_core.v1.models.fix_commits import changed_functions, fix_commits
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import sha256_hex
-from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, RepositoryRef
+from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, Repository, RepositoryRef
 from traust_core.v1.models.operations import (
     IMPACT_INVESTIGATE,
     MAX_ORDER_QUERY_IDS,
@@ -1233,56 +1233,156 @@ class ExposureService:
         with guard, self._uow as uow:
             if entry.repo != repo_label(repository.url):
                 raise ValidationError(f"impact analysis of {entry.repo}, not {repository.url}")
-            assessment, artifact, created = self._record_document(
-                uow,
-                ref,
-                doc,
-                AssessmentKind.IMPACT,
-                IMPACT_ASSESSOR,
-                str(doc.metadata.harness_version),
-                provenance.occurred_at,
-                # a run that observed nothing it owed degrades: the retry gate reads it, so a
-                # head the tooling cannot analyse is never re-queued unchanged
-                ASSESSMENT_DEGRADED if _reachability_owed(eco, stated) else ASSESSMENT_COMPLETED,
-                advisory_id=record.advisory_id,
+            analysis, created = self._record_impact_member(
+                uow, ref, repository, doc, record, provenance.occurred_at
             )
-            canonical = uow.advisories.get(record.advisory_id)
-            assert (
-                assessment.id is not None and artifact.id is not None and canonical.id is not None
-            )
-            finding_id = None
-            if classification in _POSITIVE_TIERS:
-                candidate = _exposure_candidate(repository.id, doc, record, canonical)
-                candidate = candidate.model_copy(
-                    update={
-                        # a verdict resting on the manifest tier names the advisory
-                        # probably: the finding carries the exposure either way, so the
-                        # summary counts it from findings, never from a doc parse
-                        "advisory_match": AdvisoryMatch.CONFIRMED
-                        if classification == ImpactClassification.AFFECTED
-                        else AdvisoryMatch.PROBABLE
-                    }
-                )
-                finding_id = self._intake.accept(assessment.id, [candidate]).findings[
-                    candidate.label
-                ]
             uow.commit()
         if created:
             self._uow.after_commit(
                 lambda: log.info(
                     "impact of advisory %s on ref %s: %s",
-                    canonical.id,
+                    analysis.advisory_id,
                     repository_ref_id,
-                    classification,
+                    analysis.classification,
                 )
             )
-        return ImpactAnalysis(
-            assessment_id=assessment.id,
-            artifact_id=artifact.id,
-            repository_ref_id=repository_ref_id,
-            advisory_id=canonical.id,
-            classification=classification,
-            finding_id=finding_id,
+        return analysis
+
+    def record_scope(
+        self,
+        repository_ref_id: UUID,
+        prepared: Sequence[ImpactInput],
+        docs: Sequence[ImpactAnalysisArtifact],
+        *,
+        run_order_id: UUID | None = None,
+        worker: WorkerId | None = None,
+        lease_generation: int | None = None,
+    ) -> list[ImpactAnalysis]:
+        """One preparation scope's documents as `impact` assessments in one transaction:
+        every declared member, once, stamped with the scope's preparation time — a run's
+        identity, shared by its rows. A scope lands whole or not at all, so a fleet read
+        never parses a document to know a run or its coverage; a restatement changes nothing.
+        Order-bound like `record`, refused once the lease is lost."""
+        if len(prepared) != len(docs):
+            raise ValidationError(
+                f"a scope records its members: {len(prepared)} prepared, {len(docs)} documents"
+            )
+        if not prepared:
+            return []
+        items = [
+            (item, ImpactAnalysisArtifact.parse(doc.payload))
+            for item, doc in zip(prepared, docs, strict=True)
+        ]
+        prepared_at = items[0][0].prepared_at
+        raw_scope = getattr(items[0][1].metadata, "preparation_scope", None)
+        if raw_scope is None:
+            raise ValidationError("impact analyses record their preparation scope")
+        scope = ImpactPreparationScope.model_validate(raw_scope, from_attributes=True)
+        if any(item.prepared_at != prepared_at for item, _ in items):
+            raise ValidationError("a scope records one preparation: members disagree on its time")
+        members = [item.scope_member for item, _ in items]
+        if len(set(members)) != len(members):
+            raise ValidationError("a scope records each member once")
+        if set(members) != set(scope.members):
+            raise ValidationError("a scope records whole: every declared member, once")
+        identifiers = {doc.metadata.cve for _, doc in items}
+        if len(identifiers) != 1:
+            raise ValidationError(f"a scope records one advisory, not {sorted(identifiers)}")
+        for _, doc in items:
+            [entry] = doc.repos
+            stated = ImpactEvidence.model_validate(entry.evidence, from_attributes=True)
+            eco = Ecosystem(doc.metadata.ecosystem) if doc.metadata.ecosystem else Ecosystem.GO
+            expected = stated.classification(eco)
+            classification = ImpactClassification(entry.classification)
+            if classification != expected:
+                raise ValidationError(
+                    f"impact analysis of {entry.repo}: classification {classification} "
+                    f"contradicts evidence ({expected})"
+                )
+        [identifier] = identifiers
+        record = self.find_advisory(AdvisoryIdentifier(identifier))
+        if record is None or record.advisory_id is None:
+            raise NotFoundError(f"advisory {identifier}: unknown to its source")
+        ref, repository = self._inventory.resolve(repository_ref_id)
+        guard = order_binding(
+            self._ops,
+            self._uow,
+            run_order_id,
+            ref.repository_id,
+            worker,
+            lease_generation,
+            lock_at_commit=True,
+        )
+        if run_order_id is not None and self._intake._uow is not self._uow:
+            raise ConfigError("order-bound impact records need a shared findings transaction")
+        analyses: list[ImpactAnalysis] = []
+        with guard, self._uow as uow:
+            for _, doc in items:
+                if doc.repos[0].repo != repo_label(repository.url):
+                    raise ValidationError(
+                        f"impact analysis of {doc.repos[0].repo}, not {repository.url}"
+                    )
+                analyses.append(
+                    self._record_impact_member(uow, ref, repository, doc, record, prepared_at)[0]
+                )
+            uow.commit()
+        return analyses
+
+    def _record_impact_member(
+        self,
+        uow: TraustUnitOfWork,
+        ref: RepositoryRef,
+        repository: Repository,
+        doc: ImpactAnalysisArtifact,
+        record: AdvisoryRecord,
+        occurred_at: datetime,
+    ) -> tuple[ImpactAnalysis, bool]:
+        """One member's document as its `impact` assessment, inside the caller's
+        transaction: the positive tiers also get their dependency finding, and the same
+        bytes again are the member already recorded. `occurred_at` is the run's stamp —
+        a scope's preparation time, never the moment each member happened to be saved."""
+        entry = doc.repos[0]
+        classification = ImpactClassification(entry.classification)
+        stated = ImpactEvidence.model_validate(entry.evidence, from_attributes=True)
+        eco = Ecosystem(doc.metadata.ecosystem) if doc.metadata.ecosystem else Ecosystem.GO
+        canonical = uow.advisories.get(record.advisory_id)
+        assert canonical.id is not None
+        assessment, artifact, created = self._record_document(
+            uow,
+            ref,
+            doc,
+            AssessmentKind.IMPACT,
+            IMPACT_ASSESSOR,
+            str(doc.metadata.harness_version),
+            occurred_at,
+            _impact_status(eco, stated, classification),
+            advisory_id=record.advisory_id,
+        )
+        assert assessment.id is not None and artifact.id is not None
+        finding_id = None
+        if classification in _POSITIVE_TIERS:
+            candidate = _exposure_candidate(repository.id, doc, record, canonical)
+            candidate = candidate.model_copy(
+                update={
+                    # a verdict resting on the manifest tier names the advisory
+                    # probably: the finding carries the exposure either way, so the
+                    # summary counts it from findings, never from a doc parse
+                    "advisory_match": AdvisoryMatch.CONFIRMED
+                    if classification == ImpactClassification.AFFECTED
+                    else AdvisoryMatch.PROBABLE
+                }
+            )
+            finding_id = self._intake.accept(assessment.id, [candidate]).findings[candidate.label]
+        return (
+            ImpactAnalysis(
+                assessment_id=assessment.id,
+                artifact_id=artifact.id,
+                repository_ref_id=ref.id,
+                advisory_id=canonical.id,
+                classification=classification,
+                finding_id=finding_id,
+            ),
+            created,
         )
 
     def _record_document(
@@ -3408,19 +3508,27 @@ class ExposureService:
                 level = _recorded_evidence(found, state)
                 if level is DependencyEvidenceLevel.SYMBOL:
                     return state, None, level, None
-            if found is not None and found.status == ASSESSMENT_DEGRADED:
+            if (
+                found is not None
+                and found.status == ASSESSMENT_DEGRADED
+                and _owes_reachability(ecosystem, found)
+            ):
                 # the reachability tier the pin waited on failed: the tooling's gap to close
                 return (
                     ImpactState.UNDETERMINED,
                     _degraded_note(found) or _UNORDERABLE,
                     None,
-                    _gap(found.status),
+                    ImpactGap.TOOL,
                 )
             return ImpactState.UNDETERMINED, _UNORDERABLE, None, ImpactGap.ANALYSIS
         if in_range is False:
             return ImpactState.VERSION_NOT_IN_RANGE, None, DependencyEvidenceLevel.MANIFEST, None
         found = _pin_record(ecosystem, name, version, recorded)
-        if found is None or found.status == ASSESSMENT_DEGRADED:
+        if found is None or (
+            found.status == ASSESSMENT_DEGRADED and _owes_reachability(ecosystem, found)
+            # a run that judged nothing while its tooling ran keeps its own shape:
+            # undetermined with an analysis's gap, the reason from the document
+        ):
             # a run that observed nothing never overrides the manifest's ceiling; the note
             # names the tier the answer rests without
             return (
@@ -3435,7 +3543,7 @@ class ExposureService:
                 ImpactState.UNDETERMINED,
                 f"recorded {found.analysis.classification.value}",
                 None,
-                _gap(found.status),
+                _gap(found.status, owed=_owes_reachability(ecosystem, found)),
             )
         return state, None, _recorded_evidence(found, state), None
 
@@ -3643,6 +3751,10 @@ class ExposureService:
         `not_observed` (the four-bucket ruling — the drill-down answer keeps the full
         split); everything else keeps its own bucket. A commit counts in each product that
         ships it."""
+        if group_by == ExposureDimension.ADVISORY and filter.ecosystem is None:
+            # record_scope lands a run whole at its preparation time, so the advisory
+            # rollup reads rows alone — one indexed query, never a document parse
+            return self._summary_by_advisory(filter)
         every = _scoped(self._advisory_rows(filter))
         latest = [r for r in _latest(every, filter.as_of) if _of(r, filter)]
         groups: defaultdict[str | None, list[_Recorded]] = defaultdict(list)
@@ -3661,6 +3773,44 @@ class ExposureService:
                     key=key,
                 )
                 for key, found in groups.items()
+            ),
+            key=lambda r: (-r.commits, r.key is None, r.key or ""),
+        )
+
+    def _summary_by_advisory(self, filter: ExposureFilter) -> list[ExposureRollup]:
+        """`summary`'s advisory rollup from the rows alone: the newest run per (advisory,
+        commit) is the rows sharing its preparation time, its members' verdicts read from
+        findings and status, and the clean remainder derives. The document path answers
+        the ecosystem filter and every other grouping."""
+        with self._uow as uow:
+            advisory_id = None
+            if filter.advisory_id is not None:
+                named = uow.advisories.get(filter.advisory_id)
+                advisory_id = named.alias_of_id or named.id
+            rows = uow.assessments.impact_summary(
+                advisory_id=advisory_id,
+                repository_ids=filter.repository_ids,
+                as_of=filter.as_of,
+            )
+        return sorted(
+            (
+                ExposureRollup(
+                    key=row.identifier,
+                    commits=row.commits,
+                    exposed=row.affected + row.likely_affected + row.undetermined,
+                    affected=row.affected,
+                    by_classification={
+                        classification: count
+                        for classification, count in {
+                            ImpactClassification.AFFECTED: row.affected,
+                            ImpactClassification.LIKELY_AFFECTED: row.likely_affected,
+                            ImpactClassification.INCONCLUSIVE: row.undetermined,
+                            ImpactClassification.NOT_OBSERVED: row.not_affected,
+                        }.items()
+                        if count
+                    },
+                )
+                for row in rows
             ),
             key=lambda r: (-r.commits, r.key is None, r.key or ""),
         )
@@ -4501,12 +4651,23 @@ def _observed(found: _Recorded | None) -> ImpactEvidence | None:
     return ImpactEvidence.model_validate(evidence, from_attributes=True)
 
 
-def _gap(status: str) -> ImpactGap:
+def _owes_reachability(ecosystem: Ecosystem, found: _Recorded | None) -> bool:
+    """Whether the pin's recorded run degraded over reachability it owed — the tier failed
+    or never ran, so a retry of the same head can change the answer. Typed evidence only:
+    a run with no document never owes."""
+    observed = _observed(found)
+    return observed is not None and _reachability_owed(ecosystem, observed)
+
+
+def _gap(status: str, *, owed: bool = False) -> ImpactGap:
     """What closes an undetermined pin backed by a recorded analysis: the tooling itself
-    when the run degraded (it failed or never ran, so the same head retried changes nothing),
-    an analysis when a completed one could not conclude. Typed signals only, never the
-    note's text."""
-    return ImpactGap.TOOL if status == ASSESSMENT_DEGRADED else ImpactGap.ANALYSIS
+    when the run degraded over reachability it owed (the tier failed or never ran, so the
+    same head retried changes nothing), an analysis when a completed one could not
+    conclude — including one recorded degraded because it judged nothing while its
+    tooling ran. Typed signals only, never the note's text."""
+    if status == ASSESSMENT_DEGRADED and owed:
+        return ImpactGap.TOOL
+    return ImpactGap.ANALYSIS
 
 
 def _degraded_note(found: _Recorded) -> str | None:
@@ -4518,6 +4679,25 @@ def _degraded_note(found: _Recorded) -> str | None:
     if observed is None or observed.notes is None:
         return None
     return CONTROL_BYTES.sub(" ", observed.notes)
+
+
+def _impact_status(
+    ecosystem: Ecosystem, stated: ImpactEvidence, classification: ImpactClassification
+) -> str:
+    """What an impact run observed and concluded, for the readers that never parse its
+    document. Degraded means "retrying this head unchanged can change the answer": the
+    run could not conclude, or its positive rests on a reachability tier that never ran,
+    or nothing but that missing tier can ever order the held version — the dues gate
+    settles degraded heads, so they are never re-queued unchanged. A clean verdict a
+    comparable version could challenge only in reachability terms is proven, and
+    records completed: the answer honours it instead of the manifest's ceiling."""
+    if classification is ImpactClassification.INCONCLUSIVE:
+        return ASSESSMENT_DEGRADED
+    if not _reachability_owed(ecosystem, stated):
+        return ASSESSMENT_COMPLETED
+    if classification in _POSITIVE_TIERS or stated.l1_version_in_range is None:
+        return ASSESSMENT_DEGRADED
+    return ASSESSMENT_COMPLETED
 
 
 def _reachability_owed(ecosystem: Ecosystem, evidence: ImpactEvidence) -> bool:

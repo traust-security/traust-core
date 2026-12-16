@@ -36,6 +36,8 @@ from traust_core.v1.models.dependencies import (
     AffectedSpan,
     DependencyEvidenceLevel,
     DependencyVia,
+    ExposureDimension,
+    ExposureFilter,
     ImpactAnswer,
     ImpactClassification,
     ImpactEvidence,
@@ -1390,7 +1392,10 @@ def test_a_completed_inconclusive_analysis_leaves_an_analysis_gap(
     service = exposure(engine, tool, objects)
     recorded_inconclusive(service, head)
     [assessment] = service._log.list_of(AssessmentKind.IMPACT, [head])
-    assert assessment.status == "completed"
+    # S3.1a re-landed: a run that judged nothing records degraded (the summary's
+    # undetermined bucket and the dues gate read the row), while its verdict keeps
+    # the answer's shape — an analysis's gap, the reason from the document
+    assert assessment.status == "degraded"
     [group] = service.impact(CVE).repositories
     [row] = group.branches
     assert (row.state, row.gap) == (ImpactState.UNDETERMINED, ImpactGap.ANALYSIS)
@@ -1992,3 +1997,42 @@ def test_release_rows_carry_their_own_answered_counts(engine: Engine, tmp_path: 
     [row] = group.releases
     assert (row.version, row.branch_count, row.answered_count) == ("4.16.0", 2, 1)
     assert row.affected_count == 1
+
+
+def test_a_scope_records_whole_stamped_with_its_preparation_time(
+    engine: Engine, tmp_path: Path
+) -> None:
+    """record_scope lands one preparation as one run: every declared member, once, at the
+    scope's preparation time — the run's identity the summary reads from the rows. A
+    partial scope is refused with nothing recorded; a restatement changes nothing."""
+    tool, objects = Tool(), InMemoryObjectStore()
+    with SqlTraustUnitOfWork(engine) as uow:
+        head = default_ref(uow, Seed(uow))
+    ingest(engine, tool, objects, head, AFFECTED, tmp_path / "a", locked=True)
+    service = exposure(engine, tool, objects, findings=True)
+    answer = service.impact(CVE)
+    assert answer.advisory_id is not None
+    prepared = list(service.prepare(answer.advisory_id, head))
+    assert prepared
+    docs = [item.document("4.17.20") for item in prepared]
+
+    with pytest.raises(ValidationError):
+        service.record_scope(head, prepared, docs[:-1])
+    assert service._log.list_of(AssessmentKind.IMPACT, [head]) == []
+
+    analyses = service.record_scope(head, prepared, docs)
+    assert len(analyses) == len(prepared)
+    recorded = service._log.list_of(AssessmentKind.IMPACT, [head])
+    assert len(recorded) == len(prepared)
+    stamps = {a.occurred_at for a in recorded}
+    assert len(stamps) == 1  # the run's identity: one stamp shared by its every member
+    [stamp] = stamps
+    assert abs((stamp - prepared[0].prepared_at).total_seconds()) < 0.002  # sqlite stores ms
+
+    again = service.record_scope(head, prepared, docs)
+    assert {a.assessment_id for a in again} == {a.assessment_id for a in analyses}
+    assert len(service._log.list_of(AssessmentKind.IMPACT, [head])) == len(prepared)
+
+    [row] = service.summary(ExposureFilter(), ExposureDimension.ADVISORY)
+    assert (row.commits, row.exposed, row.affected) == (1, 1, 0)
+    assert dict(row.by_classification) == {"likely_affected": 1}

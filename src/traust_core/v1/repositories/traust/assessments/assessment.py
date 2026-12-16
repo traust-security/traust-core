@@ -1,26 +1,37 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from heapq import merge
 from itertools import islice
-from typing import Protocol
+from typing import NamedTuple, Protocol
 from uuid import UUID
 
 import sqlalchemy as sa
 
 from traust_core.v1.errors import NotFoundError
-from traust_core.v1.models.assessment import Assessment, CensusAssessment
+from traust_core.v1.models.assessment import (
+    ASSESSMENT_DEGRADED,
+    Assessment,
+    AssessmentKind,
+    CensusAssessment,
+)
 from traust_core.v1.models.common import RecordBudget
+from traust_core.v1.models.findings import AdvisoryMatch
 from traust_core.v1.repositories.tables import (
     TRAUST,
     RecordRepository,
     SqlAppendOnlyRepository,
+    TableFactory,
     TableSpec,
     text_column,
     timestamp_column,
     uuid_column,
 )
+from traust_core.v1.repositories.traust.assessments.occurrence import OCCURRENCE
+from traust_core.v1.repositories.traust.dependencies.advisory import ADVISORY
+from traust_core.v1.repositories.traust.findings.finding import FINDING
+from traust_core.v1.repositories.traust.inventory.repository_ref import REPOSITORY_REF
 
 ASSESSMENT = TableSpec(
     TRAUST,
@@ -50,6 +61,19 @@ def _oldest(a: Assessment) -> tuple[datetime, datetime, UUID | None]:
 def _newest(a: Assessment) -> tuple[datetime, UUID | None]:
     """`_page`'s (occurred_at, id) order, the key a batched merge keeps."""
     return (a.occurred_at, a.id)
+
+
+class ImpactSummaryRow(NamedTuple):
+    """One advisory's standing counts straight from the rows (a `record_scope` shape): the
+    worst verdict of the newest run per (advisory, commit), bucketed four ways — positives
+    from `finding.advisory_match`, undetermined from `assessment.status`, clean derived."""
+
+    identifier: str
+    commits: int
+    affected: int
+    likely_affected: int
+    undetermined: int
+    not_affected: int
 
 
 class AssessmentRepository(RecordRepository[Assessment], Protocol):
@@ -114,6 +138,18 @@ class AssessmentRepository(RecordRepository[Assessment], Protocol):
     def census_by_ids(self, assessment_ids: Collection[UUID]) -> list[CensusAssessment]:
         """(id, repository_ref_id, baseline_assessment_id) per assessment, in bounded
         batches: the census folds decision lines without a model per assessment."""
+        ...
+
+    def impact_summary(
+        self,
+        *,
+        advisory_id: UUID | None = None,
+        repository_ids: Sequence[UUID] | None = None,
+        as_of: datetime | None = None,
+    ) -> list[ImpactSummaryRow]:
+        """The advisory rollup without opening a document: the newest `record_scope` run per
+        (advisory, commit), its members' worst verdict counted per advisory. Reads rows the
+        write path guarantees complete; `repository_ids` `()` counts nothing, None the fleet."""
         ...
 
     def search(
@@ -448,3 +484,96 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
             for batch in self._batches(repository_ref_ids)
         )
         return list(merge(*batches, key=_oldest))
+
+    def impact_summary(
+        self,
+        *,
+        advisory_id: UUID | None = None,
+        repository_ids: Sequence[UUID] | None = None,
+        as_of: datetime | None = None,
+    ) -> list[ImpactSummaryRow]:
+        """The advisory rollup as one indexed query: `run` takes the newest preparation
+        per (advisory, commit) — `record_scope` stamps a run's rows with one time — `member`
+        ranks each member of that run (findings first, then status, clean derived), and the
+        commit counts at its worst member. Nothing here parses a document."""
+        tables = TableFactory.for_bind(self._connection)
+        a = self.table.c
+        occurrence_t = tables.table(OCCURRENCE)
+        finding_t = tables.table(FINDING)
+        ref_t = tables.table(REPOSITORY_REF)
+        advisory_t = tables.table(ADVISORY)
+        occurrence = occurrence_t.c
+        finding = finding_t.c
+        ref = ref_t.c
+        advisory = advisory_t.c
+        where = [a.kind == AssessmentKind.IMPACT.value, a.advisory_id.is_not(None)]
+        if advisory_id is not None:
+            where.append(a.advisory_id == advisory_id)
+        if as_of is not None:
+            where.append(a.occurred_at <= as_of)
+        if repository_ids is not None:
+            where.append(ref.repository_id.in_(tuple(repository_ids)))
+        run = (
+            sa.select(
+                a.advisory_id,
+                a.repository_ref_id,
+                sa.func.max(a.occurred_at).label("prepared_at"),
+            )
+            .select_from(self.table)
+            .join(ref_t, ref.id == a.repository_ref_id)
+            .where(*where)
+            .group_by(a.advisory_id, a.repository_ref_id)
+            .cte("run")
+        )
+        rank = sa.case(
+            (finding.advisory_match == AdvisoryMatch.CONFIRMED.value, 4),
+            (finding.advisory_match == AdvisoryMatch.PROBABLE.value, 3),
+            (a.status == ASSESSMENT_DEGRADED, 2),
+            else_=1,
+        ).label("rank")
+        member = (
+            sa.select(a.advisory_id, a.repository_ref_id, rank)
+            .select_from(self.table)
+            .join(
+                run,
+                sa.and_(
+                    a.kind == AssessmentKind.IMPACT.value,
+                    a.advisory_id == run.c.advisory_id,
+                    a.repository_ref_id == run.c.repository_ref_id,
+                    a.occurred_at == run.c.prepared_at,
+                ),
+            )
+            .outerjoin(occurrence_t, occurrence.assessment_id == a.id)
+            .outerjoin(
+                finding_t,
+                sa.and_(
+                    finding.id == occurrence.finding_id,
+                    finding.advisory_id == a.advisory_id,
+                ),
+            )
+            .cte("member")
+        )
+        verdict = (
+            sa.select(
+                member.c.advisory_id,
+                member.c.repository_ref_id,
+                sa.func.max(member.c.rank).label("rank"),
+            )
+            .group_by(member.c.advisory_id, member.c.repository_ref_id)
+            .cte("commit_verdict")
+        )
+        stmt = (
+            sa.select(
+                advisory.identifier,
+                sa.func.count().label("commits"),
+                sa.func.sum(sa.case((verdict.c.rank == 4, 1), else_=0)).label("affected"),
+                sa.func.sum(sa.case((verdict.c.rank == 3, 1), else_=0)).label("likely_affected"),
+                sa.func.sum(sa.case((verdict.c.rank == 2, 1), else_=0)).label("undetermined"),
+                sa.func.sum(sa.case((verdict.c.rank == 1, 1), else_=0)).label("not_affected"),
+            )
+            .select_from(verdict)
+            .join(advisory_t, advisory.id == verdict.c.advisory_id)
+            .group_by(advisory.identifier)
+        )
+        rows = self._execute("impact summary", stmt).all()
+        return [ImpactSummaryRow(*row) for row in rows]
