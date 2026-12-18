@@ -1105,28 +1105,40 @@ def maven(identifier: str, *, aliases: tuple[str, ...] = (), references: tuple[s
     )
 
 
-def resolved(exposure: ExposureService, identifier: str) -> SymbolResolution:
+def resolved(
+    exposure: ExposureService, identifier: str, include_fix_commits: bool = False
+) -> SymbolResolution:
     record = exposure.find_advisory(AdvisoryIdentifier(identifier))
     assert record is not None and record.advisory_id is not None
-    return exposure.resolve_symbols(record.advisory_id)
+    return exposure.resolve_symbols(record.advisory_id, include_fix_commits=include_fix_commits)
 
 
-def test_published_symbols_come_back_with_the_fix_commit_read_and_its_gaps(engine: Engine) -> None:
-    go = GRPC.model_copy(
-        update={
-            "affected": (GRPC.affected[0].model_copy(update={"symbols": ("grpc.Server.Serve",)}),)
-        }
-    )
+GO_PUBLISHED = GRPC.model_copy(
+    update={"affected": (GRPC.affected[0].model_copy(update={"symbols": ("grpc.Server.Serve",)}),)}
+)
+
+
+def test_published_symbols_are_the_answer_and_no_fix_commit_is_read(engine: Engine) -> None:
     forge = Forge({})
-    found = resolved(mining(engine, forge, go), GHSA)
-    assert (found.status, [(s.symbol, s.source) for s in found.symbols]) == (
+    found = resolved(mining(engine, forge, GO_PUBLISHED), GHSA)
+    assert (found.status, [(s.symbol, s.source) for s in found.symbols], forge.asked) == (
         "resolved",
         [("grpc.Server.Serve", "published")],
+        [],
     )
-    assert (found.symbols[0].ecosystem, found.symbols[0].package) == (
+    assert (found.symbols[0].ecosystem, found.symbols[0].package, found.gaps) == (
         "go",
         "google.golang.org/grpc",
+        (),
     )
+
+
+def test_including_fix_commits_reads_them_beside_published_symbols_with_their_gaps(
+    engine: Engine,
+) -> None:
+    forge = Forge({})
+    found = resolved(mining(engine, forge, GO_PUBLISHED), GHSA, include_fix_commits=True)
+    assert [(s.symbol, s.source) for s in found.symbols] == [("grpc.Server.Serve", "published")]
     [(_, sha)] = forge.asked
     assert found.gaps == (
         f"https://github.com/grpc/grpc-go/commit/{sha}: commit unreadable (not found)",
@@ -1259,7 +1271,9 @@ def test_published_and_fix_commit_candidates_come_back_together_each_with_its_so
     forge = RecordedForge("smallvec-RUSTSEC-2021-0003")
     rustsec = recorded_osv("RUSTSEC-2021-0003")
     record = rustsec.model_copy(update={"references": (*rustsec.references, forge.doc["url"])})
-    found = resolved(mining(engine, forge, record), "RUSTSEC-2021-0003")
+    exposure = mining(engine, forge, record)
+    assert [s.source for s in resolved(exposure, "RUSTSEC-2021-0003").symbols] == ["published"]
+    found = resolved(exposure, "RUSTSEC-2021-0003", include_fix_commits=True)
     assert found.status == "resolved" and found.gaps == ()
     assert [(s.symbol, s.source, s.reference, s.language, s.package) for s in found.symbols] == [
         ("smallvec::SmallVec::insert_many", "published", record.source, None, "smallvec"),

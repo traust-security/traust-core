@@ -966,17 +966,23 @@ class ExposureService:
         legacy = identity == (doc["tool"]["name"], doc["tool"]["version"])
         return ManifestScanCoverage(gaps if legacy else None, False, _LEGACY_UNCOVERED)
 
-    def resolve_symbols(self, advisory_id: UUID) -> SymbolResolution:
+    def resolve_symbols(
+        self, advisory_id: UUID, include_fix_commits: bool = False
+    ) -> SymbolResolution:
         """The advisory's candidate vulnerable functions, each with its source: what its source
-        publishes (Go's OSV imports, RUSTSEC's functions) and what its fix commits change, on it
-        and its aliases. Inputs for analysis tiers and review; nothing here classifies."""
+        publishes (Go's OSV imports, RUSTSEC's functions), else what the fix commits on it and its
+        aliases change; `include_fix_commits` reads those commits even when it publishes some.
+        Inputs for analysis tiers and review; nothing here classifies."""
         advisory = self.get_advisory(advisory_id)
         record = self.find_advisory(AdvisoryIdentifier(advisory.identifier))
         if record is None:
             raise NotFoundError(f"advisory {advisory.identifier}: unknown to its source")
-        published, mined = _published(record), self._mined(record)
+        published = _published(record)
         if published is None:
-            return mined
+            return self._mined(record)
+        if not include_fix_commits:
+            return published
+        mined = self._mined(record)
         symbols = tuple(dict.fromkeys((*published.symbols, *mined.symbols)))
         return mined.model_copy(update={"status": SymbolStatus.RESOLVED, "symbols": symbols})
 

@@ -178,3 +178,28 @@ def test_an_advisorys_published_symbols_unknown_id_and_no_token(
     assert missing.status_code == 404
     assert missing.headers["content-type"].startswith("application/problem+json")
     assert client.get(url).status_code == 401
+
+
+def test_including_fix_commits_reads_them_beside_the_published_symbols(
+    context: Context, client: TestClient
+) -> None:
+    forge = ForgeReplay("smallvec-RUSTSEC-2021-0003")
+    fix = "https://github.com/servo/rust-smallvec/commit/9998ba0694a6b51aa6604748b00b6a98f0a0039e"
+    rustsec = osv("RUSTSEC-2021-0003")
+    record = rustsec.model_copy(update={"references": (*rustsec.references, fix)})
+    context.advisories = Lookup(record)  # type: ignore[assignment]
+    context.forge_api = forge  # type: ignore[assignment]
+    found = context.services().exposure.find_advisory(AdvisoryIdentifier("RUSTSEC-2021-0003"))
+    assert found is not None and found.advisory_id is not None
+    url, auth = f"/v1/advisories/{found.advisory_id}/symbols", bearer(context)
+    both = client.get(url, params={"include_fix_commits": "true"}, headers=auth)
+    in_process = context.services().exposure.resolve_symbols(
+        found.advisory_id, include_fix_commits=True
+    )
+    same_as_in_process(both.json(), in_process)
+    assert [(s["symbol"], s["source"]) for s in both.json()["symbols"]] == [
+        ("smallvec::SmallVec::insert_many", "published"),
+        ("SmallVec::insert_many", "fix_commit"),
+    ]
+    published = client.get(url, headers=auth).json()
+    assert [s["source"] for s in published["symbols"]] == ["published"]

@@ -58,11 +58,14 @@ def affected(advisory_id: UUID, exposure: Exposure, _: Caller) -> list[AffectedD
 
 
 @router.get("/v1/advisories/{advisory_id}/symbols", responses=PROBLEMS(401, 404))
-def resolve_advisory_symbols(advisory_id: UUID, exposure: Exposure, _: Caller) -> SymbolResolution:
+def resolve_advisory_symbols(
+    advisory_id: UUID, exposure: Exposure, _: Caller, include_fix_commits: bool = False
+) -> SymbolResolution:
     """The advisory's candidate vulnerable functions, each with its source (`published`: what
-    OSV publishes; `fix_commit`: what a fix commit changes), its module-level changes, and each
-    gap in what could be read. Candidates, never a verdict; read live, nothing is recorded."""
-    return exposure.resolve_symbols(advisory_id)
+    OSV publishes; `fix_commit`: what a fix commit changes, read only when nothing is published
+    unless `include_fix_commits`), its module-level changes, and each gap in what could be read.
+    Candidates, never a verdict; read live, nothing is recorded."""
+    return exposure.resolve_symbols(advisory_id, include_fix_commits=include_fix_commits)
 
 
 @router.get("/v1/advisories/{identifier}/impact", responses=PROBLEMS(401, 404, 422))
