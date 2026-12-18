@@ -238,30 +238,70 @@ def test_a_github_enterprise_host_reads_its_own_api():
     assert len(replay.calls) == 1
 
 
-def test_a_github_commit_is_its_files_and_patches():
-    payload = {"files": [{"filename": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}, {"filename": "bin"}]}
+SHA, PARENT = "a" * 40, "b" * 40
+
+
+def test_a_github_commit_is_its_files_patches_and_parents():
+    payload = {
+        "sha": SHA,
+        "parents": [{"sha": PARENT}],
+        "files": [
+            {"filename": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
+            {"filename": "bin"},
+            {"filename": "new.py", "previous_filename": "old.py", "patch": "@@ -1 +1 @@"},
+        ],
+    }
     forge, replay = github_source(json.dumps(payload).encode())
     commit = forge.commit(HttpsRepoUrl.parse("https://github.com/org/lib", HOSTS), "abc1234").data
     assert [endpoint for endpoint, _ in replay.calls] == ["repos/org/lib/commits/abc1234"]
-    assert [(f.filename, f.patch) for f in commit.files] == [
-        ("a.py", "@@ -1 +1 @@\n-x\n+y"),
-        ("bin", ""),
+    assert (commit.sha, commit.parents) == (SHA, (PARENT,))
+    assert [(f.filename, f.patch, f.previous_filename) for f in commit.files] == [
+        ("a.py", "@@ -1 +1 @@\n-x\n+y", None),
+        ("bin", "", None),
+        ("new.py", "@@ -1 +1 @@", "old.py"),
     ]
 
 
-def test_a_gitlab_commit_reads_its_diff():
-    forge, replay = source(json.dumps([{"new_path": "src/a.c", "diff": "+int f(void)"}]).encode())
-    repo = HttpsRepoUrl.parse("https://gitlab.com/group/sub/lib", HOSTS)
-    commit = forge.commit(repo, "abc1234").data
-    assert replay.calls[0][0] == "projects/group%2Fsub%2Flib/repository/commits/abc1234/diff"
-    assert [f.filename for f in commit.files] == ["src/a.c"]
+class RoutedReplay(ApiReplay):
+    """One answer per endpoint."""
+
+    def __init__(self, bodies):
+        super().__init__(b"")
+        self.bodies = bodies
+
+    def _answer(self, endpoint):
+        self.calls.append((endpoint, None))
+        return json.dumps(self.bodies[endpoint])
+
+
+def test_a_gitlab_commit_reads_its_diff_and_its_parents():
+    endpoint = "projects/group%2Fsub%2Flib/repository/commits/abc1234"
+    replay = RoutedReplay(
+        {
+            f"{endpoint}/diff": [
+                {"new_path": "src/a.c", "diff": "+int f(void)"},
+                {"new_path": "b.py", "old_path": "a.py", "renamed_file": True, "diff": ""},
+            ],
+            endpoint: {"id": SHA, "parent_ids": [PARENT]},
+        }
+    )
+    forge = CommandSourceProvider(FixedClock(NOW), HOSTS, replay)
+    commit = forge.commit(HttpsRepoUrl.parse("https://gitlab.com/group/sub/lib", HOSTS), "abc1234")
+    assert [c for c, _ in replay.calls] == [f"{endpoint}/diff", endpoint]
+    assert (commit.data.sha, commit.data.parents) == (SHA, (PARENT,))
+    assert [(f.filename, f.previous_filename) for f in commit.data.files] == [
+        ("src/a.c", None),
+        ("b.py", "a.py"),
+    ]
 
 
 @pytest.mark.parametrize(
     ("host", "payload", "sha"),
     [
         ("github.com", b"[]", "abc1234"),
+        ("github.com", b'{"files": []}', "abc1234"),
         ("gitlab.com", b"{}", "abc1234"),
+        ("gitlab.com", b"[]", "abc1234"),
         ("github.com", b"{}", "HEAD;rm"),
     ],
 )

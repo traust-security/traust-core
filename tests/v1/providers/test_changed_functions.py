@@ -1,0 +1,437 @@
+"""The changed-function extractor over recorded public fix commits (no network) and synthetic
+sources per language."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from traust_core.v1.models.fix_commits import FixCommit, FixCommitRead
+from traust_core.v1.models.values import GitSha, HttpsRepoUrl, RepoPath
+from traust_core.v1.providers import changed_functions
+from traust_core.v1.providers.base import Acquisition, Result
+from traust_core.v1.providers.changed_functions import ChangedFunctions, changed_lines
+from traust_core.v1.providers.sources import Commit, CommitFile, ComparisonStatus, SourceError
+
+FIXTURES = Path(__file__).parents[2] / "fixtures/dependencies/fix_commits"
+AT = datetime(2026, 12, 18, tzinfo=UTC)
+REPO = HttpsRepoUrl("github.com", "org/lib")
+SHA, PARENT = "a" * 40, "b" * 40
+URL = f"https://github.com/org/lib/commit/{SHA}"
+
+
+class Recorded:
+    """A source double serving one commit: its patches and parents, and file texts by
+    `<sha>/<path>`; `broken` makes every file read fail."""
+
+    def __init__(self, commit: Commit, contents: dict[str, str], broken: bool = False) -> None:
+        self.commit_, self.contents, self.broken = commit, contents, broken
+
+    def commit(self, repo: HttpsRepoUrl, sha: str) -> Result[Commit]:
+        return Result(self.commit_, Acquisition(provider="forge", acquired_at=AT))
+
+    def file(self, repo: HttpsRepoUrl, path: RepoPath, sha: GitSha) -> Result[str | None]:
+        if self.broken:
+            raise SourceError("HTTP 403", ComparisonStatus.ERROR)
+        found = self.contents.get(f"{sha}/{path}")
+        return Result(found, Acquisition(provider="forge", acquired_at=AT))
+
+
+def recorded(name: str) -> FixCommitRead:
+    doc = json.loads((FIXTURES / f"{name}.json").read_text())
+    commit = Commit(
+        sha=doc["sha"],
+        parents=tuple(doc["parents"]),
+        files=tuple(CommitFile(**f) for f in doc["files"]),
+    )
+    fix = FixCommit(host="github.com", repo="o/r", sha=doc["sha"], url=doc["url"])
+    return ChangedFunctions(Recorded(commit, doc["contents"])).read(REPO, fix)
+
+
+def synthetic(
+    files: list[CommitFile], contents: dict[str, str], *, parents: tuple[str, ...] = (PARENT,)
+) -> FixCommitRead:
+    source = Recorded(Commit(sha=SHA, parents=parents, files=tuple(files)), contents)
+    return ChangedFunctions(source).read(REPO, FixCommit(host="h", repo="r", sha=SHA, url=URL))
+
+
+def functions(read: FixCommitRead) -> list[tuple[str, str | None, str | None, str | None]]:
+    return [(s.symbol, s.language, s.side, s.file) for s in read.symbols]
+
+
+@pytest.mark.parametrize(
+    ("name", "found"),
+    [
+        ("smallvec-RUSTSEC-2021-0003", [("SmallVec::insert_many", "rust", "old", "src/lib.rs")]),
+        (
+            "requests-CVE-2023-32681",
+            [
+                (
+                    "requests.sessions.SessionRedirectMixin.rebuild_proxies",
+                    "python",
+                    "old",
+                    "requests/sessions.py",
+                )
+            ],
+        ),
+        (
+            "minimist-CVE-2021-44906",
+            [
+                ("isConstructorOrProto", "javascript", "old", "index.js"),
+                ("setKey", "javascript", "old", "index.js"),
+            ],
+        ),
+    ],
+)
+def test_recorded_fix_commits_yield_the_functions_they_change(name: str, found: list) -> None:
+    read = recorded(name)
+    assert functions(read) == found
+    assert {(s.source, s.confidence) for s in read.symbols} == {("fix_commit", "medium")}
+    assert (read.module_changes, read.gaps) == ((), ())
+
+
+def test_a_module_level_fix_is_module_level_never_a_function() -> None:
+    read = recorded("pyyaml-CVE-2020-14343")
+    assert read.symbols == ()
+    assert [(m.scope, m.side, m.file, m.language) for m in read.module_changes] == [
+        ("yaml.constructor", "old", "lib3/yaml/constructor.py", "python"),
+        ("yaml.constructor", "new", "lib3/yaml/constructor.py", "python"),
+    ]
+    # the lib/ copy is Python 2 source: each side it was read on is a named gap
+    assert [g.split(": ", 1)[1].split(" (SyntaxError")[0] for g in read.gaps] == [
+        "lib/yaml/constructor.py (old): unparseable as python",
+        "lib/yaml/constructor.py (new): unparseable as python",
+    ]
+
+
+def test_a_test_only_fix_commit_yields_nothing_and_a_named_gap() -> None:
+    read = recorded("snakeyaml-CVE-2022-1471-tests-only")
+    assert (read.symbols, read.module_changes) == ((), ())
+    assert read.gaps == (
+        "https://bitbucket.org/snakeyaml/snakeyaml/commits/5014df1a36f50aca54405bb8433bc99a8847f758"
+        ": only test files changed (1); the fix's code is elsewhere",
+    )
+
+
+class Unreachable:
+    def commit(self, repo: HttpsRepoUrl, sha: str) -> Result[Commit]:
+        raise SourceError("HTTP 503", ComparisonStatus.UNREACHABLE)
+
+
+def test_a_forge_failure_is_a_gap_never_an_empty_read() -> None:
+    read = ChangedFunctions(Unreachable()).read(  # type: ignore[arg-type]
+        REPO, FixCommit(host="h", repo="r", sha=SHA, url=URL)
+    )
+    assert read == FixCommitRead(gaps=(f"{URL}: commit unreadable (HTTP 503)",))
+
+
+PY = "src/pkg/mod.py"
+PY_TEXT = "def f():\n    return 1\n"
+REMOVES_LINE_2 = "@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2"
+
+
+@pytest.mark.parametrize(
+    ("source", "parents", "gap"),
+    [
+        (Recorded(Commit(sha=SHA, files=()), {}, broken=True), (PARENT,), "unreadable at"),
+        (Recorded(Commit(sha=SHA, files=()), {}), (PARENT,), f"absent at {PARENT}"),
+        (Recorded(Commit(sha=SHA, files=()), {}), (), "the commit names no parent"),
+    ],
+)
+def test_a_file_that_cannot_be_read_is_a_gap(source: Recorded, parents: tuple, gap: str) -> None:
+    source.commit_ = Commit(
+        sha=SHA, parents=parents, files=(CommitFile(filename=PY, patch=REMOVES_LINE_2),)
+    )
+    read = ChangedFunctions(source).read(REPO, FixCommit(host="h", repo="r", sha=SHA, url=URL))
+    [found] = read.gaps
+    assert read.symbols == () and found.startswith(f"{URL}: {PY} (old): {gap}")
+
+
+def test_no_patch_unparsed_languages_and_unparseable_files_are_gaps() -> None:
+    read = synthetic(
+        [
+            CommitFile(filename="big.py", patch=""),
+            CommitFile(filename="src/tls.c", patch="@@ -1 +1 @@\n-a\n+b"),
+            CommitFile(filename="src/bad.rs", patch="@@ -0,0 +1 @@\n+fn ("),
+        ],
+        {f"{SHA}/src/bad.rs": "fn (\n"},
+    )
+    assert read.symbols == ()
+    assert read.gaps == (
+        f"{URL}: src/tls.c: no parser for .c files",
+        f"{URL}: big.py: no patch from the forge (binary or too large)",
+        f"{URL}: src/bad.rs (new): unparseable as rust",
+    )
+
+
+def test_a_data_fix_yields_nothing_and_no_gap() -> None:
+    read = synthetic([CommitFile(filename="deny.json", patch="@@ -1 +1 @@\n-a\n+b")], {})
+    assert read == FixCommitRead()
+
+
+def test_tests_alongside_source_are_skipped_without_a_gap() -> None:
+    read = synthetic(
+        [
+            CommitFile(filename=PY, patch=REMOVES_LINE_2),
+            CommitFile(filename="pkg/mod_test.go", patch=REMOVES_LINE_2),
+        ],
+        {f"{PARENT}/{PY}": PY_TEXT},
+    )
+    assert (functions(read), read.gaps) == ([("pkg.mod.f", "python", "old", PY)], ())
+
+
+def test_files_past_the_cap_are_a_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(changed_functions, "MAX_FILES", 1)
+    read = synthetic(
+        [CommitFile(filename=PY, patch=REMOVES_LINE_2), CommitFile(filename="b.py", patch="x")],
+        {f"{PARENT}/{PY}": PY_TEXT},
+    )
+    assert functions(read) == [("pkg.mod.f", "python", "old", PY)]
+    assert read.gaps == (f"{URL}: 1 source files past 1 unread",)
+
+
+def test_a_missing_grammar_is_a_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(changed_functions.syntax, "rust_parser", lambda: None)
+    read = synthetic(
+        [CommitFile(filename="src/lib.rs", patch="@@ -0,0 +1 @@\n+fn f() {}")],
+        {f"{SHA}/src/lib.rs": "fn f() {}\n"},
+    )
+    [gap] = read.gaps
+    assert read.symbols == () and "tree-sitter-rust" in gap and "won't import" in gap
+
+
+def test_a_renamed_file_is_read_under_its_old_name_on_the_old_side() -> None:
+    read = synthetic(
+        [CommitFile(filename="pkg/new.py", previous_filename="pkg/old.py", patch=REMOVES_LINE_2)],
+        {f"{PARENT}/pkg/old.py": PY_TEXT},
+    )
+    assert functions(read) == [("pkg.old.f", "python", "old", "pkg/old.py")]
+
+
+@pytest.mark.parametrize(
+    ("patch", "old", "new"),
+    [
+        ("@@ -10,3 +10,3 @@ def f():\n a\n-b\n+c\n d", {11}, set()),
+        ("@@ -10,2 +10,4 @@\n a\n+b\n+\n+c\n d", set(), {11, 13}),
+        ("@@ -1 +1 @@\n-\n+x", set(), {1}),
+        ("@@ -1,2 +1,2 @@\n-a\n\\ No newline at end of file\n+a\n b", {1}, set()),
+        ("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -5 +5 @@\n-x\n+y", {5}, set()),
+        ("@@ -1,1 +1,2 @@\n a\n+b\n@@ -9,2 +10,1 @@\n-c\n d", {9}, {2}),
+        ("", set(), set()),
+    ],
+)
+def test_changed_lines_put_removals_on_the_old_side_and_pure_additions_on_the_new(
+    patch: str, old: set[int], new: set[int]
+) -> None:
+    assert changed_lines(patch) == (old, new)
+
+
+def added(path: str, text: str, line: int) -> FixCommitRead:
+    """One line of `text` as a pure addition: it maps against the new file."""
+    patch = f"@@ -{line - 1},0 +{line},1 @@\n+{text.splitlines()[line - 1]}"
+    return synthetic([CommitFile(filename=path, patch=patch)], {f"{SHA}/{path}": text})
+
+
+GO = """package server
+
+import "fmt"
+
+func (s *Server) Serve() {
+\tf := func() { fmt.Println() }
+\tf()
+}
+
+func New[T any](v T) *List[T] { return nil }
+
+func (l *List[T]) Len() int { return 0 }
+"""
+JAVA = """package org.example;
+
+public class Outer {
+    private int x = 1;
+    static { init(); }
+    public Outer() {
+        x = 2;
+    }
+    void run() {
+        Runnable r = new Runnable() {
+            public void run() { go(); }
+        };
+    }
+    static class Inner {
+        int size() { return 0; }
+    }
+}
+"""
+JS = """const lib = require('lib');
+function setKey(obj, key) {
+  return [1].map((x) => x + key);
+}
+class Box {
+  constructor() { this.v = 1; }
+  get(k) { return this.v; }
+}
+module.exports = function (args) {
+  return args;
+};
+const parse = (s) => s.trim();
+var api = { load: function () { return 1; } };
+(function () {
+  init();
+})();
+const Named = class { size() { return 0; } };
+"""
+TS = """export class Store<T> {
+  private items: T[] = [];
+  add(item: T): void { this.items.push(item); }
+}
+export function make(): Store<number> { return new Store(); }
+"""
+TSX = "export const App = () => <div>hi</div>;\n"
+RUST = """use std::mem;
+pub struct SmallVec<A> { a: A }
+impl<A: Array> SmallVec<A> {
+    pub fn insert_many(&mut self) {
+        let f = |x| x + 1;
+    }
+    const N: usize = 1;
+}
+trait Grow { fn grow(&self) { } }
+mod inner { pub fn helper() {} }
+#[cfg(test)]
+mod tests {
+    fn t() {}
+}
+#[test]
+fn standalone() {}
+mod test { fn u() {} }
+"""
+RUBY = """require 'json'
+module Rack
+  class Utils
+    LIMIT = 1
+    def parse(q)
+      q.each { |x| x }
+    end
+    def self.build(h)
+      h
+    end
+    class << self
+      def escape(s)
+        s
+      end
+    end
+  end
+end
+def top
+  1
+end
+"""
+PYTHON = """import os
+class Session:
+    timeout = 1
+    @property
+    def proxies(self):
+        def inner():
+            return os
+        return inner
+async def fetch():
+    return 1
+"""
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "probes"),
+    [
+        (
+            "server/serve.go",
+            GO,
+            {
+                3: ("module", "server"),
+                6: "server.Server.Serve",
+                10: "server.New",
+                12: "server.List.Len",
+            },
+        ),
+        (
+            "src/main/java/org/example/Outer.java",
+            JAVA,
+            {
+                1: ("module", "org.example"),
+                4: ("module", "org.example.Outer"),
+                5: "org.example.Outer#<clinit>",
+                7: "org.example.Outer#<init>",
+                11: "org.example.Outer#run",
+                15: "org.example.Outer$Inner#size",
+            },
+        ),
+        (
+            "lib/index.js",
+            JS,
+            {
+                1: ("module", "lib/index"),
+                3: "setKey",
+                6: "Box.constructor",
+                7: "Box.get",
+                10: "module.exports",
+                12: "parse",
+                13: "load",
+                15: ("module", "lib/index"),
+                17: "Named.size",
+            },
+        ),
+        ("src/store.ts", TS, {2: ("module", "Store"), 3: "Store.add", 5: "make"}),
+        ("src/app.tsx", TSX, {1: "App"}),
+        (
+            "src/vec/mod.rs",
+            RUST,
+            {
+                1: ("module", "vec"),
+                5: "vec::SmallVec::insert_many",
+                7: ("module", "vec::SmallVec"),
+                9: "vec::Grow::grow",
+                10: "vec::inner::helper",
+                13: None,
+                16: None,
+                17: None,
+            },
+        ),
+        (
+            "lib/rack/utils.rb",
+            RUBY,
+            {
+                1: ("module", "lib/rack/utils"),
+                4: ("module", "Rack::Utils"),
+                6: "Rack::Utils#parse",
+                9: "Rack::Utils.build",
+                13: "Rack::Utils.escape",
+                19: "top",
+            },
+        ),
+        (
+            "src/pkg/__init__.py",
+            PYTHON,
+            {
+                1: ("module", "pkg"),
+                3: ("module", "pkg.Session"),
+                4: "pkg.Session.proxies",
+                7: "pkg.Session.proxies.inner",
+                10: "pkg.fetch",
+            },
+        ),
+    ],
+)
+def test_each_line_maps_to_its_innermost_named_function_or_its_scope(
+    path: str, text: str, probes: dict[int, object]
+) -> None:
+    for line, expected in probes.items():
+        read = added(path, text, line)
+        assert read.gaps == ()
+        found = [s.symbol for s in read.symbols] + [
+            ("module", m.scope) for m in read.module_changes
+        ]
+        assert found == ([] if expected is None else [expected]), line
+        assert {s.side for s in read.symbols} | {m.side for m in read.module_changes} <= {"new"}

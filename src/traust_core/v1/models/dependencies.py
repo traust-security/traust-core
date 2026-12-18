@@ -967,6 +967,21 @@ class SymbolConfidence(StrEnum):
     MEDIUM = "medium"
 
 
+class SourceLanguage(StrEnum):
+    GO = "go"
+    JAVA = "java"
+    JAVASCRIPT = "javascript"
+    TYPESCRIPT = "typescript"
+    PYTHON = "python"
+    RUBY = "ruby"
+    RUST = "rust"
+
+
+class DiffSide(StrEnum):
+    OLD = "old"  # the file before the fix: where removed lines sit
+    NEW = "new"  # the file after it: where a pure addition sits
+
+
 class VulnerableSymbol(Model):
     """A function the advisory's fix touched, with where it was read: a wrong symbol is worse
     than none, so callers gate on `confidence` and `source`."""
@@ -976,6 +991,21 @@ class VulnerableSymbol(Model):
     confidence: SymbolConfidence
     reference: str
     file: str | None = None
+    language: SourceLanguage | None = None
+    side: DiffSide | None = None
+    ecosystem: Ecosystem | None = None
+    package: str | None = None
+
+
+class ModuleChange(Model):
+    """Changed code outside any function (a registration, an import, a class body) in `scope`:
+    a fact about the fix, never a function."""
+
+    scope: str
+    language: SourceLanguage
+    file: str
+    side: DiffSide
+    reference: str
 
 
 class SymbolStatus(StrEnum):
@@ -991,7 +1021,9 @@ class SymbolResolution(Model):
 
     status: SymbolStatus
     symbols: tuple[VulnerableSymbol, ...] = ()
+    module_changes: tuple[ModuleChange, ...] = ()
     fix_commits: tuple[str, ...] = ()
+    gaps: tuple[str, ...] = ()
     note: str | None = None
 
 
@@ -1339,7 +1371,7 @@ class ImpactInput(SkillInput):
                     "ecosystem": self.package.ecosystem.value,
                     "vulnerable_range": self.package.vulnerable_range,
                     "fixed_version": fixed,
-                    "vulnerable_symbols": [s.symbol for s in found.symbols],
+                    "vulnerable_symbols": list(dict.fromkeys(s.symbol for s in found.symbols)),
                     "vulnerable_packages": list(self.package.imports),
                     "feature_description": feature_description,
                     "advisory_sources": [

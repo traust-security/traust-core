@@ -515,30 +515,47 @@ class CommandSourceProvider:
             raise SourceError("malformed forge response", ComparisonStatus.ERROR) from exc
 
     def commit(self, repo: HttpsRepoUrl, sha: str) -> Result[Commit]:
-        """One commit's changed files and their patches."""
+        """One commit's changed files and their patches, its full sha and its parents."""
         if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
             raise SourceError("unsafe commit sha", ComparisonStatus.ERROR)
-        if self._kind(repo) == "github":
-            payload = self._object(repo.host, f"repos/{repo.path}/commits/{sha}")
-            files = [(f.get("filename"), f.get("patch")) for f in payload.get("files") or ()]
-        else:
-            endpoint = f"projects/{quote(repo.path, safe='')}/repository/commits/{sha}/diff"
-            try:
-                diffs = self._api.get(repo.host, endpoint)
-            except ServiceError as exc:
-                raise self._refused(exc) from exc
-            try:
+        github = self._kind(repo) == "github"
+        try:
+            if github:
+                payload = self._object(repo.host, f"repos/{repo.path}/commits/{sha}")
+                full, parents = payload.get("sha") or sha, [p["sha"] for p in payload["parents"]]
+                files = [
+                    (f.get("filename"), f.get("patch"), f.get("previous_filename"))
+                    for f in payload.get("files") or ()
+                ]
+            else:
+                endpoint = f"projects/{quote(repo.path, safe='')}/repository/commits/{sha}"
+                try:
+                    diffs = self._api.get(repo.host, f"{endpoint}/diff")
+                except ServiceError as exc:
+                    raise self._refused(exc) from exc
                 if not isinstance(diffs, list):
                     raise TypeError("expected a list of diffs")
-                files = [(d.get("new_path") or d.get("old_path"), d.get("diff")) for d in diffs]
-            except (ValueError, TypeError, AttributeError) as exc:
-                raise SourceError("malformed forge response", ComparisonStatus.ERROR) from exc
-        commit = Commit(
-            sha=sha,
-            files=tuple(
-                CommitFile(filename=name, patch=patch or "") for name, patch in files if name
-            ),
-        )
+                files = [
+                    (
+                        d.get("new_path") or d.get("old_path"),
+                        d.get("diff"),
+                        d.get("old_path") if d.get("renamed_file") else None,
+                    )
+                    for d in diffs
+                ]
+                meta = self._object(repo.host, endpoint)
+                full, parents = meta.get("id") or sha, list(meta["parent_ids"])
+            commit = Commit(
+                sha=full,
+                parents=tuple(parents),
+                files=tuple(
+                    CommitFile(filename=name, patch=patch or "", previous_filename=previous)
+                    for name, patch, previous in files
+                    if name
+                ),
+            )
+        except (ValueError, TypeError, AttributeError, KeyError) as exc:
+            raise SourceError("malformed forge response", ComparisonStatus.ERROR) from exc
         return self._result(commit, repo)
 
     def quota(self, repo: HttpsRepoUrl) -> Result[Quota]:

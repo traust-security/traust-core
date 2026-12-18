@@ -497,6 +497,31 @@ def test_symbol_usage_matches_the_bare_callable_name(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("source", "imports", "usage"),
+    [
+        ("use smallvec::SmallVec;\nfn f(v: &mut SmallVec<[u8; 4]>) { v.insert_many(0, it); }\n",
+         "imports_found", "symbols_used"),
+        ("fn f() { smallvec::SmallVec::insert_many(&mut v, 0, it); }\n",
+         "imports_not_found", "symbols_used"),
+        ("use smallvec::SmallVec;\nfn f(v: &mut SmallVec<[u8; 4]>) { v.push(1); }\n",
+         "imports_found", "symbols_not_found"),
+    ],
+)  # fmt: skip
+def test_a_rustsec_path_is_matched_by_its_last_segment_and_the_crate_is_the_import(
+    tmp_path: Path, source: str, imports: str, usage: str
+) -> None:
+    write(tmp_path, {"src/main.rs": source})
+    rust = query(
+        name="smallvec", ecosystem=Ecosystem.CARGO, symbols=("smallvec::SmallVec::insert_many",)
+    )
+    found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(rust, tmp_path), ())
+    assert (found.evidence.source_import_scan, found.evidence.symbol_usage_scan) == (
+        imports,
+        usage,
+    )
+
+
 def test_nuget_has_no_import_scan_only_symbol_usage(tmp_path: Path) -> None:
     write(tmp_path, {"src/A.cs": "JsonConvert.DeserializeObject(x);\n"})
     found = SourceScanAnalyzer(FixedClock(AT)).run(

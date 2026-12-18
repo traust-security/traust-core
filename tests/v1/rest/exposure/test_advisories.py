@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -9,6 +11,7 @@ from fastapi.testclient import TestClient
 from tests.v1.repositories.tables.conftest import Seed
 from tests.v1.rest.conftest import bearer, same_as_in_process
 from traust_core.v1.context import Context
+from traust_core.v1.errors import ServiceError
 from traust_core.v1.models.dependencies import AdvisoryIdentifier, AdvisoryRecord
 from traust_core.v1.providers.base import Acquisition, Result
 from traust_core.v1.providers.osv import parse_osv
@@ -101,3 +104,77 @@ def test_find_an_advisory_unknown_malformed_or_without_a_token(
     assert client.get(url, params={"identifier": "../vulns/x"}, headers=auth).status_code == 422
     assert client.get(url, headers=auth).status_code == 422
     assert client.get(url, params={"identifier": "CVE-2099-0001"}).status_code == 401
+
+
+class ForgeReplay:
+    """A ForgeApi double answering GitHub's commit and contents reads from one recorded fix
+    commit (tests/fixtures/dependencies/fix_commits); any other read is a 404."""
+
+    def __init__(self, case: str) -> None:
+        doc = json.loads(
+            (
+                Path(__file__).parents[3] / f"fixtures/dependencies/fix_commits/{case}.json"
+            ).read_text()
+        )
+        repo = doc["url"].split("github.com/")[1].split("/commit/")[0]
+        files = [{"filename": f["filename"], "patch": f["patch"]} for f in doc["files"]]
+        self.answers: dict[str, object] = {
+            f"repos/{repo}/commits/{sha}": {
+                "sha": doc["sha"],
+                "parents": [{"sha": p} for p in doc["parents"]],
+                "files": files,
+            }
+            for sha in (doc["sha"], doc["sha"][:7])
+        }
+        for key, text in doc["contents"].items():
+            sha, path = key.split("/", 1)
+            content = base64.b64encode(text.encode()).decode()
+            self.answers[f"repos/{repo}/contents/{path}?ref={sha}"] = {
+                "type": "file",
+                "encoding": "base64",
+                "content": content,
+            }
+
+    def find(self, host: str, endpoint: str, headers: object = None) -> object | None:
+        return self.answers.get(endpoint)
+
+    def get(self, host: str, endpoint: str, headers: object = None) -> object:
+        if endpoint not in self.answers:
+            raise ServiceError(f"{endpoint}: HTTP 404", status=404)
+        return self.answers[endpoint]
+
+
+def test_an_advisorys_symbols_read_its_fix_commit_through_the_forge(
+    context: Context, client: TestClient
+) -> None:
+    context.advisories = Lookup(osv("GHSA-j8r2-6x86-q33q"))  # type: ignore[assignment]
+    context.forge_api = ForgeReplay("requests-CVE-2023-32681")  # type: ignore[assignment]
+    record = context.services().exposure.find_advisory(AdvisoryIdentifier("GHSA-j8r2-6x86-q33q"))
+    assert record is not None and record.advisory_id is not None
+    url = f"/v1/advisories/{record.advisory_id}/symbols"
+    answer = client.get(url, headers=bearer(context))
+    assert answer.status_code == 200
+    same_as_in_process(
+        answer.json(), context.services().exposure.resolve_symbols(record.advisory_id)
+    )
+    assert [(s["symbol"], s["source"]) for s in answer.json()["symbols"]] == [
+        ("requests.sessions.SessionRedirectMixin.rebuild_proxies", "fix_commit")
+    ]
+
+
+def test_an_advisorys_published_symbols_unknown_id_and_no_token(
+    context: Context, client: TestClient
+) -> None:
+    context.advisories = Lookup(osv("RUSTSEC-2021-0003"))  # type: ignore[assignment]
+    record = context.services().exposure.find_advisory(AdvisoryIdentifier("RUSTSEC-2021-0003"))
+    assert record is not None and record.advisory_id is not None
+    url = f"/v1/advisories/{record.advisory_id}/symbols"
+    answer = client.get(url, headers=bearer(context)).json()
+    assert (answer["status"], [s["symbol"] for s in answer["symbols"]]) == (
+        "resolved",
+        ["smallvec::SmallVec::insert_many"],
+    )
+    missing = client.get(f"/v1/advisories/{uuid4()}/symbols", headers=bearer(context))
+    assert missing.status_code == 404
+    assert missing.headers["content-type"].startswith("application/problem+json")
+    assert client.get(url).status_code == 401

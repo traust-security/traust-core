@@ -214,6 +214,26 @@ def test_go_records_publish_their_vulnerable_packages_and_symbols() -> None:
     assert record.upstream == ("CVE-2023-44487",)
 
 
+def test_rustsec_records_publish_their_affected_functions_as_symbols() -> None:
+    record = parse_osv((FIXTURES / "osv-RUSTSEC-2021-0003.json").read_bytes(), "src")
+    [smallvec] = record.affected
+    assert (smallvec.ecosystem, smallvec.name) == ("cargo", "smallvec")
+    assert (smallvec.symbols, smallvec.imports) == (("smallvec::SmallVec::insert_many",), ())
+
+
+def test_rust_functions_merge_across_entries_once_each() -> None:
+    def entry(*functions: str) -> dict[str, object]:
+        return affected(
+            semver({"introduced": "0"}, {"fixed": "1.0.0"}),
+            name="time",
+            ecosystem="crates.io",
+            ecosystem_specific={"affects": {"functions": list(functions), "os": []}},
+        )
+
+    record = parse_osv(osv(entry("time::now", "time::at"), entry("time::at")), "src")
+    assert record.affected[0].symbols == ("time::now", "time::at")
+
+
 class FakePost:
     """querybatch answers walked in order; an answer is an object (JSON) or an exception."""
 

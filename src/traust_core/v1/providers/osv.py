@@ -398,7 +398,7 @@ def parse_osv(raw: bytes, source: str) -> AdvisoryRecord:
         if not isinstance(doc, dict) or not isinstance(doc.get("id"), str):
             raise ValueError("not an OSV record")
         merged: dict[
-            tuple[Ecosystem, str], tuple[list[AffectedSpan], list[Version], list[Any]]
+            tuple[Ecosystem, str], tuple[list[AffectedSpan], list[Version], list[Any], list[str]]
         ] = {}
         unmodeled: set[str] = set()
         severities = list(doc.get("severity") or ())
@@ -410,12 +410,15 @@ def parse_osv(raw: bytes, source: str) -> AdvisoryRecord:
             if eco is None or eco in DISTRO_ECOSYSTEMS or not name:
                 unmodeled.add(osv_eco)
                 continue
-            spans, versions, imports = merged.setdefault(
-                (eco, package_name(eco, name)), ([], [], [])
+            spans, versions, imports, functions = merged.setdefault(
+                (eco, package_name(eco, name)), ([], [], [], [])
             )
             spans += [s for rng in aff.get("ranges") or () for s in _spans(rng)]
             versions += [Version(str(v)) for v in aff.get("versions") or ()]
-            imports += (aff.get("ecosystem_specific") or {}).get("imports") or ()
+            specific = aff.get("ecosystem_specific") or {}
+            imports += specific.get("imports") or ()
+            # RUSTSEC: fully qualified paths (`smallvec::SmallVec::insert_many`), kept as given
+            functions += [str(f) for f in (specific.get("affects") or {}).get("functions") or ()]
         references = [r for r in doc.get("references") or () if r.get("url")]
         return AdvisoryRecord(
             identifier=AdvisoryIdentifier(doc["id"]),
@@ -439,11 +442,18 @@ def parse_osv(raw: bytes, source: str) -> AdvisoryRecord:
                     imports=tuple(dict.fromkeys(i["path"] for i in imp)),
                     symbols=tuple(
                         dict.fromkeys(
-                            f"{i['path']}.{sym}" for i in imp for sym in i.get("symbols") or ()
+                            [
+                                *(
+                                    f"{i['path']}.{sym}"
+                                    for i in imp
+                                    for sym in i.get("symbols") or ()
+                                ),
+                                *fns,
+                            ]
                         )
                     ),
                 )
-                for (e, n), (s, v, imp) in merged.items()
+                for (e, n), (s, v, imp, fns) in merged.items()
             ),
             unmodeled_ecosystems=tuple(sorted(unmodeled)),
             references=tuple(r["url"] for r in references),

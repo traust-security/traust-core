@@ -42,7 +42,7 @@ from traust_core.v1.models.dependencies import (
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import RepositoryRef
 from traust_core.v1.models.observation import ComparisonStatus
-from traust_core.v1.models.values import HttpsRepoUrl
+from traust_core.v1.models.values import GitSha, HttpsRepoUrl, RepoPath
 from traust_core.v1.models.vocabulary import (
     DependencyEvidenceLevel,
     Ecosystem,
@@ -55,6 +55,7 @@ from traust_core.v1.models.vocabulary import (
 )
 from traust_core.v1.providers.analysis import AnalysisRequest, StepResult
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
+from traust_core.v1.providers.changed_functions import ChangedFunctions
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider
 from traust_core.v1.providers.impact import GovulncheckAnalyzer, SourceScanAnalyzer
@@ -1024,23 +1025,51 @@ def test_a_manifest_surface_says_it_has_no_reachability(engine: Engine) -> None:
 
 
 class Forge:
-    """A source double: commit patches by sha; a sha it doesn't know can't be read."""
+    """A source double: commit patches by sha (one parent each) and file texts by sha and path;
+    a sha it doesn't know can't be read."""
 
     name = "forge"
 
-    def __init__(self, patches: dict[str, list[tuple[str, str]]]) -> None:
-        self.patches, self.asked = patches, []
+    def __init__(
+        self,
+        patches: dict[str, list[tuple[str, str]]],
+        files: dict[tuple[str, str], str] | None = None,
+    ) -> None:
+        self.patches, self.files, self.asked = patches, files or {}, []
 
     def commit(self, repo: HttpsRepoUrl, sha: str) -> Result[Commit]:
         self.asked.append((str(repo), sha))
         if sha not in self.patches:
             raise SourceError("not found", ComparisonStatus.ERROR)
         files = tuple(CommitFile(filename=f, patch=p) for f, p in self.patches[sha])
-        return Result(Commit(sha=sha, files=files), Acquisition(provider="forge", acquired_at=AT))
+        commit = Commit(sha=FIXED, parents=(PARENT,), files=files)
+        return Result(commit, Acquisition(provider="forge", acquired_at=AT))
+
+    def file(self, repo: HttpsRepoUrl, path: RepoPath, sha: GitSha) -> Result[str | None]:
+        return Result(
+            self.files.get((str(sha), str(path))), Acquisition(provider="forge", acquired_at=AT)
+        )
 
 
 FIX = "https://github.com/org/lib/commit/abc1234"
-LIB_PATCH = [("src/main/java/org/lib/Parser.java", "+    public Node parse(String s) {")]
+FIXED, PARENT = "a" * 40, "b" * 40
+PARSER = "src/main/java/org/lib/Parser.java"
+LIB_PATCH = [
+    (
+        PARSER,
+        "@@ -3,5 +3,5 @@\n class Parser {\n-    Node parse(String s) {\n"
+        "+    public Node parse(String s) {\n         return null;\n     }",
+    )
+]
+
+
+def parser_text(modifier: str) -> str:
+    return f"package org.lib;\n\nclass Parser {{\n    {modifier}Node parse(String s) {{\n" + (
+        "        return null;\n    }\n}\n"
+    )
+
+
+LIB_FILES = {(PARENT, PARSER): parser_text(""), (FIXED, PARSER): parser_text("public ")}
 
 
 def mining(
@@ -1056,7 +1085,7 @@ def mining(
         portfolio=PortfolioService(uow, PortfolioPolicy()),
         clock=FixedClock(AT),
         analyzers=(SourceScanAnalyzer(FixedClock(AT)),),
-        sources=forge,  # type: ignore[arg-type]
+        changed_functions=ChangedFunctions(forge) if forge else None,  # type: ignore[arg-type]
     )
 
 
@@ -1082,7 +1111,7 @@ def resolved(exposure: ExposureService, identifier: str) -> SymbolResolution:
     return exposure.resolve_symbols(record.advisory_id)
 
 
-def test_go_symbols_are_what_the_advisory_publishes(engine: Engine) -> None:
+def test_published_symbols_come_back_with_the_fix_commit_read_and_its_gaps(engine: Engine) -> None:
     go = GRPC.model_copy(
         update={
             "affected": (GRPC.affected[0].model_copy(update={"symbols": ("grpc.Server.Serve",)}),)
@@ -1090,16 +1119,22 @@ def test_go_symbols_are_what_the_advisory_publishes(engine: Engine) -> None:
     )
     forge = Forge({})
     found = resolved(mining(engine, forge, go), GHSA)
-    assert (found.status, [s.symbol for s in found.symbols], forge.asked) == (
+    assert (found.status, [(s.symbol, s.source) for s in found.symbols]) == (
         "resolved",
-        ["grpc.Server.Serve"],
-        [],
+        [("grpc.Server.Serve", "published")],
     )
-    assert found.symbols[0].source == "published"
+    assert (found.symbols[0].ecosystem, found.symbols[0].package) == (
+        "go",
+        "google.golang.org/grpc",
+    )
+    [(_, sha)] = forge.asked
+    assert found.gaps == (
+        f"https://github.com/grpc/grpc-go/commit/{sha}: commit unreadable (not found)",
+    )
 
 
 def test_the_fix_commit_on_an_alias_supplies_the_symbols(engine: Engine) -> None:
-    forge = Forge({"abc1234": LIB_PATCH})
+    forge = Forge({"abc1234": LIB_PATCH}, LIB_FILES)
     exposure = mining(
         engine,
         forge,
@@ -1108,9 +1143,11 @@ def test_the_fix_commit_on_an_alias_supplies_the_symbols(engine: Engine) -> None
     )
     found = resolved(exposure, "GHSA-lib0-0000-0000")
     assert found.status == "resolved" and found.fix_commits == (FIX,)
-    assert [(s.symbol, s.confidence, s.reference) for s in found.symbols] == [
-        ("org.lib.Parser#parse", "high", FIX)
-    ]
+    assert [
+        (s.symbol, s.source, s.confidence, s.reference, s.language, s.side, s.package)
+        for s in found.symbols
+    ] == [("org.lib.Parser#parse", "fix_commit", "medium", FIX, "java", "old", "org.lib:lib")]
+    assert (found.module_changes, found.gaps) == ((), ())
     assert forge.asked == [("https://github.com/org/lib", "abc1234")]
 
 
@@ -1146,12 +1183,16 @@ def test_unreadable_aliases_or_commits_are_degraded_not_empty(engine: Engine) ->
     flaky = FlakyLookup(maven("GHSA-flak-0000-0000", aliases=("CVE-2026-9",)))
     exposure = mining(engine, Forge({}), lookup=flaky)
     assert resolved(exposure, "GHSA-flak-0000-0000").status == "degraded"
-    other = "https://example.org/x/y/commit/abc1234"
+    other = "https://git.example.org/cgit/lib.git/commit/?id=deadbeef1"
     unread = resolved(
         mining(engine, Forge({}), maven("GHSA-unrd-0000-0000", references=(FIX, other))),
         "GHSA-unrd-0000-0000",
     )
-    assert unread.status == "degraded" and FIX in (unread.note or "")
+    assert unread.status == "degraded"
+    assert set(unread.gaps) == {
+        f"{FIX}: commit unreadable (not found)",
+        f"{other}: not a readable forge repository (repo host not allowed: 'git.example.org')",
+    }
 
 
 def test_mining_needs_a_source_provider(engine: Engine) -> None:
@@ -1162,13 +1203,134 @@ def test_mining_needs_a_source_provider(engine: Engine) -> None:
         )
 
 
+class RecordedForge(Forge):
+    """A source double serving one recorded public fix commit (tests/fixtures/dependencies)."""
+
+    def __init__(self, case: str) -> None:
+        self.doc = json.loads((FIXTURES / "fix_commits" / f"{case}.json").read_text())
+        super().__init__(
+            {self.doc["sha"]: [(f["filename"], f["patch"]) for f in self.doc["files"]]}
+        )
+
+    def commit(self, repo: HttpsRepoUrl, sha: str) -> Result[Commit]:
+        self.asked.append((str(repo), sha))
+        files = tuple(CommitFile(filename=f, patch=p) for f, p in self.patches[sha])
+        commit = Commit(sha=sha, parents=tuple(self.doc["parents"]), files=files)
+        return Result(commit, Acquisition(provider="forge", acquired_at=AT))
+
+    def file(self, repo: HttpsRepoUrl, path: RepoPath, sha: GitSha) -> Result[str | None]:
+        text = self.doc["contents"].get(f"{sha}/{path}")
+        return Result(text, Acquisition(provider="forge", acquired_at=AT))
+
+
+def recorded_osv(identifier: str) -> AdvisoryRecord:
+    raw = (FIXTURES / f"osv-{identifier}.json").read_bytes()
+    return parse_osv(raw, f"https://osv.test/v1/vulns/{identifier}")
+
+
+def test_a_recorded_fix_commit_yields_its_method_attributed_to_the_package(
+    engine: Engine,
+) -> None:
+    forge = RecordedForge("requests-CVE-2023-32681")
+    found = resolved(
+        mining(engine, forge, recorded_osv("GHSA-j8r2-6x86-q33q")), "GHSA-j8r2-6x86-q33q"
+    )
+    url = forge.doc["url"]
+    assert (found.status, found.fix_commits, found.gaps, found.module_changes) == (
+        "resolved",
+        (url,),
+        (),
+        (),
+    )
+    assert [(s.symbol, s.source, s.side, s.ecosystem, s.package) for s in found.symbols] == [
+        (
+            "requests.sessions.SessionRedirectMixin.rebuild_proxies",
+            "fix_commit",
+            "old",
+            "pypi",
+            "requests",
+        )
+    ]
+
+
+def test_published_and_fix_commit_candidates_come_back_together_each_with_its_source(
+    engine: Engine,
+) -> None:
+    forge = RecordedForge("smallvec-RUSTSEC-2021-0003")
+    rustsec = recorded_osv("RUSTSEC-2021-0003")
+    record = rustsec.model_copy(update={"references": (*rustsec.references, forge.doc["url"])})
+    found = resolved(mining(engine, forge, record), "RUSTSEC-2021-0003")
+    assert found.status == "resolved" and found.gaps == ()
+    assert [(s.symbol, s.source, s.reference, s.language, s.package) for s in found.symbols] == [
+        ("smallvec::SmallVec::insert_many", "published", record.source, None, "smallvec"),
+        ("SmallVec::insert_many", "fix_commit", forge.doc["url"], "rust", "smallvec"),
+    ]
+
+
+def test_a_module_level_fix_is_reported_apart_with_the_gaps_its_files_left(
+    engine: Engine,
+) -> None:
+    forge = RecordedForge("pyyaml-CVE-2020-14343")
+    record = AdvisoryRecord(
+        identifier=AdvisoryIdentifier("GHSA-8q59-q68h-6hv4"),
+        affected=(AffectedPackage(ecosystem=Ecosystem.PYPI, name="pyyaml"),),
+        references=(forge.doc["url"],),
+        source="osv/GHSA-8q59-q68h-6hv4",
+    )
+    found = resolved(mining(engine, forge, record), "GHSA-8q59-q68h-6hv4")
+    assert (found.status, found.symbols, found.note) == ("degraded", (), None)
+    assert {(m.scope, m.side) for m in found.module_changes} == {
+        ("yaml.constructor", "old"),
+        ("yaml.constructor", "new"),
+    }
+    assert len(found.gaps) == 2 and all("lib/yaml/constructor.py" in g for g in found.gaps)
+
+
+def test_module_level_changes_alone_say_so(engine: Engine) -> None:
+    patch = "@@ -1 +1,2 @@\n import os\n+import sys"
+    forge = Forge(
+        {"abc1234": [("pkg/mod.py", patch)]}, {(FIXED, "pkg/mod.py"): "import os\nimport sys\n"}
+    )
+    found = resolved(
+        mining(engine, forge, maven("GHSA-modl-0000-0000", references=(FIX,))),
+        "GHSA-modl-0000-0000",
+    )
+    assert (found.status, found.note, [m.scope for m in found.module_changes]) == (
+        "no_symbols_in_diff",
+        "module-level changes only",
+        ["pkg.mod"],
+    )
+
+
+def test_fix_commit_candidates_of_a_several_package_advisory_name_no_package(
+    engine: Engine,
+) -> None:
+    single = maven("GHSA-pair-0000-0000", references=(FIX,))
+    other = single.affected[0].model_copy(update={"name": "org.other:other"})
+    advisory = single.model_copy(update={"affected": (*single.affected, other)})
+    found = resolved(
+        mining(engine, Forge({"abc1234": LIB_PATCH}, LIB_FILES), advisory), "GHSA-pair-0000-0000"
+    )
+    assert [(s.symbol, s.package) for s in found.symbols] == [("org.lib.Parser#parse", None)]
+
+
+def test_fix_commits_past_the_cap_are_a_gap(engine: Engine) -> None:
+    urls = tuple(f"https://github.com/org/lib/commit/{n}bc1234" for n in range(6))
+    found = resolved(
+        mining(engine, Forge({}), maven("GHSA-many-0000-0000", references=urls)),
+        "GHSA-many-0000-0000",
+    )
+    assert found.status == "degraded" and len(found.fix_commits) == 4
+    assert "2 fix commit(s) past the first 4 unread" in found.gaps
+
+
 def test_a_checkout_scan_uses_the_mined_symbols_and_records_them(
     engine: Engine, tmp_path: Path
 ) -> None:
     [app] = refs(engine, 1)
     assert app.id is not None
     advisory = maven("GHSA-scan-0000-0000", references=(FIX,))
-    exposure = mining(engine, Forge({"abc1234": LIB_PATCH}), advisory)
+    exposure = mining(engine, Forge({"abc1234": LIB_PATCH}, LIB_FILES), advisory)
     exposure.ingest_sbom(
         json.dumps(
             {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:maven/org.lib/lib@1.0.0"}]}
@@ -1188,13 +1350,43 @@ def test_a_checkout_scan_uses_the_mined_symbols_and_records_them(
     assert doc.metadata.advisory_sources == ("osv/GHSA-scan-0000-0000", FIX)
 
 
+def test_rustsec_functions_reach_the_source_scan_and_never_the_fix_commits(
+    engine: Engine, tmp_path: Path
+) -> None:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    forge = Forge({})
+    exposure = mining(engine, forge, recorded_osv("RUSTSEC-2021-0003"))
+    exposure.ingest_sbom(
+        json.dumps(
+            {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:cargo/smallvec@1.6.0"}]}
+        ).encode(),
+        app.id,
+    )
+    (tmp_path / "main.rs").write_text(
+        "fn f() { smallvec::SmallVec::insert_many(&mut v, 0, it); }\n"
+    )
+    record = exposure.find_advisory(AdvisoryIdentifier("RUSTSEC-2021-0003"))
+    assert record is not None and record.advisory_id is not None
+    [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
+    assert (prepared.evidence.symbol_usage_scan, prepared.evidence.evidence_level) == (
+        "symbols_used",
+        "symbol-usage",
+    )
+    assert prepared.evidence.classification(Ecosystem.CARGO) == "likely_affected"
+    assert prepared.document("1").metadata.vulnerable_symbols == (
+        "smallvec::SmallVec::insert_many",
+    )
+    assert forge.asked == []
+
+
 def test_judged_symbols_join_the_mined_ones_and_the_feature_description_is_kept(
     engine: Engine, tmp_path: Path
 ) -> None:
     [app] = refs(engine, 1)
     assert app.id is not None
     advisory = maven("GHSA-jdgd-0000-0000", references=(FIX,))
-    exposure = mining(engine, Forge({"abc1234": LIB_PATCH}), advisory)
+    exposure = mining(engine, Forge({"abc1234": LIB_PATCH}, LIB_FILES), advisory)
     exposure.ingest_sbom(
         json.dumps(
             {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:maven/org.lib/lib@1.0.0"}]}
@@ -1235,7 +1427,7 @@ def test_fix_commits_are_not_mined_for_one_package_of_several(
     single = maven("GHSA-twoo-0000-0000", references=(FIX,))
     other = single.affected[0].model_copy(update={"name": "org.other:other"})
     advisory = single.model_copy(update={"affected": (*single.affected, other)})
-    forge = Forge({"abc1234": LIB_PATCH})
+    forge = Forge({"abc1234": LIB_PATCH}, LIB_FILES)
     exposure = mining(engine, forge, advisory)
     exposure.ingest_sbom(
         json.dumps(
