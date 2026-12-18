@@ -77,6 +77,11 @@ def functions(read: FixCommitRead) -> list[tuple[str, str | None, str | None, st
                 )
             ],
         ),
+        ("zlib-CVE-2022-37434", [("inflate", "c", "old", "inflate.c")]),
+        (
+            "exiv2-CVE-2021-29457",
+            [("Exiv2::Jp2Image::doWriteMetadata", "cpp", "new", "src/jp2image.cpp")],
+        ),
         (
             "minimist-CVE-2021-44906",
             [
@@ -154,14 +159,14 @@ def test_no_patch_unparsed_languages_and_unparseable_files_are_gaps() -> None:
     read = synthetic(
         [
             CommitFile(filename="big.py", patch=""),
-            CommitFile(filename="src/tls.c", patch="@@ -1 +1 @@\n-a\n+b"),
+            CommitFile(filename="src/Tls.kt", patch="@@ -1 +1 @@\n-a\n+b"),
             CommitFile(filename="src/bad.rs", patch="@@ -0,0 +1 @@\n+fn ("),
         ],
         {f"{SHA}/src/bad.rs": "fn (\n"},
     )
     assert read.symbols == ()
     assert read.gaps == (
-        f"{URL}: src/tls.c: no parser for .c files",
+        f"{URL}: src/Tls.kt: no parser for .kt files",
         f"{URL}: big.py: no patch from the forge (binary or too large)",
         f"{URL}: src/bad.rs (new): unparseable as rust",
     )
@@ -343,6 +348,52 @@ async def fetch():
 """
 
 
+C = """#include <openssl/ssl.h>
+static int depth = 0;
+int ssl_verify(SSL *s,
+               int depth) {
+    if (depth) {
+        return 1;
+    }
+    return 0;
+}
+static const char *(*pick)(void) = 0;
+char **names(void) { return 0; }
+"""
+CPP = """#include <vector>
+namespace Exiv2 { namespace Internal {
+class Reader : public Base {
+  public:
+    int size_ = 0;
+    int read(int n) const { return n; }
+    ~Reader();
+};
+Reader::~Reader() { }
+template <typename T> T clamp(T v) { return v; }
+int Reader::operator()(int x) { return x; }
+}  // namespace Internal
+namespace {
+void hidden() { auto f = [](int y) { return y; }; }
+}
+}
+"""
+HEADER_CPP = """namespace ns {
+class Box {
+    int get() { return 1; }
+};
+}
+"""
+KR = """int ZEXPORT inflate(strm, flush)
+z_streamp strm;
+int flush;
+{
+    if (strm == Z_NULL) return 1;
+    return 0;
+}
+local int FAR table[] = { 1, 2 };
+"""
+
+
 @pytest.mark.parametrize(
     ("path", "text", "probes"),
     [
@@ -412,6 +463,32 @@ async def fetch():
             },
         ),
         (
+            "src/tls.c",
+            C,
+            {
+                1: ("module", "src/tls"),
+                3: "ssl_verify",
+                6: "ssl_verify",
+                10: ("module", "src/tls"),
+                11: "names",
+            },
+        ),
+        (
+            "src/jp2image.CPP",
+            CPP,
+            {
+                5: ("module", "Exiv2::Internal::Reader"),
+                6: "Exiv2::Internal::Reader::read",
+                9: "Exiv2::Internal::Reader::~Reader",
+                10: "Exiv2::Internal::clamp",
+                11: "Exiv2::Internal::Reader::operator()",
+                14: "Exiv2::hidden",
+            },
+        ),
+        ("include/box.h", HEADER_CPP, {3: "ns::Box::get"}),
+        ("include/box.HPP", HEADER_CPP, {3: "ns::Box::get"}),
+        ("src/inflate.c", KR, {1: "inflate", 5: "inflate"}),
+        (
             "src/pkg/__init__.py",
             PYTHON,
             {
@@ -435,3 +512,39 @@ def test_each_line_maps_to_its_innermost_named_function_or_its_scope(
         ]
         assert found == ([] if expected is None else [expected]), line
         assert {s.side for s in read.symbols} | {m.side for m in read.module_changes} <= {"new"}
+
+
+@pytest.mark.parametrize("suffix", [".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tcc", ".HXX"])
+def test_every_header_extension_is_read_as_c_or_cpp(suffix: str) -> None:
+    [found] = added(f"include/box{suffix}", HEADER_CPP, 3).symbols
+    assert (found.symbol, found.language) == ("ns::Box::get", "cpp")
+
+
+def test_a_c_header_is_read_as_c() -> None:
+    [found] = added("include/tls.h", C, 3).symbols
+    assert (found.symbol, found.language) == ("ssl_verify", "c")
+
+
+def test_c_the_grammar_and_the_brace_fallback_cannot_read_is_a_named_gap() -> None:
+    broken = "int f(void) {\n    return 0;\n}\n#define X {\nint ) g (\n"
+    read = added("src/bad.c", broken, 5)
+    assert read.symbols == ()
+    assert read.gaps == (f"{URL}: src/bad.c (new): line(s) 5 unparseable as c",)
+
+
+def test_context_lines_and_a_c_declaration_change_as_the_regex_read_them() -> None:
+    # ported from the regex extractor: a changed declaration names its function, context
+    # lines name nothing
+    text = "int ssl_verify(SSL *s,\n    int d) {\n    if (x) {\n        return f(x);\n    }\n}\n"
+    patch = "@@ -1,2 +1,2 @@\n-int ssl_verify(SSL *s,\n+int ssl_verify(SSL *s,\n     int d) {"
+    contents = {f"{PARENT}/a.c": text, f"{SHA}/a.c": text}
+    read = synthetic([CommitFile(filename="a.c", patch=patch)], contents)
+    assert functions(read) == [("ssl_verify", "c", "old", "a.c")]
+    context = "@@ -3,2 +3,2 @@ if (x)\n     if (x) {\n         return f(x);"
+    assert synthetic([CommitFile(filename="a.c", patch=context)], contents) == FixCommitRead()
+
+
+def test_a_missing_c_grammar_is_a_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(changed_functions.syntax, "cpp_parser", lambda: None)
+    [gap] = added("src/a.cpp", CPP, 6).gaps
+    assert "tree-sitter-cpp" in gap and "won't import" in gap

@@ -1,4 +1,5 @@
-"""Shared helpers for the tree-sitter enumerators (Express, Java, Rust, Ruby, Go). The grammars
+"""Shared helpers for the tree-sitter enumerators (Express, Java, Rust, Ruby, Go) and the fix-commit
+function extractor (those plus C and C++). The grammars
 are core dependencies, loaded here and only when asked; a host where one won't import gets a
 named coverage gap instead of a failure."""
 
@@ -101,8 +102,28 @@ def go_parser() -> Node | None:
     return tree_sitter.Parser(tree_sitter.Language(tree_sitter_go.language()))
 
 
+def c_parser() -> Node | None:
+    """The C parser, or None when its grammar won't import on this host."""
+    try:
+        import tree_sitter
+        import tree_sitter_c
+    except ImportError:
+        return None
+    return tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+
+
+def cpp_parser() -> Node | None:
+    """The C++ parser, or None when its grammar won't import on this host."""
+    try:
+        import tree_sitter
+        import tree_sitter_cpp
+    except ImportError:
+        return None
+    return tree_sitter.Parser(tree_sitter.Language(tree_sitter_cpp.language()))
+
+
 def grammar_readiness() -> dict[str, Readiness]:
-    """Each route matrix's grammar by language: ready when it loads, else the coverage-gap
+    """Each grammar by language: ready when it loads, else the coverage-gap
     wording its enumerator reports."""
     grammars: tuple[tuple[str, str, Callable[[], object]], ...] = (
         ("JS/TS", "tree-sitter-javascript", js_parsers),
@@ -110,6 +131,8 @@ def grammar_readiness() -> dict[str, Readiness]:
         ("Rust", "tree-sitter-rust", rust_parser),
         ("Ruby", "tree-sitter-ruby", ruby_parser),
         ("Go", "tree-sitter-go", go_parser),
+        ("C", "tree-sitter-c", c_parser),
+        ("C++", "tree-sitter-cpp", cpp_parser),
     )
     return {
         language: Readiness(ready=True)

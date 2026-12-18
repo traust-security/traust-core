@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import re
+from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -42,11 +43,15 @@ _LANGUAGES = {
     ".py": _L.PYTHON,
     ".rb": _L.RUBY,
     ".rs": _L.RUST,
+    ".c": _L.C,
+    ".h": _L.C,  # unless its code is C++ (`_CPP`)
+    **dict.fromkeys((".cc", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".inl", ".ipp"), _L.CPP),
+    ".tcc": _L.CPP,
 }
 # Source with no parser in core: a named gap, never silently "no function changed".
 _UNPARSED = frozenset(
-    {".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".cs", ".kt", ".kts", ".scala", ".groovy",
-     ".php", ".swift", ".m", ".mm", ".fs", ".vb", ".ex", ".exs", ".erl", ".clj", ".lua", ".pl"}
+    {".cs", ".kt", ".kts", ".scala", ".groovy", ".php", ".swift", ".m", ".mm", ".fs", ".vb", ".ex",
+     ".exs", ".erl", ".clj", ".lua", ".pl"}
 )  # fmt: skip
 _TEST = re.compile(
     r"(^|/)(src/test|tests?|testdata|__tests__|spec|specs|benches|examples)(/|$)"
@@ -62,13 +67,19 @@ _GRAMMARS = {
     _L.TYPESCRIPT: "tree-sitter-typescript",
     _L.RUBY: "tree-sitter-ruby",
     _L.RUST: "tree-sitter-rust",
+    _L.C: "tree-sitter-c",
+    _L.CPP: "tree-sitter-cpp",
 }
+# Preprocessor-heavy C and C++ rarely parse whole: a changed line is a gap only when it sits in
+# what the grammar could not parse.
+_TOLERANT = frozenset({_L.C, _L.CPP})
 
 
 class _Kind(Enum):
     FUNCTION = auto()
     SCOPE = auto()  # a class, module or impl: code in it outside a function is module-level
     TEST = auto()
+    UNPARSED = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +135,7 @@ class ChangedFunctions:
         symbols: dict[tuple[str, str, DiffSide], VulnerableSymbol] = {}
         modules: dict[tuple[str, str, DiffSide], ModuleChange] = {}
         parent = found.parents[0] if found.parents else None
-        for file, language in sources[:MAX_FILES]:
+        for file, file_language in sources[:MAX_FILES]:
             if not file.patch:
                 gaps.append(
                     f"{url}: {file.filename}: no patch from the forge (binary or too large)"
@@ -135,14 +146,22 @@ class ChangedFunctions:
                     continue
                 old = side is DiffSide.OLD
                 path = (file.previous_filename if old else None) or file.filename
+                sha = parent if old else found.sha
                 try:
-                    spans, module = self._spans(repo, path, parent if old else found.sha, language)
+                    spans, module, language, fallback = self._spans(repo, path, sha, file_language)
                 except _Unparsed as e:
                     gaps.append(f"{url}: {path} ({side}): {e}")
                     continue
+                unparsed = []
                 for line in sorted(lines):
                     kind, name = _enclosing(spans, line, module)
-                    if kind is _Kind.FUNCTION:
+                    if kind is _Kind.UNPARSED and fallback:
+                        found_kind, found_name = _enclosing(fallback, line, module)
+                        if found_kind is _Kind.FUNCTION:
+                            kind, name = found_kind, found_name
+                    if kind is _Kind.UNPARSED:
+                        unparsed.append(line)
+                    elif kind is _Kind.FUNCTION:
                         symbols.setdefault(
                             (name, path, side),
                             VulnerableSymbol(
@@ -162,6 +181,11 @@ class ChangedFunctions:
                                 scope=name, language=language, file=path, side=side, reference=url
                             ),
                         )
+                if unparsed:
+                    where = ", ".join(map(str, unparsed))
+                    gaps.append(
+                        f"{url}: {path} ({side}): line(s) {where} unparseable as {language}"
+                    )
         return FixCommitRead(
             symbols=tuple(symbols.values()),
             module_changes=tuple(modules.values()),
@@ -170,7 +194,7 @@ class ChangedFunctions:
 
     def _spans(
         self, repo: HttpsRepoUrl, path: str, sha: str | None, lang: _L
-    ) -> tuple[list[_Span], str]:
+    ) -> tuple[list[_Span], str, _L, list[_Span]]:
         if sha is None:
             raise _Unparsed("the commit names no parent")
         try:
@@ -180,12 +204,17 @@ class ChangedFunctions:
         if text is None:
             raise _Unparsed(f"absent at {sha}")
         if lang is _L.PYTHON:
-            return _python(text, path)
+            return (*_python(text, path), lang, [])
+        if lang is _L.C and path.lower().endswith(".h") and _CPP.search(_C_TOKENS.sub(" ", text)):
+            lang = _L.CPP
         data = text.encode()
         root = self._parser(lang, path).parse(data).root_node
-        if root.has_error:
+        if root.has_error and lang not in _TOLERANT:
             raise _Unparsed(f"unparseable as {lang}")
-        return _TREE_SITTER[lang](_Tree(root, data), path)
+        spans, module = _TREE_SITTER[lang](_Tree(root, data), path)
+        broken = [n for n in syntax.walk(root) if n.type == "ERROR" or n.is_missing]
+        fallback = _braces(text, lang) if broken else []
+        return [*spans, *(_span(n, "", _Kind.UNPARSED) for n in broken)], module, lang, fallback
 
     def _parser(self, lang: _L, path: str) -> syntax.Node:
         key = "tsx" if path.endswith(".tsx") else lang.value
@@ -206,6 +235,8 @@ def _load(lang: _L, key: str) -> syntax.Node | None:
         _L.JAVA: syntax.java_parser,
         _L.RUBY: syntax.ruby_parser,
         _L.RUST: syntax.rust_parser,
+        _L.C: syntax.c_parser,
+        _L.CPP: syntax.cpp_parser,
     }[lang]()
 
 
@@ -250,6 +281,8 @@ def _enclosing(spans: list[_Span], line: int, module: str) -> tuple[_Kind | None
     holding = [s for s in spans if s.start <= line <= s.end]
     if any(s.kind is _Kind.TEST for s in holding):
         return None, ""
+    if any(s.kind is _Kind.UNPARSED for s in holding):
+        return _Kind.UNPARSED, ""
     for kind in (_Kind.FUNCTION, _Kind.SCOPE):
         if inner := min(
             (s for s in holding if s.kind is kind),
@@ -471,11 +504,97 @@ def _ruby(parsed: _Tree, path: str) -> tuple[list[_Span], str]:
     return _walk(parsed.root, visit), str(PurePosixPath(path).with_suffix(""))
 
 
-_TREE_SITTER: dict[_L, Callable[[syntax.Parsed, str], tuple[list[_Span], str]]] = {
+def _declared(tree: _Tree, node: Node) -> str | None:
+    """A function definition's declared name, through pointer and reference declarators."""
+    declarator = node.child_by_field_name("declarator")
+    while declarator is not None and declarator.type != "function_declarator":
+        declarator = declarator.child_by_field_name("declarator")
+    if declarator is None:
+        return None
+    return re.sub(r"\s+", "", tree.text(declarator.child_by_field_name("declarator"))) or None
+
+
+def _c(tree: _Tree, path: str) -> tuple[list[_Span], str]:
+    def visit(node: Node, scope: tuple[str, ...]) -> tuple[_Span | None, tuple[str, ...]]:
+        if node.type == "function_definition" and (name := _declared(tree, node)):
+            return _span(node, name, _Kind.FUNCTION), scope
+        return None, scope
+
+    return _walk(tree.root, visit), str(PurePosixPath(path).with_suffix(""))
+
+
+_CPP_TYPES = frozenset({"class_specifier", "struct_specifier", "union_specifier"})
+# Code, comments, strings and character literals, and preprocessor lines (with continuations).
+_C_TOKENS = re.compile(
+    r"(/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|^[ \t]*#(?:\\\n|[^\n])*)",
+    re.S | re.M,
+)
+# The C grammar reads `namespace x {` as a function without complaint, so C++ is told by its code.
+_CPP = re.compile(r"\bnamespace\b|\bclass\s+\w+\s*[:{]|\btemplate\s*<|::")
+_C_SIGNATURE = re.compile(
+    r"(~?[A-Za-z_][\w:~]*)\s*\((?:[^()]|\([^()]*\))*\)[^(){};=]*?"
+    r"(?::[^{};]*)?(?:[^(){};=]*;)*\s*$"
+)
+_C_SCOPE = re.compile(r"\b(namespace|class|struct|union)\s+([A-Za-z_][\w:]*)[^(){};=]*$")
+_C_STATEMENTS = frozenset(
+    {"if", "for", "while", "switch", "catch", "return", "sizeof", "defined", "decltype"}
+)
+_HEADER_CHARS = 2000
+
+
+def _braces(text: str, lang: _L) -> list[_Span]:
+    """Where the grammar gave up (K&R definitions, unexpanded macros): each outermost brace block
+    whose header ends in a call-shaped signature is a function. Unbalanced braces: none."""
+    code = _C_TOKENS.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
+    starts = [i + 1 for i, c in enumerate(code) if c == "\n"]
+    stack: list[tuple[int, str | None, tuple[str, ...]]] = []
+    spans: list[_Span] = []
+    last = 0
+    for i, c in enumerate(code):
+        if c == "{":
+            begin = max(last, i - _HEADER_CHARS)
+            header, scope = code[begin:i], stack[-1][2] if stack else ()
+            named = None if any(n for _, n, _ in stack) else _C_SIGNATURE.search(header)
+            if named and named[1] not in _C_STATEMENTS:
+                stack.append((begin + named.start(1), "::".join((*scope, named[1])), scope))
+            else:
+                kind = None if lang is _L.C else _C_SCOPE.search(header)
+                stack.append((i, None, (*scope, kind[2]) if kind else scope))
+            last = i + 1
+        elif c == "}":
+            if not stack:
+                return []
+            begin, name, _ = stack.pop()
+            if name is not None:
+                lines = (bisect_right(starts, begin) + 1, bisect_right(starts, i) + 1)
+                spans.append(_Span(*lines, name, _Kind.FUNCTION))
+            last = i + 1
+    return [] if stack else spans
+
+
+def _cpp(tree: _Tree, path: str) -> tuple[list[_Span], str]:
+    def visit(node: Node, scope: tuple[str, ...]) -> tuple[_Span | None, tuple[str, ...]]:
+        if node.type == "namespace_definition" and (name := node.child_by_field_name("name")):
+            inner = (*scope, tree.text(name))
+            return _span(node, "::".join(inner), _Kind.SCOPE), inner
+        if node.type in _CPP_TYPES and node.child_by_field_name("body") is not None:
+            label = re.sub(r"<.*>", "", tree.text(node.child_by_field_name("name")), flags=re.S)
+            inner = (*scope, label.strip() or _ANONYMOUS)
+            return _span(node, "::".join(inner), _Kind.SCOPE), inner
+        if node.type == "function_definition" and (name := _declared(tree, node)):
+            return _span(node, "::".join((*scope, name)), _Kind.FUNCTION), scope
+        return None, scope
+
+    return _walk(tree.root, visit), str(PurePosixPath(path).with_suffix(""))
+
+
+_TREE_SITTER: dict[_L, Callable[[_Tree, str], tuple[list[_Span], str]]] = {
     _L.GO: _go,
     _L.JAVA: _java,
     _L.JAVASCRIPT: _js,
     _L.TYPESCRIPT: _js,
     _L.RUBY: _ruby,
     _L.RUST: _rust,
+    _L.C: _c,
+    _L.CPP: _cpp,
 }

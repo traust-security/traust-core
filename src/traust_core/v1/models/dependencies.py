@@ -975,6 +975,8 @@ class SourceLanguage(StrEnum):
     PYTHON = "python"
     RUBY = "ruby"
     RUST = "rust"
+    C = "c"
+    CPP = "cpp"
 
 
 class DiffSide(StrEnum):
