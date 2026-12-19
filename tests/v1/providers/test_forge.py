@@ -295,6 +295,52 @@ def test_a_gitlab_commit_reads_its_diff_and_its_parents():
     ]
 
 
+class PagedReplay(RoutedReplay):
+    """Answers a list endpoint page by page: `get` sees the first page, `items` every page."""
+
+    def __init__(self, bodies, pages):
+        super().__init__(bodies)
+        self.pages = pages
+
+    def get(self, host, endpoint, headers=None):
+        if endpoint in self.pages:
+            self.calls.append((endpoint, None))
+            return self.pages[endpoint][0]
+        return super().get(host, endpoint, headers)
+
+    def items(self, host, endpoint, headers=None):
+        self.calls.append((endpoint, None))
+        for page in self.pages[endpoint]:
+            yield from page
+
+
+def test_a_gitlab_commit_reads_every_page_of_its_diff():
+    endpoint = "projects/group%2Flib/repository/commits/abc1234"
+    first = [{"new_path": f"docs/{n}.md", "diff": ""} for n in range(20)]
+    replay = PagedReplay(
+        {endpoint: {"id": SHA, "parent_ids": [PARENT]}},
+        {f"{endpoint}/diff": [first, [{"new_path": "src/fix.c", "diff": "@@ -1 +1 @@"}]]},
+    )
+    forge = CommandSourceProvider(FixedClock(NOW), HOSTS, replay)
+    commit = forge.commit(HttpsRepoUrl.parse("https://gitlab.com/group/lib", HOSTS), "abc1234")
+    assert len(commit.data.files) == 21 and commit.data.files[-1].filename == "src/fix.c"
+
+
+def test_a_github_commit_past_300_files_reads_its_next_pages():
+    endpoint = "repos/org/lib/commits/abc1234"
+    page = [{"filename": f"docs/{n}.md"} for n in range(300)]
+    replay = RoutedReplay(
+        {
+            endpoint: {"sha": SHA, "parents": [{"sha": PARENT}], "files": page},
+            f"{endpoint}?page=2": {"files": [{"filename": "src/fix.c", "patch": "@@ -1 +1 @@"}]},
+        }
+    )
+    forge = CommandSourceProvider(FixedClock(NOW), HOSTS, replay)
+    commit = forge.commit(HttpsRepoUrl.parse("https://github.com/org/lib", HOSTS), "abc1234")
+    assert [c for c, _ in replay.calls] == [endpoint, f"{endpoint}?page=2"]
+    assert len(commit.data.files) == 301 and commit.data.files[-1].filename == "src/fix.c"
+
+
 @pytest.mark.parametrize(
     ("host", "payload", "sha"),
     [

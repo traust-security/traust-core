@@ -96,6 +96,11 @@ def _github_content(answer: Any) -> str | None:
 # Config.forge_token_values(). No forge CLI on the runner.
 
 
+# GitHub lists a commit's files 300 to a page, at most 3000 in all.
+_GITHUB_COMMIT_FILES = 300
+_GITHUB_COMMIT_PAGES = 10
+
+
 class CommandSourceProvider:
     name = "forge-cli"
 
@@ -521,20 +526,20 @@ class CommandSourceProvider:
         github = self._kind(repo) == "github"
         try:
             if github:
-                payload = self._object(repo.host, f"repos/{repo.path}/commits/{sha}")
+                endpoint = f"repos/{repo.path}/commits/{sha}"
+                payload = self._object(repo.host, endpoint)
                 full, parents = payload.get("sha") or sha, [p["sha"] for p in payload["parents"]]
+                listed = list(payload.get("files") or ())
+                page = 1
+                while len(listed) == _GITHUB_COMMIT_FILES * page and page < _GITHUB_COMMIT_PAGES:
+                    page += 1
+                    listed += self._object(repo.host, f"{endpoint}?page={page}").get("files") or ()
                 files = [
-                    (f.get("filename"), f.get("patch"), f.get("previous_filename"))
-                    for f in payload.get("files") or ()
+                    (f.get("filename"), f.get("patch"), f.get("previous_filename")) for f in listed
                 ]
             else:
                 endpoint = f"projects/{quote(repo.path, safe='')}/repository/commits/{sha}"
-                try:
-                    diffs = self._api.get(repo.host, f"{endpoint}/diff")
-                except ServiceError as exc:
-                    raise self._refused(exc) from exc
-                if not isinstance(diffs, list):
-                    raise TypeError("expected a list of diffs")
+                diffs = self._items(repo.host, f"{endpoint}/diff")
                 files = [
                     (
                         d.get("new_path") or d.get("old_path"),
