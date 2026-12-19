@@ -583,3 +583,23 @@ def test_a_go_method_is_named_by_its_receivers_type_without_type_arguments(
     line: int, symbol: str
 ) -> None:
     assert [s.symbol for s in added("store/map.go", GO_GENERIC, line).symbols] == [symbol]
+
+
+STRUCT_CPP = "struct Box {\n    int get() const {\n        return 1;\n    }\n};\n"
+STRUCT_C = "struct ops {\n    int (*get)(void);\n};\nint get(void) {\n    return 1;\n}\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "line", "found"),
+    [
+        (STRUCT_CPP, 3, ("Box::get", "cpp")),
+        ("struct Box : public Base {\n    int get();\n};\nint Box::get() {\n    return 1;\n}\n",
+         5, ("Box::get", "cpp")),
+        (STRUCT_C, 5, ("get", "c")),
+    ],
+)  # fmt: skip
+def test_a_header_struct_with_member_functions_or_a_base_is_cpp(
+    text: str, line: int, found: tuple[str, str]
+) -> None:
+    [symbol] = added("include/box.h", text, line).symbols
+    assert (symbol.symbol, symbol.language) == found

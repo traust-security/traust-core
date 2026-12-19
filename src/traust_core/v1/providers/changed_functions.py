@@ -541,7 +541,11 @@ _C_TOKENS = re.compile(
     re.S | re.M,
 )
 # The C grammar reads `namespace x {` as a function without complaint, so C++ is told by its code.
-_CPP = re.compile(r"\bnamespace\b|\bclass\s+\w+\s*[:{]|\btemplate\s*<|::")
+_CPP = re.compile(
+    r"\bnamespace\b|\bclass\s+\w+\s*[:{]|\btemplate\s*<|::"
+    r"|\b(?:struct|union)\s+\w+\s*(?::\s*(?:public|protected|private)\b"  # a base type
+    r"|\{[^{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{)"  # a member function body
+)
 _C_SIGNATURE = re.compile(
     r"(~?[A-Za-z_][\w:~]*)\s*\((?:[^()]|\([^()]*\))*\)[^(){};=]*?"
     r"(?::[^{};]*)?(?:[^(){};=]*;)*\s*$"
