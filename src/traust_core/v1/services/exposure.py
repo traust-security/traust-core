@@ -9,7 +9,7 @@ import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from functools import lru_cache
@@ -45,6 +45,7 @@ from traust_core.v1.models.assessment import (
 )
 from traust_core.v1.models.base import Model
 from traust_core.v1.models.below_range import advisory_ids
+from traust_core.v1.models.code_facts import ForkLagFact
 from traust_core.v1.models.common import Page, PageRequest, Provenance, TimeBucket
 from traust_core.v1.models.cvss import (
     LEGACY_VENDOR_SOURCE,
@@ -53,11 +54,13 @@ from traust_core.v1.models.cvss import (
     CvssPublisher,
     CvssScore,
     CvssSource,
+    CvssV2Quote,
     FindingPackage,
     csaf_scores,
     csaf_statuses,
     cve_list_scores,
     nvd_scores,
+    nvd_v2_quotes,
     osv_scores,
     record_ids,
     rh_cve_scores,
@@ -82,6 +85,8 @@ from traust_core.v1.models.dependencies import (
     Dependency,
     DependencyIngest,
     DependencyVia,
+    DocumentGap,
+    DocumentGapReason,
     ExploitSignal,
     ExposureDimension,
     ExposureFilter,
@@ -110,6 +115,7 @@ from traust_core.v1.models.dependencies import (
     ItemSignals,
     MatchAdjudication,
     MatchAdjudications,
+    MatchCvss,
     MatchDependency,
     MatchLead,
     MatchOutcome,
@@ -219,6 +225,7 @@ from traust_core.v1.providers.feeds import (
     rh_cve_records,
     validate_payload,
 )
+from traust_core.v1.providers.fork_lag import fork_matches
 from traust_core.v1.providers.impact import STDLIB as GO_STDLIB
 from traust_core.v1.providers.impact import shown_note
 from traust_core.v1.providers.package_source import (
@@ -2608,14 +2615,15 @@ class ExposureService:
         osv: ScanOutput | None = None,
         grype: ScanOutput | None = None,
         govulncheck: ScanOutput | None = None,
+        fork_lag: ForkLagFact | None = None,
     ) -> tuple[list[ScannerMatch], list[MatchLead]]:
         """The scanners' advisory matches and the leads that aren't matches yet, each read by
         the module that already reads that output: the OSV pre-scan's candidates
         (`osv.candidate_matches`), grype's JSON (`grype.scanner_matches`) and
-        govulncheck's candidates (`govulncheck.candidate_matches`). An OSV run that didn't scan
-        is refused; `scanner_inputs` reads it as a gap beside the others' matches instead."""
-        matches: list[ScannerMatch] = []
-        leads: list[MatchLead] = []
+        govulncheck's candidates (`govulncheck.candidate_matches`), and the fork detector's
+        upstreams (`fork_lag.fork_matches`, D35 Q5). An OSV run that didn't scan is refused;
+        `scanner_inputs` reads it as a gap beside the others' matches instead."""
+        matches, leads = fork_matches(fork_lag) if fork_lag is not None else ([], [])
         readers = (
             (osv, osv_tool.candidate_matches),
             (grype, grype_tool.scanner_matches),
@@ -2633,6 +2641,7 @@ class ExposureService:
         osv: ScanOutput | None = None,
         grype: ScanOutput | None = None,
         govulncheck: ScanOutput | None = None,
+        fork_lag: ForkLagFact | None = None,
     ) -> tuple[list[ScannerMatch], list[MatchLead], list[ScannerGap]]:
         """`scanner_matches`, with an OSV run that didn't scan read as a `coverage_unknown` gap
         beside the other scanners' matches, never zero matches. The input to `adjudicate`."""
@@ -2640,7 +2649,7 @@ class ExposureService:
         if osv is not None and (failure := osv_tool.scan_failure(osv)) is not None:
             gaps.append(ScannerGap(scanner=MatchScanner.OSV, failure=failure))
             osv = None
-        matches, leads = ExposureService.scanner_matches(osv, grype, govulncheck)
+        matches, leads = ExposureService.scanner_matches(osv, grype, govulncheck, fork_lag)
         return matches, leads, gaps
 
     def adjudicate(
@@ -2698,6 +2707,10 @@ class ExposureService:
                 groups.append((record, [match]))
             else:
                 groups[joined][1].append(match)
+        kept = self._prescan_documents(
+            {n for record, members in groups for m in members for n in _names(record, m.advisory)},
+            read_only,
+        )
         answered: dict[str, tuple[_Answer, dict[_Member, _Recorded]]] = {}
         results = []
         # a failed advisory goes by every name its matches' records give it, as they correlate;
@@ -2725,13 +2738,108 @@ class ExposureService:
                         f"may be partial: never an elimination ({result.rationale})",
                     }
                 )
-            results.append(result)
+            results.append(self._with_advisory_evidence(result, record, members, names, kept))
         return MatchAdjudications(
             repository_ref_id=repository_ref_id,
             results=tuple(sorted(results, key=_result_key)),
             leads=tuple(sorted(leads, key=_lead_key)),
             coverage_gaps=tuple(sorted(set(gaps), key=lambda g: (g.scanner, g.failure))),
         )
+
+    def _prescan_documents(self, names: Collection[str], read_only: bool) -> _KeptDocuments:
+        """Each advisory name's documents read once for every match (D35 Q1), kept first unless
+        `read_only` (kept ones only); one not kept or unreadable is a gap, never an absence."""
+        kept = _KeptDocuments()
+        cves = sorted({_canonical(n) for n in names if _CVE_ID.fullmatch(n)})
+        ghsas = sorted({n for n in names if n.upper().startswith("GHSA-")})
+        for source in self._document_sources():
+            wanted = cves if _ADVISORY_DOCUMENT_SOURCES[source] == "cve" else ghsas
+            if not wanted:
+                continue
+            refused: dict[str, str] = {}  # the keep's own failure, for the gap it leaves
+            if not read_only:
+                try:
+                    keep = self.keep_documents(source, wanted)
+                except (ServiceError, NotFoundError, ValidationError) as e:
+                    refused = dict.fromkeys(wanted, _log_safe(str(e)))
+                else:
+                    # a 404 is the source holding no document: an absence, never a gap
+                    refused = {f.identifier: f.error for f in keep.failed if f.status != 404}
+                    absent = {f.identifier for f in keep.failed if f.status == 404}
+                    wanted = [i for i in wanted if i not in absent]
+            try:
+                manifest = self.document_manifest(source)
+            except (ValidationError, NotFoundError, IntegrityError) as e:
+                log.warning("%s unreadable for the pre-scan: %s", _documents_feed(source), e)
+                kept.gap(source, wanted, DocumentGapReason.UNREADABLE, _log_safe(str(e)))
+                continue
+            for identifier in wanted:
+                entry = None if manifest is None else manifest.documents.get(identifier)
+                if entry is None:
+                    error = refused.get(identifier)
+                    kept.gap(source, [identifier], DocumentGapReason.NOT_KEPT, error)
+                    continue
+                try:
+                    kept.scores[identifier] += self._document_scores(source, identifier, entry)
+                    if source == "nvd":
+                        raw = self._objects.read(
+                            _document_object(source, entry.digest), entry.digest
+                        )
+                        kept.v2[identifier] += nvd_v2_quotes(raw, acquired_at=entry.acquired_at)
+                except (ValidationError, NotFoundError, IntegrityError) as e:
+                    log.warning("%s:%s unreadable for the pre-scan: %s", source, identifier, e)
+                    error = _log_safe(str(e))
+                    kept.gap(source, [identifier], DocumentGapReason.UNREADABLE, error)
+        return kept
+
+    def _with_advisory_evidence(
+        self,
+        result: MatchAdjudication,
+        record: AdvisoryRecord | None,
+        members: Sequence[ScannerMatch],
+        names: Collection[str],
+        kept: _KeptDocuments,
+    ) -> MatchAdjudication:
+        """`result` with its CVSS (D2) and vendor statements, which never eliminate until the
+        finding's release is known (D50)."""
+        first = members[0]
+        identifiers = sorted({_canonical(n) for n in names})
+        package = FindingPackage.of(
+            first.ecosystem, package_name(first.ecosystem, first.module), first.distribution
+        )
+        shown = authority_cvss(
+            effective([s for i in identifiers for s in kept.scores.get(i, ())], package)
+        )
+        v2 = () if shown.selected else tuple(q for i in identifiers for q in kept.v2.get(i, ()))
+        gaps = {g for i in identifiers for g in kept.gaps.get(i, ())}
+        vendor: tuple[VexStatement, ...] = ()
+        if package is not None:
+            reading = self.vex_status(
+                record.identifier if record is not None else first.advisory,
+                package,
+                first.installed_version,
+            )
+            vendor = reading.statements
+            for unreadable in reading.unreadable:
+                source, _, identifier = unreadable.partition(":")
+                reason = DocumentGapReason.UNREADABLE
+                gaps.add(DocumentGap(source=source, identifier=identifier, reason=reason))
+        update: dict[str, object] = {
+            "cvss": MatchCvss(**dict(shown), v2=v2),
+            "vendor": vendor,
+            "document_gaps": tuple(sorted(gaps, key=lambda g: (g.source, g.identifier, g.reason))),
+        }
+        # NEED(cvss-platform): a vendor statement eliminates once Core records the finding's
+        # release and the statement is for it (D50); until then it only keeps the match open.
+        cleared = [s.product_id for s in vendor if s.clears]
+        if result.outcome is MatchOutcome.FINDING and cleared:
+            update["unverified"] = True
+            update["rationale"] = (
+                f"{result.rationale}; the vendor states it not affected or fixed for "
+                f"{', '.join(cleared)}, which can't be matched to this finding's release yet: "
+                "never an elimination (D50)"
+            )
+        return result.model_copy(update=update)
 
     def _adjudicated(
         self,
@@ -4374,6 +4482,7 @@ class ExposureService:
             raise ValidationError(f"{source}: no identifiers to keep documents for")
         fetched: dict[str, FeedDocument] = {}
         errors: dict[str, str] = {}
+        statuses: dict[str, int | None] = {}
         for _ in range(_KEEP_ATTEMPTS):
             snapshot, manifest = self._latest_manifest(source)
             if snapshot is None or manifest is None:
@@ -4388,6 +4497,7 @@ class ExposureService:
                     fetched[identifier] = self._fetch_document(source, provider, identifier)
                 except (ServiceError, ValidationError) as e:
                     errors[identifier] = _log_safe(str(e))
+                    statuses[identifier] = getattr(e, "status", None)
                     shown = _log_safe(identifier)
                     log.warning("%s: %s not kept: %s", source, shown, errors[identifier])
             # bytes the store lost, fetched again unchanged, keep their first fetch time
@@ -4397,7 +4507,9 @@ class ExposureService:
                 if i in fetched
             }
             failed = tuple(
-                DocumentFailure(identifier=i, error=errors[i]) for i in missing if i in errors
+                DocumentFailure(identifier=i, error=errors[i], status=statuses[i])
+                for i in missing
+                if i in errors
             )
             kept = DocumentRefresh(source=source, fetched=tuple(new), failed=failed, carried=())
             if not new:
@@ -5226,6 +5338,23 @@ def _in_range(
         for d in dependencies
     }
     return True if True in verdicts else None if None in verdicts or not verdicts else False
+
+
+@dataclass
+class _KeptDocuments:
+    """The pre-scan's read of each advisory name's kept documents: scores, NVD's CVSS 2 quotes
+    and gaps."""
+
+    scores: defaultdict[str, list[CvssScore]] = field(default_factory=lambda: defaultdict(list))
+    v2: defaultdict[str, list[CvssV2Quote]] = field(default_factory=lambda: defaultdict(list))
+    gaps: defaultdict[str, list[DocumentGap]] = field(default_factory=lambda: defaultdict(list))
+
+    def gap(
+        self, source: str, identifiers: Iterable[str], reason: DocumentGapReason, error: str | None
+    ) -> None:
+        for identifier in identifiers:
+            gap = DocumentGap(source=source, identifier=identifier, reason=reason, error=error)
+            self.gaps[identifier].append(gap)
 
 
 class StoredAdvisories:

@@ -37,6 +37,7 @@ from traust_core.v1.models.cvss import (
     cvss_computed_score,
     distinct,
     nvd_scores,
+    nvd_v2_quotes,
     osv_scores,
     record_ids,
     rh_cve_scores,
@@ -1464,3 +1465,30 @@ def test_a_status_document_csaf_would_refuse_is_refused(
     change(doc)
     with pytest.raises(ValidationError, match=error):
         csaf_statuses(json.dumps(doc).encode(), "CVE-2099-0202")
+
+
+def test_nvd_cvss_2_statements_are_quoted_attributed_and_checked_never_ranked() -> None:
+    v2 = "AV:N/AC:L/Au:N/C:P/I:P/A:P"  # 7.5
+
+    def metric(source: str, kind: str, score: float) -> dict[str, object]:
+        data = {"version": "2.0", "vectorString": v2, "baseScore": score}
+        return {"source": source, "type": kind, "cvssData": data}
+
+    cve = {
+        "id": "CVE-2099-0404",
+        "sourceIdentifier": "cna@example.test",
+        "metrics": {
+            "cvssMetricV2": [
+                metric("nvd@nist.gov", "Primary", 7.5),
+                metric("cna@example.test", "Secondary", 7.5),
+                metric("adp@example.test", "Secondary", 9.0),  # not what its vector computes
+            ]
+        },
+    }
+    raw = json.dumps({"vulnerabilities": [{"cve": cve}]}).encode()
+    quotes = nvd_v2_quotes(raw)
+    assert [(q.source, q.vector, str(q.score)) for q in quotes] == [
+        (CvssSource.NIST, v2, "7.5"),
+        (CvssSource.CNA, v2, "7.5"),
+    ]
+    assert nvd_scores(raw) == ()  # a CVSS 2 statement ranks nowhere

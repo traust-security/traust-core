@@ -27,6 +27,7 @@ from traust_core.v1.models.cvss import (
     CsafFlagLabel,
     CvssPublisher,
     CvssSource,
+    CvssV2Quote,
     VexStatus,
     cvss_base_score,
 )
@@ -1602,6 +1603,7 @@ class MatchScanner(StrEnum):
     OSV = "osv-scanner"
     GRYPE = "sbom-grype"
     GOVULNCHECK = "govulncheck"
+    FORK_LAG = "fork-advisory-lag"  # an upstream a fork tracks, at the version it tracks
 
 
 class ScannerMatch(Model):
@@ -1752,11 +1754,39 @@ class RangeStatement(Model):
     in_range: bool | None
 
 
+class DocumentGapReason(StrEnum):
+    NOT_KEPT = "not_kept"  # no kept document: a keep failed, or a read-only run keeps none
+    UNREADABLE = "unreadable"
+
+
+class DocumentGap(Model):
+    """An advisory document a match's CVSS or vendor evidence needed and couldn't read: what it
+    states is unknown, never none (D7)."""
+
+    source: str
+    identifier: str
+    reason: DocumentGapReason
+    error: str | None = None
+
+
+class MatchCvss(AuthorityCvss):
+    """A match's CVSS from the kept documents (`effective` for its package, D2); `v2`: NVD's
+    CVSS 2 statements, quoted only when no 3.x or 4.0 statement is selected."""
+
+    v2: tuple[CvssV2Quote, ...] = ()
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def unscored(self) -> bool:
+        """No 3.x or 4.0 statement: filed at medium with no vector, quoting `v2` (plan step 3)."""
+        return self.selected is None
+
+
 class MatchAdjudication(Model):
     """One correlated match (same advisory or alias, ecosystem, module, distribution, fork
     marker and installed version, every scanner and location cited) joined to its impact row,
-    filed by the D8 table. `unverified` is every
-    finding but an `affected` one; `gap` names why no row decides it (D11 gap names)."""
+    filed by the D8 table. `unverified` is every finding but an `affected` one no vendor statement
+    contradicts (D50); `gap` names why no row decides it (D11 gap names)."""
 
     dependency: MatchDependency
     aliases: tuple[AdvisoryIdentifier, ...] = ()
@@ -1770,6 +1800,9 @@ class MatchAdjudication(Model):
     govulncheck_trace: tuple[str, ...] = ()
     finding_id: UUID | None = None
     rationale: str
+    cvss: MatchCvss = Field(default_factory=MatchCvss)
+    vendor: tuple[VexStatement, ...] = ()
+    document_gaps: tuple[DocumentGap, ...] = ()
 
 
 class MatchAdjudications(Model):
