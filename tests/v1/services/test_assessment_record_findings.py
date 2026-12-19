@@ -25,7 +25,7 @@ from tests.v1.services.test_assessment_record import (
 from tests.v1.services.test_assessment_record import unchecked as unchecked
 from traust_core.v1.errors import ConfigError, ConflictError, IntegrityError, ValidationError
 from traust_core.v1.models.artifacts import SecurityAuditArtifact, VulnFindingsArtifact
-from traust_core.v1.models.assessment import Assessment, AssessmentKind
+from traust_core.v1.models.assessment import REPORTED_FINDINGS, Assessment, AssessmentKind
 from traust_core.v1.models.findings import StatedAdvisory
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import PublishSpec, PublishSpecs
@@ -253,6 +253,63 @@ def test_recording_a_vuln_scan_needs_intake(context: Any, ref: UUID) -> None:
         service.record(
             VULN, ref, AssessmentKind.VULN_SCAN_CANONICAL, "skill:test", "0.1.0", provenance()
         )
+
+
+STAMPED_KINDS = [
+    AssessmentKind.SECURE_CODE_CANONICAL,
+    AssessmentKind.CONTAINER,
+    AssessmentKind.VULN_SCAN_CANONICAL,
+]
+
+
+def _stamped(kind: AssessmentKind, **stamp: str) -> SecurityAuditArtifact | VulnFindingsArtifact:
+    """`kind`'s document stating one finding, carrying `stamp` (fingerprint fields) as given."""
+    if kind == AssessmentKind.VULN_SCAN_CANONICAL:
+        return scan(scanned("REPO-abcdef0-001", "auth.py", 41, cwe="CWE-862", **stamp))
+    return report(finding("WIDGET-1", "Dockerfile", "12-14", **stamp), kind=kind)
+
+
+def _native(context: Any, ref: UUID, kind: AssessmentKind) -> Any:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        repository_id = uow.repository_refs.get(ref).repository_id
+    (candidate,) = REPORTED_FINDINGS[kind](_stamped(kind), repository_id)
+    return context.services().findings.intake.fingerprint(candidate)
+
+
+@pytest.mark.parametrize("kind", STAMPED_KINDS, ids=str)
+@pytest.mark.parametrize("stamp", ["wrong-value", "wrong-algo"])
+def test_a_stamp_core_does_not_compute_is_refused_and_records_nothing(
+    context: Any, ref: UUID, kind: AssessmentKind, stamp: str
+) -> None:
+    native = _native(context, ref, kind)
+    doc = _stamped(
+        kind,
+        fingerprint="f" * 64 if stamp == "wrong-value" else native.value,
+        fingerprint_algo="v999" if stamp == "wrong-algo" else native.algo,
+    )
+    with pytest.raises(ValidationError, match="fingerprint stamp mismatch"):
+        record(context, doc, ref, kind)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.assessments.list_for_ref(ref) == []
+        assert uow.findings.list_for_repository(uow.repository_refs.get(ref).repository_id) == []
+
+
+@pytest.mark.parametrize("kind", STAMPED_KINDS, ids=str)
+@pytest.mark.parametrize("stamp", ["matching", "value-only", "unstamped"])
+def test_a_stamp_equal_to_cores_or_none_records_cores_identity(
+    context: Any, ref: UUID, kind: AssessmentKind, stamp: str
+) -> None:
+    native = _native(context, ref, kind)
+    stamps = {
+        "matching": {"fingerprint": native.value, "fingerprint_algo": native.algo},
+        "value-only": {"fingerprint": native.value},
+        "unstamped": {},
+    }[stamp]
+    assessment = record(context, _stamped(kind, **stamps), ref, kind)
+    assert assessment.id is not None
+    (occurrence,) = _occurrences(context, assessment.id)
+    saved = context.services().findings.intake.get(occurrence.finding_id)
+    assert (saved.fingerprint_algo, saved.fingerprint) == (native.algo, native.value)
 
 
 def _store_advisory(context: Any, identifier: str, *aliases: str) -> UUID:

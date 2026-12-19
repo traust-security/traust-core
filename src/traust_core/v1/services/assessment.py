@@ -33,6 +33,7 @@ from traust_core.v1.models.artifacts import (
     PrivProfileArtifact,
     ReportArtifact,
     RepoStateArtifact,
+    SchemaView,
     ThreatModelArtifact,
     VulnFindingsArtifact,
 )
@@ -698,19 +699,7 @@ class AssessmentService:
                     artifact_id=report.id,
                     intake=IntakeResult(findings=self.intake_bindings(recorded.id).findings),
                 )
-            assert self._intake is not None
             candidates = FindingCandidate.of_report(doc.findings, ref.repository_id)
-            for entry, candidate in zip(doc.findings, candidates, strict=True):
-                if entry.fingerprint is None and entry.fingerprint_algo is None:
-                    continue
-                if not any(
-                    entry.fingerprint == stamp.value
-                    and entry.fingerprint_algo in (None, stamp.algo)
-                    for stamp in self._intake.stamps(candidate)
-                ):
-                    raise ValidationError(
-                        f"report label {candidate.label}: fingerprint stamp mismatch"
-                    )
             recorded, report, intake = self._record_findings(
                 prepared,
                 assessment,
@@ -829,6 +818,21 @@ class AssessmentService:
             uow.commit()
         return recorded
 
+    def _check_stamps(
+        self, entries: Sequence[SchemaView], candidates: Sequence[FindingCandidate]
+    ) -> None:
+        """Refuses the recording when a row states a fingerprint Core doesn't compute for it
+        (D40: a report carries none; Core computes identity)."""
+        assert self._intake is not None
+        for entry, candidate in zip(entries, candidates, strict=True):
+            if entry.fingerprint is None and entry.fingerprint_algo is None:
+                continue
+            if not any(
+                entry.fingerprint == stamp.value and entry.fingerprint_algo in (None, stamp.algo)
+                for stamp in self._intake.stamps(candidate)
+            ):
+                raise ValidationError(f"report label {candidate.label}: fingerprint stamp mismatch")
+
     @contextmanager
     def _shared(self) -> Iterator[None]:
         """A recording's transaction: the recording lock, shared, before any other statement
@@ -868,6 +872,8 @@ class AssessmentService:
             if replayed is not None and isinstance(doc, ReportArtifact | VulnFindingsArtifact):
                 recorded, report = replayed
                 return recorded, report, self._replayed(recorded, doc)
+            if isinstance(doc, ReportArtifact | VulnFindingsArtifact):
+                self._check_stamps(doc.findings, candidates)
             # a replay writes no audit, so it waits for no link
             newest_link = None if replayed else hold_links(doc, self._advisories)
             candidates = with_exposures(doc, candidates, self._advisories)

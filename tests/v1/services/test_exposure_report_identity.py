@@ -5,7 +5,6 @@ places nor CVSS, doesn't hide the report's."""
 from __future__ import annotations
 
 import copy
-import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,7 +14,7 @@ import pytest
 from sqlalchemy.engine import Engine
 
 from tests.v1.repositories.tables.conftest import Seed
-from tests.v1.services.test_assessment_record import checked
+from tests.v1.services.test_assessment_record import checked, widget_report
 from tests.v1.services.test_exposure_impact import (
     GHSA,
     SAMPLE,
@@ -34,9 +33,7 @@ from traust_core.v1.models.inventory import RepositoryRef
 from traust_core.v1.models.vocabulary import ImpactGovulncheck, SourceType
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
-BODY = json.loads(
-    (Path(__file__).parents[2] / "fixtures" / "reporting" / "widget-report.json").read_text()
-)
+BODY = widget_report()
 BODY["remediation_roadmap"] = [
     {**item, "priority": "p3", "effort": None} for item in BODY["remediation_roadmap"]
 ]

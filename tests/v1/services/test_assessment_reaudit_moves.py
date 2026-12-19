@@ -17,7 +17,7 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
-from tests.v1.services.test_assessment_record import checked
+from tests.v1.services.test_assessment_record import checked, widget_report
 from tests.v1.services.test_assessment_record import unchecked as unchecked
 from traust_core.v1.context import Config, Context
 from traust_core.v1.errors import ConflictError, IntegrityError, ValidationError
@@ -31,8 +31,7 @@ from traust_core.v1.models.vocabulary import ActorKind, ReviewItemStatus, Severi
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey
 
-FIXTURES = Path(__file__).parents[2] / "fixtures"
-BODY = json.loads((FIXTURES / "reporting/widget-report.json").read_text())
+BODY = widget_report()
 BODY["remediation_roadmap"] = [
     {**item, "priority": "p3", "effort": None} for item in BODY["remediation_roadmap"]
 ]
