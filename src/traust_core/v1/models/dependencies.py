@@ -414,17 +414,30 @@ class AdvisoryNames(Model):
 
     @property
     def cves(self) -> tuple[str, ...]:
-        """The CVE ids among the names, upper-cased, once each."""
-        return tuple(dict.fromkeys(i.upper() for i in self.identifiers if _CVE_NAME.fullmatch(i)))
+        return cve_names(self.identifiers)
 
     @property
     def ghsas(self) -> tuple[str, ...]:
-        """The GitHub advisory ids among the names, in GitHub's spelling (OSV's key), once each."""
-        return tuple(
-            dict.fromkeys(
-                f"GHSA-{i[5:].lower()}" for i in self.identifiers if _GHSA_NAME.fullmatch(i)
-            )
-        )
+        return ghsa_names(self.identifiers)
+
+    @property
+    def osv_ids(self) -> tuple[str, ...]:
+        return osv_names(self.identifiers)
+
+
+def cve_names(names: Iterable[str]) -> tuple[str, ...]:
+    """The CVE ids among the names, upper-cased, once each."""
+    return tuple(dict.fromkeys(i.upper() for i in names if _CVE_NAME.fullmatch(i)))
+
+
+def ghsa_names(names: Iterable[str]) -> tuple[str, ...]:
+    """The GitHub advisory ids among the names, in GitHub's spelling (OSV's key), once each."""
+    return tuple(dict.fromkeys(f"GHSA-{i[5:].lower()}" for i in names if _GHSA_NAME.fullmatch(i)))
+
+
+def osv_names(names: Iterable[str]) -> tuple[str, ...]:
+    """The ids only OSV keeps a record under (RUSTSEC-, GO-, PYSEC-, MAL-, OSV-), once each."""
+    return tuple(dict.fromkeys(i for i in names if _OSV_NAME.fullmatch(i)))
 
 
 def display_name(canonical: str, aliases: Sequence[str]) -> str:
@@ -434,6 +447,7 @@ def display_name(canonical: str, aliases: Sequence[str]) -> str:
 
 _CVE_NAME = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
 _GHSA_NAME = re.compile(r"GHSA(-[23456789cfghjmpqrvwx]{4}){3}", re.IGNORECASE)
+_OSV_NAME = re.compile(r"(?:MAL|PYSEC|GO|RUSTSEC|OSV)-[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 
 
 class AdvisoryPackage(Entity):

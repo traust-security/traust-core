@@ -14,7 +14,7 @@ from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
 from tests.v1.repositories.tables.conftest import Seed
-from traust_core.v1.errors import RepositoryError, ServiceError
+from traust_core.v1.errors import NotFoundError, RepositoryError, ServiceError
 from traust_core.v1.models.cvss import CvssSource, nvd_scores
 from traust_core.v1.models.dependencies import Advisory, AdvisoryMatch
 from traust_core.v1.providers.base import ProviderRegistry
@@ -33,6 +33,7 @@ TEMPLATES = {
     "cve-list": ("https://cve.test/api/cve/{ident_upper}", "cve"),
     "nvd": ("https://nvd.test/cves?cveId={ident_upper}", "cve"),
     "ghsa": ("https://osv.test/v1/vulns/{ident}", "ghsa"),
+    "osv-record": ("https://osv.test/v1/vulns/{ident}", "osv"),
 }
 
 
@@ -65,7 +66,7 @@ def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Engine]:
 
 
 def exposure(
-    engine: Engine, http: Http, sources: tuple[str, ...] = tuple(TEMPLATES)
+    engine: Engine, http: Http, sources: tuple[str, ...] = ("cve-list", "nvd", "ghsa")
 ) -> ExposureService:
     registry: ProviderRegistry[FeedSource] = ProviderRegistry("feed-source")
     for name in sources:
@@ -303,3 +304,50 @@ def test_a_failures_text_never_carries_a_urls_credentials_or_query(raw: str, kep
     from traust_core.v1.services.exposure import _redacted
 
     assert _redacted(raw) == kept
+
+
+RUSTSEC = "RUSTSEC-2021-0003"
+RUSTSEC_DOC = (Path(__file__).parents[2] / f"fixtures/dependencies/osv-{RUSTSEC}.json").read_bytes()
+
+
+def test_osv_only_ids_are_kept_by_osv_record_and_the_cvss_build_scores_none_of_them(
+    engine: Engine,
+) -> None:
+    finding(engine, advisory(engine, RUSTSEC, "CVE-2021-25900").id)
+    http = Http()
+    http.answers[f"https://osv.test/v1/vulns/{RUSTSEC}"] = RUSTSEC_DOC
+    svc = exposure(engine, http, sources=("nvd", "osv-record"))
+    outcomes = {o.source: o for o in svc.refresh_advisory_documents()}
+    assert (outcomes["osv-record"].requested, outcomes["osv-record"].error) == (1, None)
+    stored = svc.stored_document("osv-record", RUSTSEC)
+    assert stored is not None and stored.data == RUSTSEC_DOC
+    # the CVE alias goes to the CVE sources, never to osv-record's daily refresh
+    assert "https://osv.test/v1/vulns/CVE-2021-25900" not in http.asked
+    assert svc._document_sources() == ["nvd"]  # osv-record keeps records, scores nothing
+    # its manifest is listed with the other document sources, so a stalled refresh goes stale
+    assert "osv-record-documents" in {f.name for f in svc.feed_statuses()}
+
+
+def test_with_no_osv_only_id_the_osv_record_source_is_asked_for_nothing(engine: Engine) -> None:
+    finding(engine, advisory(engine, LOG4SHELL_GHSA, LOG4SHELL).id)
+    svc = exposure(engine, Http(), sources=("osv-record",))
+    [outcome] = svc.refresh_advisory_documents()
+    assert (outcome.requested, outcome.refresh, outcome.error) == (0, None, None)
+    assert svc.document_manifest("osv-record") is None
+
+
+def test_osv_record_keeps_a_cve_or_go_record_on_demand_once_it_has_a_manifest(
+    engine: Engine,
+) -> None:
+    finding(engine, advisory(engine, RUSTSEC).id)
+    http = Http()
+    http.answers[f"https://osv.test/v1/vulns/{RUSTSEC}"] = RUSTSEC_DOC
+    go = json.dumps({"id": "GO-2023-2102"}).encode()
+    http.answers["https://osv.test/v1/vulns/GO-2023-2102"] = go
+    svc = exposure(engine, http, sources=("osv-record",))
+    with pytest.raises(NotFoundError, match="no documents kept yet"):
+        svc.keep_documents("osv-record", ["GO-2023-2102"])
+    svc.refresh_advisory_documents()
+    kept = svc.keep_documents("osv-record", ["GO-2023-2102", RUSTSEC])
+    assert kept.fetched == ("GO-2023-2102",)  # the held RUSTSEC record is never fetched again
+    assert svc.stored_document("osv-record", "GO-2023-2102") is not None

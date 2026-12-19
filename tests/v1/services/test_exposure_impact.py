@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -38,6 +38,7 @@ from traust_core.v1.models.dependencies import (
     NoManifestSbomError,
     SymbolResolution,
     Version,
+    ghsa_names,
 )
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import RepositoryRef
@@ -57,9 +58,9 @@ from traust_core.v1.providers.analysis import AnalysisRequest, StepResult
 from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readiness, Result
 from traust_core.v1.providers.changed_functions import ChangedFunctions
 from traust_core.v1.providers.clock import FixedClock
-from traust_core.v1.providers.feeds import FeedProvider
+from traust_core.v1.providers.feeds import FeedProvider, FeedSource
 from traust_core.v1.providers.impact import UNSEARCHED, GovulncheckAnalyzer, SourceScanAnalyzer
-from traust_core.v1.providers.osv import parse_osv
+from traust_core.v1.providers.osv import OSV_NAMES, parse_osv
 from traust_core.v1.providers.process import ProcessResult
 from traust_core.v1.providers.sources import Commit, CommitFile, SourceError
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
@@ -400,7 +401,7 @@ def test_a_commit_with_no_manifest_sbom_is_unknown_not_unimported(engine: Engine
 
 
 def test_an_advisory_naming_no_package_cant_be_prepared(engine: Engine) -> None:
-    bare = AdvisoryRecord(identifier=AdvisoryIdentifier("GHSA-bare-0000-0000"), source="s")
+    bare = AdvisoryRecord(identifier=AdvisoryIdentifier("GHSA-2223-cccc-cccc"), source="s")
     [app] = refs(engine, 1)
     assert app.id is not None
     exposure = service(engine, bare)
@@ -1005,7 +1006,7 @@ def test_an_undecided_range_is_not_recorded_as_a_pinned_in_range_claim(
 
 def test_a_manifest_surface_says_it_has_no_reachability(engine: Engine) -> None:
     checkout = AdvisoryRecord(
-        identifier=AdvisoryIdentifier("GHSA-surf-0000-0000"),
+        identifier=AdvisoryIdentifier("GHSA-222q-cccc-cccc"),
         affected=(AffectedPackage(ecosystem=Ecosystem.ACTIONS, name="actions/checkout"),),
         source="s",
     )
@@ -1072,21 +1073,107 @@ def parser_text(modifier: str) -> str:
 LIB_FILES = {(PARENT, PARSER): parser_text(""), (FIXED, PARSER): parser_text("public ")}
 
 
+OSV_TEMPLATE = "https://osv.test/v1/vulns/{ident}"
+_STORES: dict[int, InMemoryObjectStore] = {}
+
+
+def unkept(name: str, source: str) -> str:
+    return f"{name}: no {source} document kept (keep_documents first); never fetched"
+
+
+def osv_document(record: AdvisoryRecord) -> bytes:
+    """A record as OSV serves it, for the kept-document sources: names, references, and each
+    package's ranges and published functions."""
+
+    def events(span: AffectedSpan) -> list[dict[str, str]]:
+        return [
+            {"introduced": str(span.introduced)},
+            *([{"fixed": str(span.fixed)}] if span.fixed else []),
+        ]
+
+    return json.dumps(
+        {
+            "id": record.identifier,
+            "aliases": list(record.aliases),
+            "upstream": list(record.upstream),
+            "references": [{"type": "WEB", "url": url} for url in record.references],
+            "affected": [
+                {
+                    "package": {"ecosystem": OSV_NAMES[p.ecosystem], "name": p.name},
+                    "ranges": [{"type": "ECOSYSTEM", "events": events(s)} for s in p.spans],
+                    "ecosystem_specific": {"affects": {"functions": list(p.symbols)}},
+                }
+                for p in record.affected
+            ],
+        }
+    ).encode()
+
+
+class OsvHttp:
+    """Serves kept-document fetches: each record's document by its id; anything else is a 404.
+    `asked` lists every URL fetched."""
+
+    def __init__(self, documents: Mapping[str, bytes]) -> None:
+        self.documents = {OSV_TEMPLATE.format(ident=i): d for i, d in documents.items()}
+        self.asked: list[str] = []
+
+    def get(self, url: str, headers: object = None, **_: object) -> bytes:
+        self.asked.append(url)
+        if url not in self.documents:
+            raise ServiceError("HTTP 404", status=404)
+        return self.documents[url]
+
+
+def kept_sources(http: OsvHttp) -> ProviderRegistry[FeedSource]:
+    sources: ProviderRegistry[FeedSource] = ProviderRegistry("feed-source")
+    for name, ident in (("ghsa", "ghsa"), ("osv-record", "osv")):
+        source = FeedSource(
+            name,
+            OSV_TEMPLATE,
+            template=OSV_TEMPLATE,
+            ident=ident,
+            post=False,
+            probe=None,
+            http=http,  # type: ignore[arg-type]
+            probe_http=http,  # type: ignore[arg-type]
+            clock=FixedClock(AT),
+        )
+        sources.register(name, lambda source=source: source)
+    return sources
+
+
 def mining(
-    engine: Engine, forge: Forge | None, *records: AdvisoryRecord, lookup: Lookup | None = None
+    engine: Engine,
+    forge: Forge | None,
+    *records: AdvisoryRecord,
+    lookup: Lookup | None = None,
+    kept: Mapping[str, bytes] | None = None,
 ) -> ExposureService:
+    """An exposure service whose advisory documents are kept: by default each record's, as OSV
+    serves it; `kept` names exactly which documents are."""
     uow = SqlTraustUnitOfWork(engine)
-    return ExposureService(
+    documents = kept if kept is not None else {r.identifier: osv_document(r) for r in records}
+    http = OsvHttp(documents)
+    exposure = ExposureService(
         uow,
         FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages()),
         feeds=ProviderRegistry[FeedProvider]("feed"),
-        objects=InMemoryObjectStore(),
+        feed_sources=kept_sources(http),
+        # one store per database, as in a deployment: a second service reads what the first kept
+        objects=_STORES.setdefault(id(engine), InMemoryObjectStore()),
         advisories=lookup or Lookup(*records),  # type: ignore[arg-type]
         portfolio=PortfolioService(uow, PortfolioPolicy()),
         clock=FixedClock(AT),
         analyzers=(SourceScanAnalyzer(FixedClock(AT)),),
         changed_functions=ChangedFunctions(forge) if forge else None,  # type: ignore[arg-type]
     )
+    ghsas = ghsa_names(documents)
+    others = [i for i in documents if i not in ghsas]
+    for source, ids in (("ghsa", ghsas), ("osv-record", others)):
+        if ids:
+            exposure.refresh_documents(source, list(ids))
+    exposure.osv_http = http  # type: ignore[attr-defined]
+    return exposure
 
 
 def maven(identifier: str, *, aliases: tuple[str, ...] = (), references: tuple[str, ...] = ()):
@@ -1129,7 +1216,7 @@ def test_published_symbols_are_the_answer_and_no_fix_commit_is_read(engine: Engi
     assert (found.symbols[0].ecosystem, found.symbols[0].package, found.gaps) == (
         "go",
         "google.golang.org/grpc",
-        (),
+        (unkept("GO-2023-2153", "osv-record"),),
     )
 
 
@@ -1141,6 +1228,7 @@ def test_including_fix_commits_reads_them_beside_published_symbols_with_their_ga
     assert [(s.symbol, s.source) for s in found.symbols] == [("grpc.Server.Serve", "published")]
     [(_, sha)] = forge.asked
     assert found.gaps == (
+        unkept("GO-2023-2153", "osv-record"),
         f"https://github.com/grpc/grpc-go/commit/{sha}: commit unreadable (not found)",
     )
 
@@ -1150,10 +1238,10 @@ def test_the_fix_commit_on_an_alias_supplies_the_symbols(engine: Engine) -> None
     exposure = mining(
         engine,
         forge,
-        maven("GHSA-lib0-0000-0000", aliases=("CVE-2026-1",)),
-        maven("CVE-2026-1", references=(FIX,)),
+        maven("GHSA-2227-cccc-cccc", aliases=("CVE-2026-10001",)),
+        maven("CVE-2026-10001", references=(FIX,)),
     )
-    found = resolved(exposure, "GHSA-lib0-0000-0000")
+    found = resolved(exposure, "GHSA-2227-cccc-cccc")
     assert found.status == "resolved" and found.fix_commits == (FIX,)
     assert [
         (s.symbol, s.source, s.confidence, s.reference, s.language, s.side, s.package)
@@ -1166,8 +1254,8 @@ def test_the_fix_commit_on_an_alias_supplies_the_symbols(engine: Engine) -> None
 def test_unresolved_says_why_never_none(engine: Engine) -> None:
     pull = "https://github.com/org/lib/pull/9"
     no_fix = resolved(
-        mining(engine, Forge({}), maven("GHSA-none-0000-0000", references=(pull,))),
-        "GHSA-none-0000-0000",
+        mining(engine, Forge({}), maven("GHSA-222f-cccc-cccc", references=(pull,))),
+        "GHSA-222f-cccc-cccc",
     )
     assert (no_fix.status, no_fix.note) == (
         "no_fix_commit",
@@ -1177,28 +1265,28 @@ def test_unresolved_says_why_never_none(engine: Engine) -> None:
         mining(
             engine,
             Forge({"abc1234": [("src/deny.json", "+bad")]}),
-            maven("GHSA-data-0000-0000", references=(FIX,)),
+            maven("GHSA-2224-cccc-cccc", references=(FIX,)),
         ),
-        "GHSA-data-0000-0000",
+        "GHSA-2224-cccc-cccc",
     )
     assert data_fix.status == "no_symbols_in_diff" and "data fix" in (data_fix.note or "")
 
 
 class FlakyLookup(Lookup):
     def record(self, identifier: AdvisoryIdentifier) -> Result[AdvisoryRecord | None]:
-        if identifier == "CVE-2026-9":
+        if identifier == "CVE-2026-10009":
             raise ServiceError("osv down", status=503)
         return super().record(identifier)
 
 
 def test_unreadable_aliases_or_commits_are_degraded_not_empty(engine: Engine) -> None:
-    flaky = FlakyLookup(maven("GHSA-flak-0000-0000", aliases=("CVE-2026-9",)))
+    flaky = FlakyLookup(maven("GHSA-2225-cccc-cccc", aliases=("CVE-2026-10009",)))
     exposure = mining(engine, Forge({}), lookup=flaky)
-    assert resolved(exposure, "GHSA-flak-0000-0000").status == "degraded"
+    assert resolved(exposure, "GHSA-2225-cccc-cccc").status == "degraded"
     other = "https://git.example.org/cgit/lib.git/commit/?id=deadbeef1"
     unread = resolved(
-        mining(engine, Forge({}), maven("GHSA-unrd-0000-0000", references=(FIX, other))),
-        "GHSA-unrd-0000-0000",
+        mining(engine, Forge({}), maven("GHSA-222w-cccc-cccc", references=(FIX, other))),
+        "GHSA-222w-cccc-cccc",
     )
     assert unread.status == "degraded"
     assert set(unread.gaps) == {
@@ -1210,8 +1298,8 @@ def test_unreadable_aliases_or_commits_are_degraded_not_empty(engine: Engine) ->
 def test_mining_needs_a_source_provider(engine: Engine) -> None:
     with pytest.raises(ConfigError, match="source provider"):
         resolved(
-            mining(engine, None, maven("GHSA-nsrc-0000-0000", references=(FIX,))),
-            "GHSA-nsrc-0000-0000",
+            mining(engine, None, maven("GHSA-222g-cccc-cccc", references=(FIX,))),
+            "GHSA-222g-cccc-cccc",
         )
 
 
@@ -1244,14 +1332,15 @@ def test_a_recorded_fix_commit_yields_its_method_attributed_to_the_package(
     engine: Engine,
 ) -> None:
     forge = RecordedForge("requests-CVE-2023-32681")
-    found = resolved(
-        mining(engine, forge, recorded_osv("GHSA-j8r2-6x86-q33q")), "GHSA-j8r2-6x86-q33q"
-    )
+    ghsa = "GHSA-j8r2-6x86-q33q"
+    kept = {ghsa: (FIXTURES / f"osv-{ghsa}.json").read_bytes()}  # the real record, kept
+    found = resolved(mining(engine, forge, recorded_osv(ghsa), kept=kept), ghsa)
     url = forge.doc["url"]
+    # its aliases' records were never kept: each is a named gap, the GHSA's still answers
     assert (found.status, found.fix_commits, found.gaps, found.module_changes) == (
         "resolved",
         (url,),
-        (),
+        (unkept("CVE-2023-32681", "osv-record"), unkept("PYSEC-2023-74", "osv-record")),
         (),
     )
     assert [(s.symbol, s.source, s.side, s.ecosystem, s.package) for s in found.symbols] == [
@@ -1274,7 +1363,11 @@ def test_published_and_fix_commit_candidates_come_back_together_each_with_its_so
     exposure = mining(engine, forge, record)
     assert [s.source for s in resolved(exposure, "RUSTSEC-2021-0003").symbols] == ["published"]
     found = resolved(exposure, "RUSTSEC-2021-0003", include_fix_commits=True)
-    assert found.status == "resolved" and found.gaps == ()
+    assert found.status == "resolved"
+    assert found.gaps == (
+        unkept("GHSA-43w2-9j62-hq99", "ghsa"),
+        unkept("CVE-2021-25900", "osv-record"),
+    )
     assert [(s.symbol, s.source, s.side, s.language, s.package) for s in found.symbols] == [
         ("smallvec::SmallVec::insert_many", "published", None, None, "smallvec"),
         ("SmallVec::insert_many", "fix_commit", "old", "rust", "smallvec"),
@@ -1308,8 +1401,8 @@ def test_module_level_changes_alone_say_so(engine: Engine) -> None:
         {"abc1234": [("pkg/mod.py", patch)]}, {(FIXED, "pkg/mod.py"): "import os\nimport sys\n"}
     )
     found = resolved(
-        mining(engine, forge, maven("GHSA-modl-0000-0000", references=(FIX,))),
-        "GHSA-modl-0000-0000",
+        mining(engine, forge, maven("GHSA-222c-cccc-cccc", references=(FIX,))),
+        "GHSA-222c-cccc-cccc",
     )
     assert (found.status, found.note, [m.scope for m in found.module_changes]) == (
         "no_symbols_in_diff",
@@ -1321,11 +1414,11 @@ def test_module_level_changes_alone_say_so(engine: Engine) -> None:
 def test_fix_commit_candidates_of_a_several_package_advisory_name_no_package(
     engine: Engine,
 ) -> None:
-    single = maven("GHSA-pair-0000-0000", references=(FIX,))
+    single = maven("GHSA-222j-cccc-cccc", references=(FIX,))
     other = single.affected[0].model_copy(update={"name": "org.other:other"})
     advisory = single.model_copy(update={"affected": (*single.affected, other)})
     found = resolved(
-        mining(engine, Forge({"abc1234": LIB_PATCH}, LIB_FILES), advisory), "GHSA-pair-0000-0000"
+        mining(engine, Forge({"abc1234": LIB_PATCH}, LIB_FILES), advisory), "GHSA-222j-cccc-cccc"
     )
     assert [(s.symbol, s.package) for s in found.symbols] == [("org.lib.Parser#parse", None)]
 
@@ -1333,8 +1426,8 @@ def test_fix_commit_candidates_of_a_several_package_advisory_name_no_package(
 def test_fix_commits_past_the_cap_are_a_gap(engine: Engine) -> None:
     urls = tuple(f"https://github.com/org/lib/commit/{n}bc1234" for n in range(6))
     found = resolved(
-        mining(engine, Forge({}), maven("GHSA-many-0000-0000", references=urls)),
-        "GHSA-many-0000-0000",
+        mining(engine, Forge({}), maven("GHSA-2229-cccc-cccc", references=urls)),
+        "GHSA-2229-cccc-cccc",
     )
     assert found.status == "degraded" and len(found.fix_commits) == 4
     assert "2 fix commit(s) past the first 4 unread" in found.gaps
@@ -1345,7 +1438,7 @@ def test_a_checkout_scan_uses_the_mined_symbols_and_records_them(
 ) -> None:
     [app] = refs(engine, 1)
     assert app.id is not None
-    advisory = maven("GHSA-scan-0000-0000", references=(FIX,))
+    advisory = maven("GHSA-222m-cccc-cccc", references=(FIX,))
     exposure = mining(engine, Forge({"abc1234": LIB_PATCH}, LIB_FILES), advisory)
     exposure.ingest_sbom(
         json.dumps(
@@ -1363,7 +1456,7 @@ def test_a_checkout_scan_uses_the_mined_symbols_and_records_them(
     assert prepared.evidence.evidence_level == "symbol-usage"
     doc = prepared.document("1")
     assert doc.metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
-    assert doc.metadata.advisory_sources == ("osv/GHSA-scan-0000-0000", FIX)
+    assert doc.metadata.advisory_sources == ("osv/GHSA-222m-cccc-cccc", FIX)
 
 
 def test_rustsec_functions_reach_the_source_scan_and_never_the_fix_commits(
@@ -1401,7 +1494,7 @@ def test_judged_symbols_join_the_mined_ones_and_the_feature_description_is_kept(
 ) -> None:
     [app] = refs(engine, 1)
     assert app.id is not None
-    advisory = maven("GHSA-jdgd-0000-0000", references=(FIX,))
+    advisory = maven("GHSA-2226-cccc-cccc", references=(FIX,))
     exposure = mining(engine, Forge({"abc1234": LIB_PATCH}, LIB_FILES), advisory)
     exposure.ingest_sbom(
         json.dumps(
@@ -1440,7 +1533,7 @@ def test_fix_commits_are_not_mined_for_one_package_of_several(
 ) -> None:
     [app] = refs(engine, 1)
     assert app.id is not None
-    single = maven("GHSA-twoo-0000-0000", references=(FIX,))
+    single = maven("GHSA-222r-cccc-cccc", references=(FIX,))
     other = single.affected[0].model_copy(update={"name": "org.other:other"})
     advisory = single.model_copy(update={"affected": (*single.affected, other)})
     forge = Forge({"abc1234": LIB_PATCH}, LIB_FILES)
@@ -1667,9 +1760,9 @@ def test_shared_alias_preparation_keeps_ecosystem_version_fix_scope_and_record_i
 
 def test_repeated_resolutions_read_each_fix_commit_once(engine: Engine) -> None:
     forge = Forge({"abc1234": LIB_PATCH}, LIB_FILES)
-    exposure = mining(engine, forge, maven("GHSA-once-0000-0000", references=(FIX,)))
-    first = resolved(exposure, "GHSA-once-0000-0000")
-    assert resolved(exposure, "GHSA-once-0000-0000") == first
+    exposure = mining(engine, forge, maven("GHSA-222h-cccc-cccc", references=(FIX,)))
+    first = resolved(exposure, "GHSA-222h-cccc-cccc")
+    assert resolved(exposure, "GHSA-222h-cccc-cccc") == first
     assert forge.asked == [("https://github.com/org/lib", "abc1234")]
 
 
@@ -1710,7 +1803,7 @@ def test_a_low_confidence_fallback_name_never_reaches_the_source_scan(
 ) -> None:
     [app] = refs(engine, 1)
     assert app.id is not None
-    advisory = maven("GHSA-lowc-0000-0000", references=(FIX,))
+    advisory = maven("GHSA-2228-cccc-cccc", references=(FIX,))
     exposure = mining(engine, zlib_with_a_parsed_file(), advisory)
     exposure.ingest_sbom(
         json.dumps(
@@ -1731,7 +1824,7 @@ def test_a_low_confidence_fallback_name_never_reaches_the_source_scan(
 def prepared_with(engine: Engine, tmp_path: Path, forge: Forge, source: str) -> ImpactInput:
     [app] = refs(engine, 1)
     assert app.id is not None
-    advisory = maven("GHSA-scan-1111-0000", references=(FIX,))
+    advisory = maven("GHSA-222p-cccc-cccc", references=(FIX,))
     exposure = mining(engine, forge, advisory)
     exposure.ingest_sbom(
         json.dumps(
@@ -1798,7 +1891,7 @@ def test_a_unicode_named_python_function_from_a_fix_is_found_called_in_a_checkou
         (FIXED, path): "def λ(x):\n    return x + 1\n",
     }
     advisory = AdvisoryRecord(
-        identifier=AdvisoryIdentifier("GHSA-unic-0000-0000"),
+        identifier=AdvisoryIdentifier("GHSA-222v-cccc-cccc"),
         affected=(
             AffectedPackage(
                 ecosystem=Ecosystem.PYPI,
@@ -1807,7 +1900,7 @@ def test_a_unicode_named_python_function_from_a_fix_is_found_called_in_a_checkou
             ),
         ),
         references=(FIX,),
-        source="osv/GHSA-unic-0000-0000",
+        source="osv/GHSA-222v-cccc-cccc",
     )
     exposure = mining(engine, Forge({"abc1234": [(path, patch)]}, files), advisory)
     exposure.ingest_sbom(
@@ -1822,3 +1915,86 @@ def test_a_unicode_named_python_function_from_a_fix_is_found_called_in_a_checkou
     [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
     assert prepared.evidence.symbol_usage_scan == "symbols_used"
     assert prepared.document("1").metadata.vulnerable_symbols == ("uni.λ",)
+
+
+class CountingLookup(Lookup):
+    def __init__(self, *records: AdvisoryRecord) -> None:
+        super().__init__(*records)
+        self.asked: list[str] = []
+
+    def record(self, identifier: AdvisoryIdentifier) -> Result[AdvisoryRecord | None]:
+        self.asked.append(identifier)
+        return super().record(identifier)
+
+
+def test_a_kept_rustsec_record_publishes_its_functions_citing_the_kept_document(
+    engine: Engine,
+) -> None:
+    raw = (FIXTURES / "osv-RUSTSEC-2021-0003.json").read_bytes()
+    exposure = mining(
+        engine, Forge({}), recorded_osv("RUSTSEC-2021-0003"), kept={"RUSTSEC-2021-0003": raw}
+    )
+    found = resolved(exposure, "RUSTSEC-2021-0003")
+    [symbol] = found.symbols
+    assert (symbol.symbol, symbol.source, symbol.package) == (
+        "smallvec::SmallVec::insert_many",
+        "published",
+        "smallvec",
+    )
+    assert symbol.reference == f"osv-record:RUSTSEC-2021-0003@{sha256_hex(raw)}"
+
+
+def test_an_advisory_with_no_kept_document_is_a_named_gap_and_nothing_is_fetched(
+    engine: Engine,
+) -> None:
+    advisory = maven("GHSA-2232-cccc-cccc", references=(FIX,))
+    lookup = CountingLookup(advisory)
+    forge = Forge({"abc1234": LIB_PATCH}, LIB_FILES)
+    exposure = mining(engine, forge, advisory, lookup=lookup, kept={})
+    record = exposure.find_advisory(advisory.identifier)  # the advisory row, read once
+    assert record is not None and record.advisory_id is not None
+    lookup.asked.clear()
+    found = exposure.resolve_symbols(record.advisory_id, include_fix_commits=True)
+    assert (found.status, found.symbols, found.fix_commits) == ("degraded", (), ())
+    assert found.gaps == (unkept("GHSA-2232-cccc-cccc", "ghsa"),)
+    # no live record read, no document fetch, and no fix commit without a kept reference
+    assert (lookup.asked, exposure.osv_http.asked, forge.asked) == ([], [], [])  # type: ignore[attr-defined]
+
+
+# moved from test_exposure_advisories with the alias reads: each record now comes from its kept
+# document, so a symbol cites the document that published it
+
+
+def test_symbols_filled_from_an_alias_cite_that_aliass_kept_document(engine: Engine) -> None:
+    ids = ("CVE-2023-39325", "GO-2023-2102", "GHSA-4374-p667-p6c8")
+    kept = {i: (FIXTURES / f"osv-{i}.json").read_bytes() for i in ids}
+    exposure = mining(engine, Forge({}), *map(recorded_osv, ids), kept=kept)
+    found = resolved(exposure, "CVE-2023-39325")
+    assert found.symbols
+    go = f"osv-record:GO-2023-2102@{sha256_hex(kept['GO-2023-2102'])}"
+    assert {s.reference for s in found.symbols} == {go}
+
+
+def test_each_symbol_cites_the_alias_document_that_published_it(engine: Engine) -> None:
+    def alias(identifier: str, *symbols: str) -> AdvisoryRecord:
+        lib = AffectedPackage(ecosystem=Ecosystem.GO, name="example.com/lib", symbols=symbols)
+        return AdvisoryRecord(
+            identifier=AdvisoryIdentifier(identifier), affected=(lib,), source=f"osv/{identifier}"
+        )
+
+    ghsa, go = "GHSA-2233-cccc-cccc", "GO-2026-0002"
+    cve = AdvisoryRecord(
+        identifier=AdvisoryIdentifier("CVE-2026-0002"),
+        aliases=(AdvisoryIdentifier(ghsa), AdvisoryIdentifier(go)),
+        source="osv/CVE-2026-0002",
+    )
+    records = (cve, alias(ghsa, "lib.A", "lib.B"), alias(go, "lib.B", "lib.C"))
+    kept = {r.identifier: osv_document(r) for r in records}
+    found = resolved(mining(engine, Forge({}), *records, kept=kept), "CVE-2026-0002")
+    by_ghsa = f"ghsa:{ghsa}@{sha256_hex(kept[ghsa])}"
+    by_go = f"osv-record:{go}@{sha256_hex(kept[go])}"
+    assert {s.symbol: s.reference for s in found.symbols} == {
+        "lib.A": by_ghsa,
+        "lib.B": by_ghsa,
+        "lib.C": by_go,
+    }

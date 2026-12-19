@@ -147,8 +147,11 @@ from traust_core.v1.models.dependencies import (
     VexReading,
     VexStatement,
     VulnerableSymbol,
+    cve_names,
     evidence_rank,
+    ghsa_names,
     is_advisory_identifier,
+    osv_names,
     parse_advisory_identifier,
     repo_label,
     vendor_clears,
@@ -222,6 +225,7 @@ from traust_core.v1.providers.feeds import (
 )
 from traust_core.v1.providers.impact import STDLIB as GO_STDLIB
 from traust_core.v1.providers.impact import call_name, shown_note
+from traust_core.v1.providers.osv import parse_osv
 from traust_core.v1.providers.package_source import (
     cargo_requires,
     go_direct_requires,
@@ -265,6 +269,7 @@ _ADVISORY_DOCUMENT_SOURCES = {
     "rh-cve": "cve",
     "vex": "cve",
     "ghsa": "ghsa",
+    "osv-record": "osv",
 }
 _SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
     "cve-list": cve_list_scores,
@@ -285,7 +290,9 @@ _DOCUMENT_PREFIX = {
     "rh-cve": "rh-cve",
     "vex": "csaf",
     "ghsa": "osv",
+    "osv-record": "osv",
 }
+_SCORED = frozenset({*_SCORES_OF, *_VENDOR_SCORES_OF, *_CSAF_SCORES_OF})
 # a document that may state several records, read for the one asked for (a CSAF document)
 _MANY_RECORDS = frozenset({"csaf"})
 # a source whose 404 means the document was withdrawn, so the last one is never carried
@@ -985,35 +992,66 @@ class ExposureService:
     def resolve_symbols(
         self, advisory_id: UUID, include_fix_commits: bool = False
     ) -> SymbolResolution:
-        """The advisory's candidate vulnerable functions, each with its source: what its source
-        publishes (Go's OSV imports, RUSTSEC's functions), else what the fix commits on it and its
+        """The advisory's candidate vulnerable functions, each with its source: what its records
+        publish (Go's OSV imports, RUSTSEC's functions), else what the fix commits on it and its
         aliases change; `include_fix_commits` reads those commits even when it publishes some.
-        Inputs for analysis tiers and review; nothing here classifies."""
+        Records come from kept documents only (`ghsa`, `osv-record`; CVSS D35 Q1): a name with
+        none kept is a named gap, never fetched. Inputs for analysis tiers and review."""
         advisory = self.get_advisory(advisory_id)
-        record = self.find_advisory(AdvisoryIdentifier(advisory.identifier))
-        if record is None:
-            raise NotFoundError(f"advisory {advisory.identifier}: unknown to its source")
-        published = _published(record)
+        names = self._names_of([advisory_id]).get(advisory_id)
+        records, gaps = self._kept_records(names.identifiers if names else (advisory.identifier,))
+        published = _published_in(records)
         if published is None:
-            return self._mined(record)
+            return self._mined(records, gaps)
         if not include_fix_commits:
-            return published
-        mined = self._mined(record)
+            return published.model_copy(update={"gaps": tuple(gaps)})
+        mined = self._mined(records, gaps)
         symbols = tuple(dict.fromkeys((*published.symbols, *mined.symbols)))
         # the mined note explains an unresolved answer; published symbols resolve this one
         update = {"status": SymbolStatus.RESOLVED, "symbols": symbols, "note": None}
         return mined.model_copy(update=update)
 
-    def _mined(self, record: AdvisoryRecord) -> SymbolResolution:
-        assert self._advisories is not None
-        records, gaps = [record], []
-        for name in dict.fromkeys((*record.aliases, *record.upstream)):
-            try:
-                alias = self._advisories.record(name).data
-            except ServiceError as e:
-                gaps.append(f"alias {name}: record unreadable ({e}); the fix may be on it")
-                continue
-            records += [alias] if alias else []
+    def _kept_records(self, names: Iterable[str]) -> tuple[list[AdvisoryRecord], list[str]]:
+        """The OSV records kept for these names and every alias or upstream id they state, each
+        read from the source that keeps it; a name with no readable kept document is a gap."""
+        records: list[AdvisoryRecord] = []
+        gaps: list[str] = []
+        pending, seen = list(names), set()
+        while pending:
+            routed = (
+                ("ghsa", ghsa_names(pending)),
+                ("osv-record", (*cve_names(pending), *osv_names(pending))),
+            )
+            pending = []
+            for source, ids in routed:
+                for name in ids:
+                    if name.upper() in seen:
+                        continue
+                    seen.add(name.upper())
+                    record, gap = self._kept_record(source, name)
+                    if gap is not None:
+                        gaps.append(gap)
+                    if record is not None:
+                        records.append(record)
+                        pending += [*record.aliases, *record.upstream]
+        return records, gaps
+
+    def _kept_record(self, source: str, name: str) -> tuple[AdvisoryRecord | None, str | None]:
+        if source not in self._feed_sources.names():
+            return None, f"{name}: the {source} document source is not registered"
+        try:
+            stored = self.stored_document(source, name)
+        except (ValidationError, NotFoundError, IntegrityError) as e:
+            return None, f"{name}: its kept {source} document is unreadable ({_log_safe(str(e))})"
+        if stored is None:
+            return None, f"{name}: no {source} document kept (keep_documents first); never fetched"
+        try:
+            return parse_osv(stored.data, f"{source}:{stored.identifier}@{stored.digest}"), None
+        except ValidationError as e:
+            return None, f"{name}: its kept {source} document is not an OSV record ({e})"
+
+    def _mined(self, records: Sequence[AdvisoryRecord], unkept: Sequence[str]) -> SymbolResolution:
+        gaps = list(unkept)
         commits, pulls = fix_commits(url for r in records for url in r.references)
         if not commits:
             note = f"{len(pulls)} pull request reference(s), not followed" if pulls else None
@@ -1031,8 +1069,9 @@ class ExposureService:
                 gaps.append(f"{commit.url}: not a readable forge repository ({e})")
                 continue
             reads.append(reader.read(repo, commit))
-        package = record.affected[0] if len(record.affected) == 1 else None
-        owner = {"ecosystem": package.ecosystem, "package": package.name} if package else {}
+        packages = {(p.ecosystem, p.name) for r in records for p in r.affected}
+        only = next(iter(packages)) if len(packages) == 1 else None
+        owner = {"ecosystem": only[0], "package": only[1]} if only else {}
         symbols = tuple(dict.fromkeys(s.model_copy(update=owner) for r in reads for s in r.symbols))
         modules = tuple(dict.fromkeys(m for r in reads for m in r.module_changes))
         gaps += [g for r in reads for g in r.gaps]
@@ -1224,7 +1263,9 @@ class ExposureService:
             found = _published(scoped) or (
                 None
                 if package.ecosystem == Ecosystem.GO
-                else self._mined(record)
+                else self._mined(
+                    *self._kept_records((record.identifier, *record.aliases, *record.upstream))
+                )
                 if len(record.affected) == 1
                 else SymbolResolution(status=SymbolStatus.DEGRADED, note=SHARED_FIX)
             )
@@ -1994,18 +2035,17 @@ class ExposureService:
         self, run_order_id: UUID | None = None
     ) -> list[AdvisoryDocumentsRefresh]:
         """Keep the documents for every advisory a finding names, from each registered source:
-        CVE ids to the CVE List, NVD and the vendor sources, GHSA ids to `ghsa`. A failed source
+        CVE ids to the CVE List, NVD and the vendor sources, GHSA ids to `ghsa`, OSV's own ids
+        (RUSTSEC-, GO-, ...) to `osv-record`. A failed source
         keeps its last manifest and says why (`ok` false); when every source asked fails, it
         raises."""
         linked = self._names_of(self._findings.linked_advisory_ids())
         names = list(linked.values())
-        cves = sorted({c for n in names for c in n.cves})
-        ghsas = sorted({g for n in names for g in n.ghsas})
         outcomes = []
-        for source, kind in _ADVISORY_DOCUMENT_SOURCES.items():
+        for source in _ADVISORY_DOCUMENT_SOURCES:
             if source not in self._feed_sources.names():
                 continue  # not registered, or `access: disabled`
-            identifiers = cves if kind == "cve" else ghsas
+            identifiers = sorted({i for n in names for i in _names_for(source, n)})
             if not identifiers:
                 outcomes.append(AdvisoryDocumentsRefresh(source=source, requested=0))
                 continue
@@ -2084,7 +2124,12 @@ class ExposureService:
             return self._advisory_cvss.read(uow, advisory_ids)
 
     def _document_sources(self) -> list[str]:
-        return [s for s in _ADVISORY_DOCUMENT_SOURCES if s in self._feed_sources.names()]
+        """The registered sources the CVSS build scores (`osv-record` keeps records, no score)."""
+        return [
+            s
+            for s in _ADVISORY_DOCUMENT_SOURCES
+            if s in _SCORED and s in self._feed_sources.names()
+        ]
 
     def _record_advisory_cvss(
         self, linked: Mapping[UUID, AdvisoryNames], run_order_id: UUID | None
@@ -5461,6 +5506,28 @@ def _exposure_candidate(
     )
 
 
+def _published_in(records: Sequence[AdvisoryRecord]) -> SymbolResolution | None:
+    """What the kept records publish, each symbol once, citing the first record stating it."""
+    symbols: dict[tuple[str, Ecosystem, str], VulnerableSymbol] = {}
+    for record in records:
+        for package in record.affected:
+            for symbol in package.symbols:
+                symbols.setdefault(
+                    (symbol, package.ecosystem, package.name),
+                    VulnerableSymbol(
+                        symbol=symbol,
+                        source=SymbolSource.PUBLISHED,
+                        confidence=SymbolConfidence.HIGH,
+                        reference=record.source,
+                        ecosystem=package.ecosystem,
+                        package=package.name,
+                    ),
+                )
+    if not symbols:
+        return None
+    return SymbolResolution(status=SymbolStatus.RESOLVED, symbols=tuple(symbols.values()))
+
+
 def _published(record: AdvisoryRecord) -> SymbolResolution | None:
     symbols = tuple(
         VulnerableSymbol(
@@ -5756,8 +5823,9 @@ class AdvisoryCvssReader:
 
 
 def _names_for(source: str, advisory: AdvisoryNames) -> tuple[str, ...]:
-    """The advisory's names a document source is asked for: its CVEs, or its GHSAs."""
-    return advisory.cves if _ADVISORY_DOCUMENT_SOURCES[source] == "cve" else advisory.ghsas
+    """The advisory's names a document source is asked for: its CVEs, GHSAs or OSV ids."""
+    kind = _ADVISORY_DOCUMENT_SOURCES[source]
+    return {"cve": advisory.cves, "ghsa": advisory.ghsas, "osv": advisory.osv_ids}[kind]
 
 
 def _documents_feed(source: str) -> str:

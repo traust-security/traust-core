@@ -528,6 +528,28 @@ sources:
       url: https://github.com/github/advisory-database/blob/main/LICENSE.md
       verified: 2026-11-17
 
+  osv-record:
+    tier: live
+    summary: >-
+      One OSV record by its own id from OSV.dev (RUSTSEC-, GO-, PYSEC-, MAL-,
+      OSV-, CVE-), kept as a document: the published affected functions and
+      fix references advisory symbol candidates are read from. GHSA ids are
+      the `ghsa` source's.
+    url_template: https://api.osv.dev/v1/vulns/{ident}
+    ident: osv
+    probe:
+      ident: RUSTSEC-2021-0003
+    consumers:
+      - traust-core ExposureService.resolve_symbols (advisory symbol candidates)
+      - traust-core ExposureService.refresh_documents (per OSV id)
+    license:
+      id: pass-through
+      terms: >-
+        Each record keeps its home database's license (RustSec CC0-1.0; Go,
+        PyPA, OSSF malicious packages CC-BY-4.0); OSV.dev serves it unchanged.
+      url: https://osv.dev/
+      verified: 2026-12-19
+
   redhat-csaf:
     tier: live
     summary: >-

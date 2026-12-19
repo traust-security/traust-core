@@ -270,6 +270,8 @@ _IDENTS = {
     "rhsa": re.compile(r"RH[SBE]A-\d{4}[:_]\d{4,}", re.IGNORECASE),
     # GitHub's id alphabet, as OSV serves it (case-sensitive): GHSA-xxxx-xxxx-xxxx
     "ghsa": re.compile(r"GHSA(-[23456789cfghjmpqrvwx]{4}){3}"),
+    # OSV's own record ids core reads (GHSA ids are `ghsa`'s), as OSV spells them
+    "osv": re.compile(r"(?:CVE|MAL|PYSEC|GO|RUSTSEC|OSV)-[A-Za-z0-9][A-Za-z0-9-]{0,63}"),
     "repo": re.compile(r"[A-Za-z0-9.-]+/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+"),
 }
 _YEAR = re.compile(r"(?<!\d)(19|20)\d{2}(?!\d)")

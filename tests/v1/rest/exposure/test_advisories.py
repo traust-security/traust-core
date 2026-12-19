@@ -14,6 +14,8 @@ from traust_core.v1.context import Context
 from traust_core.v1.errors import ServiceError
 from traust_core.v1.models.dependencies import AdvisoryIdentifier, AdvisoryRecord
 from traust_core.v1.providers.base import Acquisition, Result
+from traust_core.v1.providers.clock import FixedClock
+from traust_core.v1.providers.feeds import FeedSource
 from traust_core.v1.providers.osv import parse_osv
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 
@@ -144,11 +146,47 @@ class ForgeReplay:
         return self.answers[endpoint]
 
 
+class KeptHttp:
+    """Serves the kept-document fetches of one test: OSV records by id, else a 404."""
+
+    def __init__(self, documents: dict[str, bytes]) -> None:
+        self.documents = documents
+
+    def get(self, url: str, headers: object = None, **_: object) -> bytes:
+        identifier = url.rsplit("/", 1)[-1]
+        if identifier not in self.documents:
+            raise ServiceError("HTTP 404", status=404)
+        return self.documents[identifier]
+
+
+def keep(context: Context, documents: dict[str, bytes]) -> None:
+    """Register the `ghsa` and `osv-record` sources and keep these records, as the daily
+    document refresh does: the symbols read finds them kept, never fetching."""
+    http, template = KeptHttp(documents), "https://osv.test/v1/vulns/{ident}"
+    for name, ident in (("ghsa", "ghsa"), ("osv-record", "osv")):
+        source = FeedSource(
+            name, template, template=template, ident=ident, post=False, probe=None,
+            http=http, probe_http=http,  # type: ignore[arg-type]
+            clock=FixedClock(AT),
+        )  # fmt: skip
+        context.feed_sources.register(name, lambda source=source: source)
+    ghsas = [i for i in documents if i.startswith("GHSA-")]
+    others = [i for i in documents if i not in ghsas]
+    for name, ids in (("ghsa", ghsas), ("osv-record", others)):
+        if ids:
+            context.services().exposure.refresh_documents(name, ids)
+
+
+def fixture(identifier: str) -> bytes:
+    return (Path(__file__).parents[3] / f"fixtures/dependencies/osv-{identifier}.json").read_bytes()
+
+
 def test_an_advisorys_symbols_read_its_fix_commit_through_the_forge(
     context: Context, client: TestClient
 ) -> None:
     context.advisories = Lookup(osv("GHSA-j8r2-6x86-q33q"))  # type: ignore[assignment]
     context.forge_api = ForgeReplay("requests-CVE-2023-32681")  # type: ignore[assignment]
+    keep(context, {"GHSA-j8r2-6x86-q33q": fixture("GHSA-j8r2-6x86-q33q")})
     record = context.services().exposure.find_advisory(AdvisoryIdentifier("GHSA-j8r2-6x86-q33q"))
     assert record is not None and record.advisory_id is not None
     url = f"/v1/advisories/{record.advisory_id}/symbols"
@@ -166,6 +204,7 @@ def test_an_advisorys_published_symbols_unknown_id_and_no_token(
     context: Context, client: TestClient
 ) -> None:
     context.advisories = Lookup(osv("RUSTSEC-2021-0003"))  # type: ignore[assignment]
+    keep(context, {"RUSTSEC-2021-0003": fixture("RUSTSEC-2021-0003")})
     record = context.services().exposure.find_advisory(AdvisoryIdentifier("RUSTSEC-2021-0003"))
     assert record is not None and record.advisory_id is not None
     url = f"/v1/advisories/{record.advisory_id}/symbols"
@@ -189,6 +228,9 @@ def test_including_fix_commits_reads_them_beside_the_published_symbols(
     record = rustsec.model_copy(update={"references": (*rustsec.references, fix)})
     context.advisories = Lookup(record)  # type: ignore[assignment]
     context.forge_api = forge  # type: ignore[assignment]
+    kept = json.loads(fixture("RUSTSEC-2021-0003"))
+    kept["references"].append({"type": "FIX", "url": fix})
+    keep(context, {"RUSTSEC-2021-0003": json.dumps(kept).encode()})
     found = context.services().exposure.find_advisory(AdvisoryIdentifier("RUSTSEC-2021-0003"))
     assert found is not None and found.advisory_id is not None
     url, auth = f"/v1/advisories/{found.advisory_id}/symbols", bearer(context)
