@@ -634,9 +634,7 @@ class FindingDecisions:
                 anyones = True
                 continue
             try:
-                rows = self._intake.row_candidates(
-                    assessment, doc, artifact_id=artifact.id, advisories=self._advisories
-                )
+                rows = self._intake.row_candidates(assessment, doc, advisories=self._advisories)
             except UnboundRowError as error:
                 self._degraded(assessment, artifact, error, "can't be bound to its findings")
                 anyones = True
@@ -1582,7 +1580,7 @@ class FindingDecisions:
             # since keeps it there: no comparison with the finding's identity today
             triaged = report.kind == "triage" and source.kind == TRIAGE
             if report.kind == "security-audit":
-                row_bound = self._audit_row_findings(source, document, artifact.id)
+                row_bound = self._audit_row_findings(source, document)
             elif triaged:
                 row_bound = {
                     label: finding.id
@@ -1598,9 +1596,10 @@ class FindingDecisions:
                 if binding_finding.source_id not in by_label:
                     raise ValidationError("validation finding label is absent from source artifact")
                 reported = by_label[binding_finding.source_id]
+                # a row Core binds needs no stamp check: a move since leaves its stamp the `from`
                 if (
-                    report.kind != "threat-model"
-                    and not triaged
+                    row_bound is None
+                    and report.kind != "threat-model"
                     and (
                         (
                             reported.fingerprint is not None
@@ -1622,14 +1621,12 @@ class FindingDecisions:
         return sources, findings
 
     def _audit_row_findings(
-        self, source: Assessment, document: ReportArtifact, artifact_id: UUID
+        self, source: Assessment, document: ReportArtifact
     ) -> dict[str, UUID | None]:
         """Each audit row's finding as core's intake binds it: a report need state no stamp."""
         if self._intake is None:
             raise ConfigError("validating an audit source needs finding intake (Context wires it)")
-        rows = self._intake.row_findings(
-            source, document, artifact_id=artifact_id, advisories=self._advisories
-        )
+        rows = self._intake.row_findings(source, document, advisories=self._advisories)
         return {row.id: finding_id for row, finding_id in zip(document.findings, rows, strict=True)}
 
     def _validation_assessment(

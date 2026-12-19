@@ -5185,34 +5185,65 @@ class StoredAdvisories:
         newest = self.newest_link()
         return None if newest is None else newest[1]
 
-    def canonical(self, identifier: str) -> Advisory | None:
-        """The canonical advisory a stored identifier or alias names."""
+    def kept(self, identifier: str, module: str) -> KeptAdvisory | None:
+        """What the store keeps under `identifier` for `module`, to read as of a time (D31); None
+        when it keeps no advisory of that name."""
         with self._uow as uow:
-            found = uow.advisories.find_by_identifier(identifier)
-            if found is None or found.alias_of_id is None:
-                return found
-            return uow.advisories.get(found.alias_of_id)
-
-    def ecosystem_of(self, advisory_id: UUID, module: str) -> str | None:
-        """The one ecosystem in which the stored advisory names `module`; None when it names
-        the module in none or in more than one, so an ecosystem is never guessed."""
-        ecosystems = self.ecosystems_of(advisory_id, module)
-        return next(iter(ecosystems)) if len(ecosystems) == 1 else None
-
-    def ecosystems_of(self, advisory_id: UUID, module: str) -> frozenset[str]:
-        """Every ecosystem in which the stored advisory names `module`."""
-        with self._uow as uow:
-            packages = (
-                uow.packages.get(link.package_id)
-                for link in uow.advisory_packages.list_for_advisory(advisory_id)
+            named = uow.advisories.find_by_identifier(identifier)
+            if named is None:
+                return None
+            canonical = (
+                named if named.alias_of_id is None else uow.advisories.get(named.alias_of_id)
             )
-            ecosystems = {
-                p.ecosystem
-                for p in packages
-                if p is not None
-                and stored_name(p.ecosystem, p.name) == stored_name(p.ecosystem, module)
-            }
-        return frozenset(ecosystems)
+            assert named.created_at is not None and canonical.id is not None
+            return KeptAdvisory(named.created_at, canonical, self._links(uow, canonical.id, module))
+
+    @staticmethod
+    def _links(
+        uow: TraustUnitOfWork, advisory_id: UUID, module: str
+    ) -> tuple[tuple[str, datetime], ...]:
+        """(ecosystem, when the link was kept) for each package of the advisory named `module`."""
+        links = uow.advisory_packages.list_for_advisory(advisory_id)
+        packages = {p.id: p for p in uow.packages.list_by_ids({k.package_id for k in links})}
+        found = []
+        for link in links:
+            package = packages[link.package_id]
+            if stored_name(package.ecosystem, package.name) == stored_name(
+                package.ecosystem, module
+            ):
+                assert link.created_at is not None
+                found.append((package.ecosystem, link.created_at))
+        return tuple(found)
+
+
+@dataclass(frozen=True, slots=True)
+class KeptAdvisory:
+    """An advisory as the store keeps it under one name, for one module: when that name was
+    kept, its canonical advisory, and when each link naming the module was kept. Advisories
+    and their links are append-only (contracts 0012), so what it held at a time is exact."""
+
+    named_at: datetime
+    canonical: Advisory
+    links: tuple[tuple[str, datetime], ...]
+
+    @property
+    def ecosystem(self) -> str | None:
+        """The one ecosystem its links name the module in; None for none or several, so an
+        ecosystem is never guessed."""
+        return _one_ecosystem(e for e, _ in self.links)
+
+    # strictly before `at`: every link a recording read is dated before its audit, and every
+    # link written since after it (the recording lock's clock invariant)
+    def canonical_as_of(self, at: datetime) -> Advisory | None:
+        return self.canonical if self.named_at < at else None
+
+    def ecosystem_as_of(self, at: datetime) -> str | None:
+        return _one_ecosystem(e for e, kept in self.links if kept < at)
+
+
+def _one_ecosystem(ecosystems: Iterable[str]) -> str | None:
+    found = set(ecosystems)
+    return found.pop() if len(found) == 1 else None
 
 
 @dataclass(frozen=True)

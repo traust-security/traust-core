@@ -34,6 +34,7 @@ from traust_core.v1.models.artifacts import (
     ReportArtifact,
     RepoStateArtifact,
     ThreatModelArtifact,
+    VulnFindingsArtifact,
 )
 from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
@@ -850,7 +851,9 @@ class AssessmentService:
         With `hold_moves`, a candidate that reports a recorded finding under another identity
         waits for its rebaseline review (`FindingService.hold_moves`) instead of being admitted.
         Under the recording lock, shared: no feed writes a link and no settlement moves a finding
-        while it records, and every link it reads is dated before its audit (`hold_links`)."""
+        while it records, and every link it reads is dated before its audit (`hold_links`). A
+        replay of a report or a vuln scan is told apart before any feed is read: its rows bound
+        as recorded (`_replayed`), with nothing admitted or held again."""
         if self._intake is None:
             raise ConfigError(f"recording {assessment.kind} findings needs finding intake")
         if hold_moves and self._findings is None:
@@ -862,6 +865,9 @@ class AssessmentService:
         with self._uow.write(RecordingLock.SHARED) as uow:
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
             replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
+            if replayed is not None and isinstance(doc, ReportArtifact | VulnFindingsArtifact):
+                recorded, report = replayed
+                return recorded, report, self._replayed(recorded, doc)
             # a replay writes no audit, so it waits for no link
             newest_link = None if replayed else hold_links(doc, self._advisories)
             candidates = with_exposures(doc, candidates, self._advisories)
@@ -886,6 +892,21 @@ class AssessmentService:
             taken = self._intake.accept(recorded.id, candidates)
             uow.commit()
         return recorded, report, taken
+
+    def _replayed(
+        self, recorded: Assessment, doc: ReportArtifact | VulnFindingsArtifact
+    ) -> IntakeResult:
+        """What a replayed report or vuln scan admitted, read and never written: its rows bound
+        as recorded (`FindingIntake.row_findings`)."""
+        assert self._intake is not None
+        rows = self._intake.row_findings(recorded, doc, advisories=self._advisories)
+        return IntakeResult(
+            findings={
+                Label(entry.id): finding_id
+                for entry, finding_id in zip(doc.findings, rows, strict=True)
+                if finding_id is not None
+            }
+        )
 
     def _refuse_unchallengeable(self, doc: AssessmentArtifact, assessment: Assessment) -> None:
         """`_record_fuzz`'s challengeability refusal, before a new run's bytes are staged, so a

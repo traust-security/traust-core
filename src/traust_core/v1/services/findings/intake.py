@@ -58,7 +58,7 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import exposures, state_history
 from traust_core.v1.services.findings.claims import approved_claims_for, retained_claim_artifact
-from traust_core.v1.services.findings.exposures import recorded_identities, wait_past_moves
+from traust_core.v1.services.findings.exposures import wait_past_moves
 from traust_core.v1.services.findings.identity import (
     EXPOSURE_ALGO,
     IdentityPolicy,
@@ -358,7 +358,6 @@ class FindingIntake:
         assessment: Assessment,
         doc: ReportArtifact,
         *,
-        artifact_id: UUID | None = None,
         strict: bool = False,
         advisories: StoredAdvisories | None = None,
     ) -> AssessmentIntakeBindings:
@@ -367,9 +366,7 @@ class FindingIntake:
         out; a view read just carries no prose for it. `strict` (the doors) refuses an
         admitted finding no row covers. Coverage counts every row, not the label map: a
         report may repeat a label across rows naming different findings."""
-        rows = self.row_findings(
-            assessment, doc, artifact_id=artifact_id, strict=strict, advisories=advisories
-        )
+        rows = self.row_findings(assessment, doc, strict=strict, advisories=advisories)
         bound = {
             Label(row.id): finding_id
             for row, finding_id in zip(doc.findings, rows, strict=True)
@@ -382,7 +379,6 @@ class FindingIntake:
         assessment: Assessment,
         doc: ReportArtifact | VulnFindingsArtifact,
         *,
-        artifact_id: UUID | None = None,
         strict: bool = False,
         advisories: StoredAdvisories | None = None,
     ) -> list[UUID | None]:
@@ -392,9 +388,7 @@ class FindingIntake:
         finding no row covers."""
         rows = [
             next(iter(bound)) if len(bound) == 1 else None
-            for bound in self.row_candidates(
-                assessment, doc, artifact_id=artifact_id, advisories=advisories
-            )
+            for bound in self.row_candidates(assessment, doc, advisories=advisories)
         ]
         if strict and {f for f in rows if f is not None} != set(self._admitted(assessment)):
             raise IntegrityError(
@@ -407,25 +401,22 @@ class FindingIntake:
         assessment: Assessment,
         doc: ReportArtifact | VulnFindingsArtifact,
         *,
-        artifact_id: UUID | None = None,
         advisories: StoredAdvisories | None = None,
     ) -> list[frozenset[UUID]]:
         """Each report or scan row's admitted findings, in row order: empty for a row that
-        identifies none, one for a bound row. Each identity a row is tried by (with
-        `advisories`, each one recording may have given it: `recorded_identities`), under every
-        URL the repository has had, is looked up exactly among the identities the findings this
-        assessment admitted held when it was admitted (`identities_at`: a recorded move's
-        `from` for a report admitted before it) and retained claims'. Two findings mean two
-        identities bind two (an alias stored later names another row's exposure): which one
-        recording bound can't be told. A distro row naming none falls back to its key with no
-        distribution (`_variants`), as a report admitted before distributions were keyed names
-        its finding. An identity the current rules can't compute is no candidate (recording
-        couldn't have used it either); a row with none raises `UnboundRowError`. Identities
-        are read once for the whole document, not per row."""
-        # NEED(report-row-binding): rows intake recorded for `artifact_id` (contracts#215's
-        # `report_row_binding`, traust-core#592) bind first, a held row to none; only a
-        # document recorded before them is rebuilt below (D31).
-        assert assessment.id is not None
+        identifies none, one for a bound row. Computed from the stored document, never from
+        today's feed (D31): a row's child is the exposure its stated dependency was filed
+        under, read as the store held it at the audit (`with_exposures(as_of=...)`); its base,
+        its own path identity. The child, else the base: the first that names an admitted
+        finding binds. Each, under every URL the repository has had, is looked up exactly
+        among the identities the findings this assessment admitted held when it was admitted
+        (`identities_at`: a recorded move's `from` for a report admitted before it) and
+        retained claims'. A distro row naming none falls back to its key with no distribution
+        (`_variants`), as a report admitted before distributions were keyed names its finding.
+        An identity the current rules can't compute is no candidate (recording couldn't have
+        used it either); a row with none raises `UnboundRowError`. Identities are read once
+        for the whole document, not per row."""
+        assert assessment.id is not None and assessment.created_at is not None
         admitted_at = self._admitted_at(assessment)
         admitted = set(admitted_at)
         with self._uow as uow:
@@ -440,37 +431,48 @@ class FindingIntake:
             )
             prior = self._inventory.prior_urls(repository_id)
             urls = (repository.url, *prior)
-            named: list[tuple[frozenset[UUID], frozenset[UUID]]] = []
-            stated = (
+
+            def admitted_by(candidate: FindingCandidate) -> tuple[frozenset[UUID], set[UUID]]:
+                """The findings the identity names (claims included), and those its legacy
+                key (no distribution, no fork marker) names."""
+                checked = self._validate(candidate)
+                key = self._fingerprint(repository, checked, "intake binding", prior=prior)
+                variants = [self._variants(url, checked) for url in urls]
+                own = {(k.algo, k.value) for k in (key, *(v[0] for v in variants))}
+                claimed = {identities[k].id for k in own if k in identities} & admitted
+                found = frozenset({f for k in own for f in held.get(k, ())} | claimed)
+                older = {(k.algo, k.value) for v in variants for k in v[1:]}
+                return found, {f for k in older for f in held.get(k, ())}
+
+            reported = (
                 FindingCandidate.of_report(doc.findings, repository_id)
                 if isinstance(doc, ReportArtifact)
                 else FindingCandidate.of_scan(doc.findings, repository_id)
             )
-            for tried_identities in recorded_identities(doc, stated, advisories):
-                own: set[tuple[str, str]] = set()
-                older: set[tuple[str, str]] = set()
+            filed = exposures.with_exposures(doc, reported, advisories, as_of=assessment.created_at)
+            named: list[tuple[frozenset[UUID], frozenset[UUID]]] = []
+            for base, child in zip(reported, filed, strict=True):
+                found: frozenset[UUID] | None = None
+                legacy: set[UUID] = set()
                 refused = None
-                for tried in tried_identities:
+                for tried in (child, base) if child is not base else (base,):
                     try:
-                        checked = self._validate(tried)
-                        key = self._fingerprint(repository, checked, "intake binding", prior=prior)
-                        variants = [self._variants(url, checked) for url in urls]
+                        bound, older = admitted_by(tried)
                     except ValidationError as error:
                         refused = error
                         continue
-                    own |= {(k.algo, k.value) for k in (key, *(v[0] for v in variants))}
-                    older |= {(k.algo, k.value) for v in variants for k in v[1:]}
-                if not own:
+                    found, legacy = bound, legacy | older
+                    if bound:
+                        break
+                if found is None:
                     raise UnboundRowError(
                         f"assessment {assessment.id}: row {len(named)} has no identity"
                     ) from refused
-                claimed = {identities[k].id for k in own if k in identities} & admitted
-                found = frozenset({f for k in own for f in held.get(k, ())} | claimed)
-                named.append((found, frozenset({f for k in older for f in held.get(k, ())})))
+                named.append((found, frozenset(legacy)))
         # A row its own identity names none for falls back to its key as a Core before package
         # identity keyed it (no distribution, no fork marker): only onto a finding no row names
         # by its own, so a row held for review never binds a sibling admitted beside it. Two
-        # findings there bind none, until D31's exact read (PR-C).
+        # findings there bind none.
         own_findings = {f for found, _ in named for f in found}
         return [found or legacy - own_findings for found, legacy in named]
 

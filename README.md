@@ -527,9 +527,9 @@ again (no backfill). Recording checks the purl; reading a recorded report back n
 - **Older reports.** A row its own identity names no finding for falls back to its key as a
   Core before package identity keyed it (no distribution, no fork marker), only onto a finding
   no row of the report names by its own identity: a row held for review beside its sibling
-  then binds nothing. Two findings there bind none, as on any read naming two; D31's exact
-  read replaces this. The doors (`intake_bindings`, a finding's page row) read rows through the
-  stored advisories, as recording filed them.
+  then binds nothing. Two findings there bind none, as on any read naming two. The doors
+  (`intake_bindings`, a finding's page row) read rows through the stored advisories as the
+  store held them at the audit (D31's row read, below).
 - **The rebaseline ladder** never proposes a fork as an import's move, nor one distribution's
   package as another's, nor a distribution's package as a row stating none (a finding with no
   distribution may take one). A held move names its exact row (`move_key`: label and
@@ -1220,8 +1220,8 @@ admitted. An occurrence that no report row identifies is an integrity error.
 `from_fingerprint`, `to_fingerprint_algo`, `to_fingerprint` and `move_assessment_id`, the held
 audit the step is settled from), beside the person's decision and proved in the ledger in the
 move's transaction; its `statement_key` covers the five and its time. A move's audit is an
-assessment of the finding's own repository; another repository's is refused. Each identity a
-row is tried by, under every URL the repository has had, is looked up exactly among the
+assessment of the finding's own repository; another repository's is refused. A row's child,
+then its base (below), under every URL the repository has had, is looked up exactly among the
 identities the findings its assessment admitted held when it was admitted, and retained
 claims'. A move applies to its own audit's report and to a report that admitted the finding
 after the move's decision, its settlement (the occurrence's time); any other report reads the
@@ -1240,7 +1240,7 @@ the bound is refused at once, to retry. A replay admits nothing new and never wa
 finding's move never holds a recording. A recording whose finding would be dated at or before a
 move settled for it, a move dated before a report that already admitted its finding, and a step
 dated before the finding's earlier move, are refused, to retry. A row two admitted findings name
-still binds none: which one recording bound is computed from stored rows later (D31).
+still binds none.
 
 **The recording lock (PR-C's C1).** Report intake's recordings, settlements and feed link writes
 take one transaction lock (`RecordingLock`, `SqlUnitOfWork.write(lock=...)`) as the first statement
@@ -1261,6 +1261,24 @@ recording read is dated before its audit, and every link written since after it.
 writes no audit and waits for no link. Neither link table is ordered by time, so a recording
 that reads links scans each once. Two recordings of one document schema still queue on that
 schema's artifact stream lock (`lock_imported`) from publication to commit.
+
+**A row's finding (D31, PR-C's C2).** Which finding a recorded report or vuln-scan row names is
+computed from the stored document, never from today's feed (`FindingIntake.row_candidates`, the
+one reader: the intake doors, a finding's page row, triage's stated evidence, validation and a
+replay all call it). A row's child is the exposure its stated dependency was filed under, read
+as the store held it at the audit (`with_exposures(as_of=...)`, `StoredAdvisories.kept`): the
+advisory name and each package link dated strictly before the audit's `created_at`. Advisories
+and links are append-only (contracts `0012`), and the recording lock's clock invariant dates
+every link a recording read before its audit and every later one after it, so that read is the
+recording's own. Its base is its own path identity, plus the older-report key above. The child,
+else the base: the first that names an admitted finding binds, so a row filed as its exposure
+never also names the path finding a sibling at its path and weakness was filed as. An exact
+retry of a report or vuln scan is told apart before any feed is read and returns its rows as
+bound, admitting and holding nothing again. Validation binds a security-audit row through this
+read alone; a stated stamp was checked at recording, and a settled move since leaves it the
+finding's `from`. Audits recorded before this read get no fallback. Until held rows are derived
+(C3), a row held for its rebaseline review whose sibling sits at its path and weakness can bind
+that sibling through its base, as before.
 
 For triage assessments, `AssessmentService` delegates to
 `FindingDecisions.intake_bindings`. That owner verifies the original triage artifact

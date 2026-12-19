@@ -1434,3 +1434,97 @@ def test_a_confirmed_move_never_files_another_module_stating_no_ecosystem_onto_t
         admitted = {o.finding_id for o in uow.occurrences.list_for_assessment(again.id)}
     assert (kept.fingerprint, kept.package_id) == (old.fingerprint, old.package_id)
     assert len(admitted) == 1 and old.id not in admitted
+
+
+def test_a_row_still_binds_once_a_feed_makes_its_advisory_ambiguous(
+    context: Any, ref: UUID
+) -> None:
+    """Filed when the advisory named the module in npm alone; a later feed adds PyPI, so the
+    row (no ecosystem, no purl) no longer resolves today. Read as the store held it at its
+    audit, it binds its finding, and the strict door (a retry's) still covers the finding."""
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"))
+    entry = _widget("W-1", "package.json")
+    entry["dependency"].pop("ecosystem")
+    code = AssessmentKind.SECURE_CODE_CANONICAL
+    assessment = record(context, report(entry, kind=code), ref, code)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        (occurrence,) = uow.occurrences.list_for_assessment(assessment.id)
+    _link_packages(context, advisory_id, ("pypi", "example-widget"))
+    assert _row_ids(context, assessment) == [occurrence.finding_id]
+    bound = context.services().assessment.intake_bindings(assessment.id).findings
+    assert bound == {"W-1": occurrence.finding_id}
+
+
+def test_a_path_row_never_binds_the_exposure_another_row_was_filed_under(
+    context: Any, ref: UUID
+) -> None:
+    """Row P was filed under its path (no ecosystem, nothing linked yet) and row E under the
+    advisory's npm exposure. A later link would resolve P to E's exposure: P still binds its
+    own finding."""
+    _store_advisory(context, ADVISORY)
+    path_row = _widget("P-1", "tools/package.json")
+    path_row["dependency"].pop("ecosystem")
+    exposure_row = _widget("E-1", "package.json")
+    assessment = record(context, report(path_row, exposure_row), ref, AssessmentKind.CONTAINER)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(assessment.id)
+        }
+        advisory = uow.advisories.find_by_identifier(ADVISORY)
+    assert advisory is not None and advisory.id is not None
+    assert set(found) == {"v3", "exposure-v1"}
+    _link_packages(context, advisory.id, ("npm", "example-widget"))
+    assert _row_ids(context, assessment) == [found["v3"], found["exposure-v1"]]
+
+
+def test_rows_sharing_a_path_bind_the_path_finding_and_the_exposure_each(
+    context: Any, ref: UUID
+) -> None:
+    """At one manifest path and CWE, a row naming an advisory core doesn't keep is filed by its
+    path and a row naming a stored one as its exposure: each binds its own finding, and the
+    strict door (a retry's) covers both."""
+    _store_advisory(context, ADVISORY)
+    unknown = _widget("U-1", "package.json")
+    unknown["dependency"]["advisory"] = "CVE-2099-0999"
+    known = _widget("K-1", "package.json")
+    code = AssessmentKind.SECURE_CODE_CANONICAL
+    assessment = record(context, report(unknown, known, kind=code), ref, code)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        found = {
+            uow.findings.get(o.finding_id).fingerprint_algo: o.finding_id
+            for o in uow.occurrences.list_for_assessment(assessment.id)
+        }
+    assert set(found) == {"v3", "exposure-v1"}
+    assert _row_ids(context, assessment) == [found["v3"], found["exposure-v1"]]
+    bound = context.services().assessment.intake_bindings(assessment.id).findings
+    assert bound == {"U-1": found["v3"], "K-1": found["exposure-v1"]}
+
+
+def test_many_rows_of_one_advisory_ask_the_store_once_per_module(context: Any) -> None:
+    """Identifying a report's dependency rows reads the advisory store once per advisory and
+    module however many rows name it, whether or not they state an ecosystem."""
+    from traust_core.v1.models.findings import FindingCandidate
+    from traust_core.v1.services import exposure
+    from traust_core.v1.services.findings.exposures import with_exposures
+
+    advisory_id = _store_advisory(context, ADVISORY)
+    _link_packages(context, advisory_id, ("npm", "example-widget"), ("npm", "example-gadget"))
+    rows = [_widget(f"S-{n}", f"app-{n}/package.json") for n in range(20)]
+    for n in range(20):
+        row = _widget(f"U-{n}", f"svc-{n}/package.json")
+        row["dependency"].pop("ecosystem")
+        rows.append(row)
+    doc = report(*rows)
+    asked: list[tuple[str, str]] = []
+
+    class Counted(exposure.StoredAdvisories):
+        def kept(self, identifier: str, module: str) -> Any:
+            asked.append((identifier, module))
+            return super().kept(identifier, module)  # type: ignore[misc]
+
+    candidates = FindingCandidate.of_report(doc.findings, uuid4())
+    found = with_exposures(doc, candidates, Counted(SqlTraustUnitOfWork(context.database)))
+    assert all(c.exposure is not None for c in found)
+    assert asked == [(ADVISORY, "example-widget")]
