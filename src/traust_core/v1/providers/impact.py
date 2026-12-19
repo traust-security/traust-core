@@ -995,6 +995,19 @@ _IMPORTS: dict[Ecosystem, tuple[tuple[str, ...], Any]] = {
 _SYMBOLS_ONLY: dict[Ecosystem, tuple[str, ...]] = {Ecosystem.NUGET: (".cs", ".fs", ".vb")}
 
 
+UNSEARCHED = "source-scan: not searched, no call syntax"
+_CALLABLE = re.compile(r"[A-Za-z_$][\w$]*[?!]?")
+
+
+def call_name(symbol: str) -> str | None:
+    """The name a call to `symbol` is written with: its last segment, a Java constructor's simple
+    class name (`new Foo(`); None for what has no call syntax (`<clinit>`, Ruby `[]`, `==`)."""
+    if symbol.endswith("#<init>"):
+        symbol = symbol.removesuffix("#<init>").replace("$", ".")
+    name = re.split(r"[.:#]+", symbol)[-1]
+    return name if _CALLABLE.fullmatch(name) else None
+
+
 class SourceScanAnalyzer:
     """Imports (or C includes) of the package, and calls to the advisory's symbols, in source:
     stronger than a pin, weaker than reachability."""
@@ -1027,8 +1040,9 @@ class SourceScanAnalyzer:
         else:
             suffixes, imports = _SYMBOLS_ONLY[ecosystem], None
         usage = None
-        looked_for = symbols or query.symbols
-        if names := sorted({re.split(r"[.:#]+", s)[-1] for s in looked_for if s}):
+        looked_for = [s for s in symbols or query.symbols if s]
+        uncallable = [s for s in looked_for if call_name(s) is None]
+        if names := sorted({n for s in looked_for if (n := call_name(s))}):
             called = re.compile(r"\b(" + "|".join(map(re.escape, names)) + r")\s*\(")
             usage = (
                 ImpactSymbolUsageScan.SYMBOLS_USED
@@ -1042,11 +1056,12 @@ class SourceScanAnalyzer:
             imports == ImpactSourceImportScan.IMPORTS_FOUND
             or usage == ImpactSymbolUsageScan.SYMBOLS_USED
         )
+        unsearched = f"{UNSEARCHED}: {', '.join(uncallable)}" if uncallable else None
         return StepResult(
             evidence=evidence,
             level=evidence.observed_level(),
             decided=decided,
-            note=evidence.notes,
+            note="; ".join(n for n in (evidence.notes, unsearched) if n) or None,
         )
 
 

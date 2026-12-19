@@ -221,7 +221,7 @@ from traust_core.v1.providers.feeds import (
     validate_payload,
 )
 from traust_core.v1.providers.impact import STDLIB as GO_STDLIB
-from traust_core.v1.providers.impact import shown_note
+from traust_core.v1.providers.impact import call_name, shown_note
 from traust_core.v1.providers.package_source import (
     cargo_requires,
     go_direct_requires,
@@ -361,6 +361,7 @@ _INVESTIGATE_ASSET_NAMES = frozenset(a for work in _INVESTIGATE_ASSETS.values() 
 REACHED_THROUGH = "reached through a base image or an internal library; not listed itself"
 SURFACE = "{} surface: manifest-level, no reachability"
 UNRESOLVED = "not in the SBOM, but these manifests could not be resolved: {}"
+UNSEARCHABLE = "no candidate the source scan can search; the advisory's symbols read lists them"
 SHARED_FIX = "fix commits not mined: the advisory names several packages they can't tell apart"
 UNKNOWN_COVERAGE = "not in the SBOM, whose coverage is unknown for this ecosystem"
 _UNORDERABLE = "a held version can't be ordered against the advisory's spans"
@@ -1233,12 +1234,7 @@ class ExposureService:
                 advisory=scoped,
                 package=package,
                 version=Version(installed[0].version) if installed else None,
-                # a brace-fallback guess (low) is offered for review, never searched for
-                symbols=tuple(
-                    s.symbol
-                    for s in (symbols.symbols if symbols else ())
-                    if s.confidence is not SymbolConfidence.LOW
-                ),
+                symbols=tuple(s.symbol for s in _offered(symbols)),
             )
             evidence, ran = self._analyze(query, checkout, evidence, sha)
             tiers += ran
@@ -1252,7 +1248,7 @@ class ExposureService:
             evidence=evidence,
             products=tuple(p.slug for p in portfolio.list_products_shipping(repository_ref_id)),
             tiers=tuple(tiers),
-            symbols=symbols,
+            symbols=_searched(symbols),
         )
 
     def _analyze(
@@ -5479,6 +5475,27 @@ def _published(record: AdvisoryRecord) -> SymbolResolution | None:
         for symbol in package.symbols
     )
     return SymbolResolution(status=SymbolStatus.RESOLVED, symbols=symbols) if symbols else None
+
+
+def _offered(found: SymbolResolution | None) -> tuple[VulnerableSymbol, ...]:
+    """What the source scan is given: every candidate but a brace-fallback guess (low)."""
+    symbols = found.symbols if found else ()
+    return tuple(s for s in symbols if s.confidence is not SymbolConfidence.LOW)
+
+
+def _searched(found: SymbolResolution | None) -> SymbolResolution | None:
+    """The symbols an impact record states: those the source scan searched. Guesses and names
+    with no call syntax stay on the advisory's /symbols read."""
+    if found is None:
+        return None
+    kept = tuple(s for s in _offered(found) if call_name(s.symbol) is not None)
+    if kept == found.symbols:
+        return found
+    if kept:
+        return found.model_copy(update={"symbols": kept})
+    return found.model_copy(
+        update={"status": SymbolStatus.DEGRADED, "symbols": (), "note": UNSEARCHABLE}
+    )
 
 
 def _with_judged(found: SymbolResolution | None, judged: Sequence[str]) -> SymbolResolution | None:

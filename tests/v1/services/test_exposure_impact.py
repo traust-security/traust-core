@@ -58,7 +58,7 @@ from traust_core.v1.providers.base import Acquisition, ProviderRegistry, Readine
 from traust_core.v1.providers.changed_functions import ChangedFunctions
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider
-from traust_core.v1.providers.impact import GovulncheckAnalyzer, SourceScanAnalyzer
+from traust_core.v1.providers.impact import UNSEARCHED, GovulncheckAnalyzer, SourceScanAnalyzer
 from traust_core.v1.providers.osv import parse_osv
 from traust_core.v1.providers.process import ProcessResult
 from traust_core.v1.providers.sources import Commit, CommitFile, SourceError
@@ -1723,8 +1723,64 @@ def test_a_low_confidence_fallback_name_never_reaches_the_source_scan(
     assert record is not None and record.advisory_id is not None
     [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
     assert prepared.symbols is not None
-    assert {(s.symbol, s.confidence) for s in prepared.symbols.symbols} == {
-        ("parsed", "medium"),
-        ("inflate", "low"),
-    }
+    assert [(s.symbol, s.confidence) for s in prepared.symbols.symbols] == [("parsed", "medium")]
     assert prepared.evidence.symbol_usage_scan == usage
+    assert prepared.document("1").metadata.vulnerable_symbols == ("parsed",)
+
+
+def prepared_with(engine: Engine, tmp_path: Path, forge: Forge, source: str) -> ImpactInput:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    advisory = maven("GHSA-scan-1111-0000", references=(FIX,))
+    exposure = mining(engine, forge, advisory)
+    exposure.ingest_sbom(
+        json.dumps(
+            {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:maven/org.lib/lib@1.0.0"}]}
+        ).encode(),
+        app.id,
+    )
+    (tmp_path / "App.java").write_text(source)
+    record = exposure.find_advisory(advisory.identifier)
+    assert record is not None and record.advisory_id is not None
+    [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
+    return prepared
+
+
+def test_a_fallback_only_fix_records_no_guessed_name_as_a_vulnerable_symbol(
+    engine: Engine, tmp_path: Path
+) -> None:
+    zlib = zlib_with_a_parsed_file()
+    zlib.patches["abc1234"] = zlib.patches["abc1234"][:1]
+    prepared = prepared_with(engine, tmp_path, zlib, "class App { void f() { inflate(1); } }\n")
+    assert prepared.symbols is not None
+    assert (prepared.symbols.status, prepared.symbols.symbols) == ("degraded", ())
+    assert prepared.evidence.symbol_usage_scan is None
+    assert prepared.document("1").metadata.vulnerable_symbols == ()
+
+
+def parser_fix(old: str, new: str) -> Forge:
+    """org.lib.Parser with one changed line inside `old` -> `new` (a constructor or initializer)."""
+    text = "package org.lib;\n\nclass Parser {{\n    static int n;\n    {}\n}}\n"
+    patch = f"@@ -5 +5 @@\n-    {old}\n+    {new}"
+    files = {(PARENT, PARSER): text.format(old), (FIXED, PARSER): text.format(new)}
+    return Forge({"abc1234": [(PARSER, patch)]}, files)
+
+
+def test_a_constructor_only_java_fix_is_searched_as_new_of_its_class(
+    engine: Engine, tmp_path: Path
+) -> None:
+    forge = parser_fix("Parser(String s) { n = 1; }", "Parser(String s) { n = 2; }")
+    app = "import org.lib.Parser;\nclass App { Object f() { return new Parser(x); } }\n"
+    prepared = prepared_with(engine, tmp_path, forge, app)
+    assert prepared.evidence.symbol_usage_scan == "symbols_used"
+    assert prepared.document("1").metadata.vulnerable_symbols == ("org.lib.Parser#<init>",)
+
+
+def test_a_static_initializer_fix_is_noted_unsearched_and_never_recorded_as_searched(
+    engine: Engine, tmp_path: Path
+) -> None:
+    forge = parser_fix("static { n = 1; }", "static { n = 2; }")
+    prepared = prepared_with(engine, tmp_path, forge, "class App { void f() { g(); } }\n")
+    assert prepared.evidence.symbol_usage_scan is None
+    assert f"{UNSEARCHED}: org.lib.Parser#<clinit>" in (prepared.evidence.notes or "")
+    assert prepared.document("1").metadata.vulnerable_symbols == ()

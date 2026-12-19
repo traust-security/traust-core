@@ -24,8 +24,10 @@ from traust_core.v1.providers.analysis import AnalysisRequest
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.impact import (
     GO_LIST_MAX_OUTPUT_BYTES,
+    UNSEARCHED,
     GovulncheckAnalyzer,
     SourceScanAnalyzer,
+    call_name,
     go_packages_for,
     govulncheck_reach,
     source_files,
@@ -542,3 +544,33 @@ def test_nuget_has_no_import_scan_only_symbol_usage(tmp_path: Path) -> None:
 def test_source_files_skip_vendored_trees(tmp_path: Path) -> None:
     write(tmp_path, {"a.go": "", "vendor/b.go": "", "x/.git/c.go": "", "x/node_modules/d.go": ""})
     assert [p.name for p in source_files(tmp_path, (".go",))] == ["a.go"]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "name"),
+    [
+        ("org.lib.Parser#parse", "parse"),
+        ("org.lib.Parser#<init>", "Parser"),
+        ("org.lib.Outer$Inner#<init>", "Inner"),
+        ("org.lib.Parser#<clinit>", None),
+        ("Rack::Utils#[]", None),
+        ("Rack::Utils#==", None),
+        ("Rack::Utils.escape", "escape"),
+        ("Hash#empty?", "empty?"),
+        ("Exiv2::Reader::operator()", None),
+        ("Exiv2::Reader::~Reader", None),
+        ("smallvec::SmallVec::insert_many", "insert_many"),
+    ],
+)
+def test_call_name_is_how_a_call_to_the_symbol_is_written(symbol: str, name: str | None) -> None:
+    assert call_name(symbol) == name
+
+
+def test_symbols_with_no_call_syntax_are_noted_and_never_searched(tmp_path: Path) -> None:
+    write(tmp_path, {"lib/a.rb": "require 'rack'\nx = params[:id]\nputs x == 1\n"})
+    rack = query(
+        name="rack", ecosystem=Ecosystem.RUBY, symbols=("Rack::Utils#[]", "Rack::Utils#==")
+    )
+    found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(rack, tmp_path), ())
+    assert found.evidence.symbol_usage_scan is None
+    assert found.note == f"{UNSEARCHED}: Rack::Utils#[], Rack::Utils#=="
