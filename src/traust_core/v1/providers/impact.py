@@ -996,16 +996,33 @@ _SYMBOLS_ONLY: dict[Ecosystem, tuple[str, ...]] = {Ecosystem.NUGET: (".cs", ".fs
 
 
 UNSEARCHED = "source-scan: not searched, no call syntax"
-_CALLABLE = re.compile(r"[A-Za-z_$][\w$]*[?!]?")
 
 
 def call_name(symbol: str) -> str | None:
     """The name a call to `symbol` is written with: its last segment, a Java constructor's simple
-    class name (`new Foo(`); None for what has no call syntax (`<clinit>`, Ruby `[]`, `==`)."""
+    class name; None for what has no call syntax (`<clinit>`, Ruby `[]`, `==`)."""
     if symbol.endswith("#<init>"):
         symbol = symbol.removesuffix("#<init>").replace("$", ".")
     name = re.split(r"[.:#]+", symbol)[-1]
-    return name if _CALLABLE.fullmatch(name) else None
+    core = name[:-1] if name.endswith(("?", "!")) else name  # Ruby `empty?`, `save!`
+    return name if core.replace("$", "_").isidentifier() else None
+
+
+def call_pattern(symbol: str) -> str | None:
+    """A regex for a call to `symbol` in source: `name(`, and for a Java constructor only its
+    invocation (`new [pkg.]Name[<T>](`, `Name::new`), never a same-named declaration."""
+    name = call_name(symbol)
+    if name is None:
+        return None
+    escaped = re.escape(name)
+    if not symbol.endswith("#<init>"):
+        return rf"(?<![\w$]){escaped}\s*\("
+    # Kotlin and Scala construct without `new`: their calls are missed, never mistaken for usage
+    arguments = r"(?:<(?:[^<>()]|<[^<>()]*>)*>)?"
+    return (
+        rf"\bnew\s+(?:[\w$]+\s*\.\s*)*{escaped}\s*{arguments}\s*\("
+        rf"|(?<![\w$.]){escaped}\s*::\s*new\b"
+    )
 
 
 class SourceScanAnalyzer:
@@ -1042,8 +1059,8 @@ class SourceScanAnalyzer:
         usage = None
         looked_for = [s for s in symbols or query.symbols if s]
         uncallable = [s for s in looked_for if call_name(s) is None]
-        if names := sorted({n for s in looked_for if (n := call_name(s))}):
-            called = re.compile(r"\b(" + "|".join(map(re.escape, names)) + r")\s*\(")
+        if patterns := sorted({p for s in looked_for if (p := call_pattern(s))}):
+            called = re.compile("|".join(f"(?:{p})" for p in patterns))
             usage = (
                 ImpactSymbolUsageScan.SYMBOLS_USED
                 if any_file_matches(root, suffixes, called)

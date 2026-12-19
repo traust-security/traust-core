@@ -560,6 +560,15 @@ def test_source_files_skip_vendored_trees(tmp_path: Path) -> None:
         ("Exiv2::Reader::operator()", None),
         ("Exiv2::Reader::~Reader", None),
         ("smallvec::SmallVec::insert_many", "insert_many"),
+        ("lib.jquery.$", "$"),
+        ("lib.util.$get", "$get"),
+        ("Model#save!", "save!"),
+        ("Model#valid?", "valid?"),
+        ("pkg.mod.λ", "λ"),
+        ("pkg.mod.naïve_parse", "naïve_parse"),
+        ("Rack::Utils#?", None),
+        ("Model#name=", None),
+        ("pkg.mod.", None),
     ],
 )
 def test_call_name_is_how_a_call_to_the_symbol_is_written(symbol: str, name: str | None) -> None:
@@ -574,3 +583,36 @@ def test_symbols_with_no_call_syntax_are_noted_and_never_searched(tmp_path: Path
     found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(rack, tmp_path), ())
     assert found.evidence.symbol_usage_scan is None
     assert found.note == f"{UNSEARCHED}: Rack::Utils#[], Rack::Utils#=="
+
+
+@pytest.mark.parametrize(
+    ("source", "usage"),
+    [
+        ("class Parser {\n    public Parser(String s) { }\n}\n", "symbols_not_found"),
+        ("class App { Object f() { return new Parser(x); } }\n", "symbols_used"),
+        ("class App { Object f() { return new org.lib.Parser(x); } }\n", "symbols_used"),
+        ("class App { Object f() { return new Parser<>(x); } }\n", "symbols_used"),
+        ("class App { Object f() { return new Parser<Map<K, V>>(x); } }\n", "symbols_used"),
+        ("class App { Object f() { return xs.map(Parser::new); } }\n", "symbols_used"),
+        ("class App { Object f() { return parser(x); } }\n", "symbols_not_found"),
+    ],
+)
+def test_a_constructor_is_matched_by_its_invocation_never_a_same_named_declaration(
+    tmp_path: Path, source: str, usage: str
+) -> None:
+    write(tmp_path, {"src/App.java": source})
+    java = query(name="org.lib:lib", ecosystem=Ecosystem.MAVEN, symbols=("org.lib.Parser#<init>",))
+    found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(java, tmp_path), ())
+    assert found.evidence.symbol_usage_scan == usage
+
+
+@pytest.mark.parametrize(
+    ("symbol", "source"),
+    [("pkg.mod.λ", "from lib import λ\nλ(1)\n"), ("lib.$get", "$get(1)\n")],
+)
+def test_unicode_and_dollar_names_are_searched(tmp_path: Path, symbol: str, source: str) -> None:
+    write(tmp_path, {"app/a.py": source, "web/a.js": source})
+    for name, ecosystem in (("lib", Ecosystem.PYPI), ("lib", Ecosystem.NPM)):
+        scan = query(name=name, ecosystem=ecosystem, symbols=(symbol,))
+        found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(scan, tmp_path), ())
+        assert found.evidence.symbol_usage_scan == "symbols_used", (symbol, ecosystem)

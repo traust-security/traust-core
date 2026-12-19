@@ -1784,3 +1784,41 @@ def test_a_static_initializer_fix_is_noted_unsearched_and_never_recorded_as_sear
     assert prepared.evidence.symbol_usage_scan is None
     assert f"{UNSEARCHED}: org.lib.Parser#<clinit>" in (prepared.evidence.notes or "")
     assert prepared.document("1").metadata.vulnerable_symbols == ()
+
+
+def test_a_unicode_named_python_function_from_a_fix_is_found_called_in_a_checkout(
+    engine: Engine, tmp_path: Path
+) -> None:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    path = "uni/__init__.py"
+    patch = "@@ -1,2 +1,2 @@\n def λ(x):\n-    return x\n+    return x + 1"
+    files = {
+        (PARENT, path): "def λ(x):\n    return x\n",
+        (FIXED, path): "def λ(x):\n    return x + 1\n",
+    }
+    advisory = AdvisoryRecord(
+        identifier=AdvisoryIdentifier("GHSA-unic-0000-0000"),
+        affected=(
+            AffectedPackage(
+                ecosystem=Ecosystem.PYPI,
+                name="uni",
+                spans=(AffectedSpan(introduced=Version("0"), fixed=Version("2.0.0")),),
+            ),
+        ),
+        references=(FIX,),
+        source="osv/GHSA-unic-0000-0000",
+    )
+    exposure = mining(engine, Forge({"abc1234": [(path, patch)]}, files), advisory)
+    exposure.ingest_sbom(
+        json.dumps(
+            {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:pypi/uni@1.0.0"}]}
+        ).encode(),
+        app.id,
+    )
+    (tmp_path / "app.py").write_text("from uni import λ\nλ(1)\n", encoding="utf-8")
+    record = exposure.find_advisory(advisory.identifier)
+    assert record is not None and record.advisory_id is not None
+    [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
+    assert prepared.evidence.symbol_usage_scan == "symbols_used"
+    assert prepared.document("1").metadata.vulnerable_symbols == ("uni.λ",)
