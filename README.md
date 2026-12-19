@@ -1258,8 +1258,8 @@ waits until the database clock has passed it, and is refused, to retry, if its a
 dated at or before it; a feed's write waits until the clock has passed the newest audit recorded
 under the lock, and is refused if one is dated at or after a row it wrote. So every link a
 recording read is dated before its audit, and every link written since after it. A replay
-writes no audit and waits for no link. Neither link table is ordered by time, so a recording
-that reads links scans each once. Two recordings of one document schema still queue on that
+writes no audit and waits for no link. Each link table's newest row is one probe of its
+`created_at` index (contracts 0016). Two recordings of one document schema still queue on that
 schema's artifact stream lock (`lock_imported`) from publication to commit.
 
 For triage assessments, `AssessmentService` delegates to

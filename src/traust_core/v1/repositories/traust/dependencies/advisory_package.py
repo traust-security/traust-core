@@ -30,7 +30,7 @@ class AdvisoryPackageRepository(RecordRepository[AdvisoryPackage], Protocol):
     def get_or_add(self, record: AdvisoryPackage) -> AdvisoryPackage: ...
     def newest_at(self) -> tuple[datetime, timedelta] | None:
         """When the newest package link is dated, and how far ahead of the database clock; None when
-        there is none. No index orders the table by time, so it reads every row."""
+        there is none. One probe of `idx_advisory_package_created` (contracts 0016)."""
         ...
 
 

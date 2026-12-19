@@ -470,11 +470,18 @@ def test_a_commits_link_reads_walk_both_indexes_in_one_pass(
     assert by_advisories.execution_ms < 25, by_advisories.plan
 
 
-@pytest.mark.parametrize("table", ["advisories", "advisory_packages"])
-def test_a_recordings_clock_check_reads_the_newest_link(explained: Profile, table: str) -> None:
+@pytest.mark.parametrize(
+    ("table", "index"),
+    [("advisories", "idx_advisory_created"), ("advisory_packages", "idx_advisory_package_created")],
+)
+def test_a_recordings_clock_check_reads_the_newest_link(
+    explained: Profile, table: str, index: str
+) -> None:
     """A recording whose rows read links reads the newest advisory and package link once each
     (`StoredAdvisories.newest_link`): it waits only when one is dated ahead of the clock, and
-    compares its audit with it after. No index orders either table by time (a contracts change),
-    so each read scans its table: the budget is what one recording pays."""
+    compares its audit with it after. Contracts 0016 indexes `created_at` on both tables, so each
+    read is one entry at the end of its index, never a scan of the table."""
     (statement,) = explained(lambda uow: getattr(uow, table).newest_at())
-    assert statement.execution_ms < 100, statement.plan
+    assert statement.uses_index(index), statement.plan
+    assert not statement.seq_scans(), statement.plan
+    assert statement.execution_ms < 5, statement.plan

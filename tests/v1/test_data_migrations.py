@@ -498,10 +498,12 @@ def test_a_replica_only_advisory_guard_never_proves_0012(tmp_path: Path) -> None
 
 
 def _without_0014(conn: sa.Connection, sqlite: bool) -> None:
-    """A store back to its shape before 0014 (assessment_impact) and 0015 (the dependency
-    replacement link), so the prefix walk reports the 0012/0013 partial carriage these tests
-    construct, not a later script."""
+    """A store back to its shape before 0014 (assessment_impact), 0015 (the dependency
+    replacement link) and 0016 (the advisory time indexes), so the prefix walk reports the
+    0012/0013 partial carriage these tests construct, not a later script."""
     schema = "" if sqlite else "traust."
+    conn.exec_driver_sql(f"DROP INDEX {schema}idx_advisory_created")
+    conn.exec_driver_sql(f"DROP INDEX {schema}idx_advisory_package_created")
     conn.exec_driver_sql(f"DROP TABLE {schema}assessment_impact")
     conn.exec_driver_sql(f"ALTER TABLE {schema}dependency DROP COLUMN replacement_package_id")
 
@@ -660,7 +662,34 @@ def test_a_sqlite_store_with_part_of_0012_and_no_0013_replays_it(tmp_path: Path)
         "0013_decision_rebaseline_move",
         "0014_assessment_impact",
         "0015_dependency_replacement",
+        "0016_advisory_created_index",
     ]
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_pre_channel_store_with_both_advisory_time_indexes_is_stamped_through_0016(
+    backend: str, tmp_path: Path
+) -> None:
+    # 0016 adds no column: its two indexes are the proof the store carries it
+    with contract_db(backend, tmp_path) as engine:
+        plan = data_migrations.plan_channel(engine)
+    assert [u.name for u in plan.verified][-1] == "0016_advisory_created_index"
+    assert plan.remainder == ()
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_a_pre_channel_store_missing_one_advisory_time_index_runs_0016(
+    backend: str, tmp_path: Path
+) -> None:
+    # one index alone never stamps 0016; its CREATE INDEX IF NOT EXISTS replays safely, so the
+    # plan runs it rather than refusing the store
+    with contract_db(backend, tmp_path) as engine:
+        schema = "" if engine.dialect.name == "sqlite" else "traust."
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"DROP INDEX {schema}idx_advisory_package_created")
+        plan = data_migrations.plan_channel(engine)
+    assert [u.name for u in plan.verified][-1] == "0015_dependency_replacement"
+    assert [u.name for u in plan.remainder] == ["0016_advisory_created_index"]
 
 
 def test_a_sqlite_store_without_0013s_reused_id_guard_is_refused(tmp_path: Path) -> None:

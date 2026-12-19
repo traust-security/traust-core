@@ -40,7 +40,7 @@ class AdvisoryRepository(RecordRepository[Advisory], Protocol):
     def get_or_add(self, record: Advisory) -> Advisory: ...
     def newest_at(self) -> tuple[datetime, timedelta] | None:
         """When the newest advisory is dated, and how far ahead of the database clock; None when
-        there is none. No index orders the table by time, so it reads every row."""
+        there is none. One probe of `idx_advisory_created` (contracts 0016)."""
         ...
 
 
