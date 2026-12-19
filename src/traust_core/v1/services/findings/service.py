@@ -105,7 +105,7 @@ from traust_core.v1.services.findings.census import (
 )
 from traust_core.v1.services.findings.claims import FindingClaims, retained_claim_artifact
 from traust_core.v1.services.findings.decisions import FindingDecisions
-from traust_core.v1.services.findings.exposures import with_exposures
+from traust_core.v1.services.findings.exposures import wait_past, with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
 from traust_core.v1.services.findings.identity import moved, primary_cwe
 from traust_core.v1.services.findings.intake import (
@@ -113,6 +113,7 @@ from traust_core.v1.services.findings.intake import (
     CWE_IDENTIFIER,
     REBASELINE_MAPPING,
     FindingIntake,
+    identities_at,
 )
 from traust_core.v1.services.findings.occurrence_claims import OccurrenceClaims
 from traust_core.v1.services.findings.precedents import FindingPrecedents
@@ -524,9 +525,7 @@ class FindingService:
         a re-audit never opens a duplicate. Inside the caller's transaction."""
         held = [
             m
-            for m in self.intake.moves(
-                self.all(FindingFilter(repository_id=repository_id)), candidates
-            )
+            for m in self.intake.moves(self._previous(repository_id, None), candidates)
             if m.matched_by in _HELD_TIERS
         ]
         with self._uow as uow:
@@ -552,12 +551,21 @@ class FindingService:
                 raise ValidationError("retained claim corrections use correct_claim")
             if item.status == ReviewItemStatus.PENDING:
                 raise ConflictError(f"review item {review_item_id} is still pending")
+            # a report dated ahead of the clock would fall outside the as-of-audit holds read
+            reports = {o.assessment_id for o in uow.occurrences.list_for_finding(item.finding_id)}
+            wait_past(
+                lambda: max(
+                    (lead for a in reports if (lead := uow.occurrences.newest_lead(a)) is not None),
+                    default=None,
+                ),
+                "a report that admitted it",
+            )
             held = self._held(item)
             accepted = item.status == ReviewItemStatus.ACCEPTED
             # each audit's held rows settle in one intake, as recording admits rows
-            by_audit: dict[UUID, list[tuple[FindingCandidate, IdentityMove]]] = {}
-            for assessment_id, candidate, move in held:
-                by_audit.setdefault(assessment_id, []).append((candidate, move))
+            by_audit: dict[UUID, list[tuple[list[FindingCandidate], IdentityMove]]] = {}
+            for assessment_id, rows, move in held:
+                by_audit.setdefault(assessment_id, []).append((rows, move))
             findings: dict[Label, UUID] = {}
             created: list[UUID] = []
             # audit by audit, oldest first: accepted, the finding takes the audit's identity (a
@@ -568,21 +576,22 @@ class FindingService:
             # path identity takes back the link the finding had on its path before any step.
             before = self.intake.get(item.finding_id)
             path_link = (before.advisory_id, before.advisory_match)
-            for assessment_id, rows in by_audit.items():
+            for assessment_id, moves in by_audit.items():
+                rows = [c for held_rows, _ in moves for c in held_rows]
                 # a row naming another package, or (once a step gave the finding one) another
                 # distribution's, never takes the finding (D28, D33): its own finding
                 current = self.intake.get(item.finding_id)
-                step = accepted and all(self.intake.fits(current, c) for c, _ in rows)
+                step = accepted and all(self.intake.fits(current, c) for c in rows)
                 if step:  # an audit gives the finding one identity: its last held move
                     self.intake.rebaseline(
-                        [rows[-1][1]],
+                        [moves[-1][1]],
                         review_item_id,
                         assessment_id=assessment_id,
                         path_link=path_link,
                     )
                 candidates = [
                     c.model_copy(update={"finding_id": item.finding_id}) if step else c
-                    for c, _ in rows
+                    for c in rows
                 ]
                 taken = self.intake.accept(assessment_id, candidates)
                 findings |= taken.findings
@@ -590,47 +599,87 @@ class FindingService:
             uow.commit()
         return IntakeResult(findings=findings, created=tuple(dict.fromkeys(created)))
 
-    def _held(self, item: ReviewItem) -> list[tuple[UUID, FindingCandidate, IdentityMove]]:
-        """Every candidate still held under this review, oldest audit first. Holding opens the
-        review before it records its audit, so only audits recorded since the review opened
-        can hold under it; an audit that already reports the finding holds nothing."""
+    def _held(self, item: ReviewItem) -> list[tuple[UUID, list[FindingCandidate], IdentityMove]]:
+        """Every row still held under this review, oldest audit first, with its move: derived as
+        of each audit's intake from what is stored (D49), never from today's findings or feed."""
         repository_id = self.intake.get(item.finding_id).repository_id
-        assert item.created_at is not None
+        opened = item.created_at
+        assert opened is not None
         with self._uow as uow:
-            reported = {o.assessment_id for o in uow.occurrences.list_for_finding(item.finding_id)}
+            # a hold reuses the finding's pending review, else opens the next one: an audit holds
+            # under the newest review opened by its intake
+            succeeded = [
+                i.created_at
+                for i in uow.review_items.list_for_finding(item.finding_id)
+                if i.reason == REBASELINE_MAPPING
+                and i.decision_id is None
+                and i.created_at is not None
+                and i.created_at > opened
+            ]
+        until = min(succeeded, default=None)
         refs = [r.id for r in self._inventory.list_refs(repository_id) if r.id]
         audits = [
             a
             for a in self._log.list_of(None, refs)
             if a.kind in REBASELINED_KINDS
             and a.created_at is not None
-            and a.created_at >= item.created_at
-            and a.id not in reported
+            and opened <= a.created_at
+            and (until is None or a.created_at < until)
         ]
         if not audits:
             return []
         schemas = {RECORDED_SCHEMAS[AssessmentKind(a.kind)] for a in audits}
-        previous = self.all(FindingFilter(repository_id=repository_id))
         held = []
         for assessment, artifact in sorted(
             self._log.documents(audits, schemas),
             key=lambda pair: (pair[0].created_at, pair[0].id),  # as moves are read back
         ):
+            assert assessment.id is not None and assessment.created_at is not None
             doc = _HELD_DOCUMENTS[artifact.kind].parse(stored_bytes(self._objects, artifact))
-            candidates = with_exposures(
-                doc,
-                REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id),
-                self._advisories,
-            )
-            # each move names its exact row (label and identity): rows may share a label
-            by_row = dict(zip(self.intake.identities(candidates), candidates, strict=True))
-            assert assessment.id is not None
-            held += [
-                (assessment.id, by_row[moved(m)], m)
-                for m in self.intake.moves(previous, candidates)
-                if m.finding_id == item.finding_id and m.matched_by in _HELD_TIERS
-            ]
+            stated = REPORTED_FINDINGS[AssessmentKind(assessment.kind)](doc, repository_id)
+            candidates = with_exposures(doc, stated, self._advisories, as_of=assessment.created_at)
+            # a row its audit admitted, or one settled since, binds its finding (D31): never held
+            bound = self.intake.row_candidates(assessment, doc, advisories=self._advisories)
+            keys = self.intake.identities(candidates)
+            previous = self._previous(repository_id, assessment.created_at)
+            for move in self.intake.moves(previous, candidates):
+                if move.finding_id != item.finding_id or move.matched_by not in _HELD_TIERS:
+                    continue
+                rows = [
+                    c
+                    for c, key, found in zip(candidates, keys, bound, strict=True)
+                    if key == moved(move) and not found
+                ]
+                if rows:
+                    held.append((assessment.id, rows, move))
         return held
+
+    def _previous(self, repository_id: UUID, before: datetime | None) -> list[FindingView]:
+        """The repository's findings as a re-audit's rebaseline ladder reads them: now, or as the
+        store held them just before an audit's intake (`before`), each on its identity then."""
+        if before is None:
+            return self.all(FindingFilter(repository_id=repository_id))
+        with self._uow as uow:
+            findings = [
+                f
+                for f in uow.findings.list_for_repository(repository_id)
+                if f.id is not None and f.created_at is not None and f.created_at < before
+            ]
+            ids = [f.id for f in findings if f.id is not None]
+            moves = uow.decisions.list_moves(ids) if ids else []
+            held = identities_at(
+                self._log, findings, dict.fromkeys(ids, before), moves, own_assessment_id=None
+            )
+            identity = {f: key for key, owners in held.items() for f in owners}
+            findings = [
+                f.model_copy(
+                    update={"fingerprint_algo": identity[f.id][0], "fingerprint": identity[f.id][1]}
+                )
+                for f in findings
+                if f.id is not None
+            ]
+            views = self._views.views(uow, findings, None, recorded_before=before)
+        return sorted(views, key=_newest_first)
 
     def moves(
         self, repository_id: UUID, candidates: Sequence[FindingCandidate]

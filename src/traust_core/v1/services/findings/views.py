@@ -54,6 +54,7 @@ class FindingViewQuery:
         facts: FindingFacts | None = None,
         read_budget: RecordBudget | None = None,
         census: bool = False,
+        recorded_before: datetime | None = None,
     ) -> list[FindingView]:
         facts = (
             facts
@@ -66,6 +67,7 @@ class FindingViewQuery:
                 objects=self._objects,
                 census=census,
                 cvss=self.cvss,
+                recorded_before=recorded_before,
             )
         )
         return self._views(uow, findings, as_of, facts, read_budget=read_budget, census=census)
@@ -89,12 +91,14 @@ class FindingViewQuery:
                 if finding.id and (seen := facts.reported_by(finding.id, as_of)) and seen[-1].id
             }
             held: defaultdict[UUID, list[Location]] = defaultdict(list)
+            cut = facts.recorded_before
 
             def read(ids: list[UUID]) -> None:
                 for location in (
                     uow.locations.list_for_occurrences(ids, read_budget=read_budget) if ids else ()
                 ):
-                    held[location.occurrence_id].append(location)
+                    if cut is None or (location.created_at or cut) < cut:
+                        held[location.occurrence_id].append(location)
 
             read([seen[-1].id for seen in reported.values() if seen[-1].id])
             # a latest occurrence with no places (an impact analysis's): one ids-only read finds
@@ -102,14 +106,21 @@ class FindingViewQuery:
             # is read, so neither the queries nor the rows grow with the history
             unplaced = [seen for seen in reported.values() if seen[-1].id not in held]
             earlier = [o.id for seen in unplaced for o in seen[:-1] if o.id]
-            placed = uow.locations.located(earlier) if earlier else set()
-            read(
-                [
-                    newest
-                    for seen in unplaced
-                    if (newest := next((o.id for o in reversed(seen[:-1]) if o.id in placed), None))
-                ]
-            )
+            if cut is not None:  # any of them may hold places only since the cut
+                read(earlier)
+            else:
+                placed = uow.locations.located(earlier) if earlier else set()
+                read(
+                    [
+                        newest
+                        for seen in unplaced
+                        if (
+                            newest := next(
+                                (o.id for o in reversed(seen[:-1]) if o.id in placed), None
+                            )
+                        )
+                    ]
+                )
             places = held
         return [
             view
@@ -214,7 +225,9 @@ class FindingViewQuery:
         if as_of is not None and not reported:
             return None
         finding = normalize_finding(finding, facts.decided_by(finding.id, as_of))
-        folded = claim_fold(facts.claims.get(finding.id, ()), as_of)
+        folded = claim_fold(
+            facts.claims.get(finding.id, ()), as_of, recorded_before=facts.recorded_before
+        )
         if folded is not None:
             finding = finding.model_copy(
                 update={
