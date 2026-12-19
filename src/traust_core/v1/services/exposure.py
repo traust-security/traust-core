@@ -368,6 +368,7 @@ _INVESTIGATE_ASSET_NAMES = frozenset(a for work in _INVESTIGATE_ASSETS.values() 
 REACHED_THROUGH = "reached through a base image or an internal library; not listed itself"
 SURFACE = "{} surface: manifest-level, no reachability"
 UNRESOLVED = "not in the SBOM, but these manifests could not be resolved: {}"
+MAX_KEPT_NAMES = 16  # an advisory and the alias or upstream ids its records state, per read
 UNSEARCHABLE = "no candidate the source scan can search; the advisory's symbols read lists them"
 SHARED_FIX = "fix commits not mined: the advisory names several packages they can't tell apart"
 UNKNOWN_COVERAGE = "not in the SBOM, whose coverage is unknown for this ecosystem"
@@ -1020,11 +1021,15 @@ class ExposureService:
         path's pre-scan): a failed keep is a gap, never a live read of the record."""
         records: list[AdvisoryRecord] = []
         gaps: list[str] = []
-        pending, seen = list(names), set()
+        pending, seen, over = list(names), set[str](), list[str]()
         while pending:
+            fresh = [n for n in dict.fromkeys(pending) if n.upper() not in seen]
+            # third-party records name each other: a chain of aliases is followed to a budget
+            room = max(MAX_KEPT_NAMES - len(seen), 0)
+            fresh, over = fresh[:room], over + fresh[room:]
             routed = (
-                ("ghsa", ghsa_names(pending)),
-                ("osv-record", (*cve_names(pending), *osv_names(pending))),
+                ("ghsa", ghsa_names(fresh)),
+                ("osv-record", (*cve_names(fresh), *osv_names(fresh))),
             )
             pending = []
             for source, ids in routed:
@@ -1040,6 +1045,11 @@ class ExposureService:
                     if record is not None:
                         records.append(record)
                         pending += [*record.aliases, *record.upstream]
+        if over:
+            shown = ", ".join(over[:5]) + (", ..." if len(over) > 5 else "")
+            gaps.append(
+                f"{len(over)} alias or upstream id(s) past {MAX_KEPT_NAMES} unread: {shown}"
+            )
         return records, gaps
 
     def _keep_named(self, source: str, names: Sequence[str]) -> list[str]:
@@ -1050,7 +1060,8 @@ class ExposureService:
             kept = self.keep_documents(source, names)
         except NotFoundError as e:  # no manifest before the source's first daily refresh
             return [f"{', '.join(names)}: not kept ({_log_safe(str(e))})"]
-        except (ServiceError, ValidationError) as e:
+        except (IntegrityError, RepositoryError, ServiceError, ValidationError) as e:
+            # a damaged manifest or store: the read that follows names each document a gap too
             return [f"{', '.join(names)}: not kept in {source} ({_log_safe(str(e))})"]
         return [f"{f.identifier}: not kept in {source} ({f.error})" for f in kept.failed]
 
@@ -1059,14 +1070,18 @@ class ExposureService:
             return None, f"{name}: the {source} document source is not registered"
         try:
             stored = self.stored_document(source, name)
-        except (ValidationError, NotFoundError, IntegrityError) as e:
+        except (ValidationError, NotFoundError, IntegrityError, RepositoryError) as e:
             return None, f"{name}: its kept {source} document is unreadable ({_log_safe(str(e))})"
         if stored is None:
             return None, f"{name}: no {source} document kept (keep_documents first); never fetched"
         try:
-            return parse_osv(stored.data, f"{source}:{stored.identifier}@{stored.digest}"), None
+            record = parse_osv(stored.data, f"{source}:{stored.identifier}@{stored.digest}")
         except ValidationError as e:
             return None, f"{name}: its kept {source} document is not an OSV record ({e})"
+        if record.identifier.upper() != name.upper():  # a source can answer with another record
+            stated = _log_safe(record.identifier)
+            return None, f"{name}: its kept {source} document states {stated}, not {name}"
+        return record, None
 
     def _mined(self, records: Sequence[AdvisoryRecord], unkept: Sequence[str]) -> SymbolResolution:
         gaps = list(unkept)
@@ -1277,17 +1292,25 @@ class ExposureService:
             # This package's symbols only; govulncheck carries its own: Go never mines commits.
             # Fix commits are the advisory's, so they speak for a package only when it is the
             # advisory's one package.
+            # Published symbols are this package's, from kept documents like the fix commits.
             scoped = record.model_copy(update={"affected": (package,)})
-            found = _published(scoped) or (
-                None
-                if package.ecosystem == Ecosystem.GO
-                else self._mined(
-                    *self._kept_records(
-                        (record.identifier, *record.aliases, *record.upstream), keep=True
-                    )
+            names = (record.identifier, *record.aliases, *record.upstream)
+            kept, unkept = self._kept_records(names, keep=True)
+            published = _published_in([_scoped_to(r, package) for r in kept])
+            found = (
+                published.model_copy(update={"gaps": tuple(unkept)})
+                if published
+                else (
+                    SymbolResolution(status=SymbolStatus.DEGRADED, gaps=tuple(unkept))
+                    if unkept
+                    else None
                 )
+                if package.ecosystem == Ecosystem.GO
+                else self._mined(kept, unkept)
                 if len(record.affected) == 1
-                else SymbolResolution(status=SymbolStatus.DEGRADED, note=SHARED_FIX)
+                else SymbolResolution(
+                    status=SymbolStatus.DEGRADED, note=SHARED_FIX, gaps=tuple(unkept)
+                )
             )
             symbols = _with_judged(found, judged)
             installed = in_manifest or in_images
@@ -5550,20 +5573,11 @@ def _published_in(records: Sequence[AdvisoryRecord]) -> SymbolResolution | None:
     return SymbolResolution(status=SymbolStatus.RESOLVED, symbols=tuple(symbols.values()))
 
 
-def _published(record: AdvisoryRecord) -> SymbolResolution | None:
-    symbols = tuple(
-        VulnerableSymbol(
-            symbol=symbol,
-            source=SymbolSource.PUBLISHED,
-            confidence=SymbolConfidence.HIGH,
-            reference=package.symbol_sources.get(symbol, record.source),
-            ecosystem=package.ecosystem,
-            package=package.name,
-        )
-        for package in record.affected
-        for symbol in package.symbols
-    )
-    return SymbolResolution(status=SymbolStatus.RESOLVED, symbols=symbols) if symbols else None
+def _scoped_to(record: AdvisoryRecord, package: AffectedPackage) -> AdvisoryRecord:
+    """The record as it speaks for one package: that package's entry only."""
+    key = (package.ecosystem, package.name)
+    affected = tuple(p for p in record.affected if (p.ecosystem, p.name) == key)
+    return record.model_copy(update={"affected": affected})
 
 
 def _offered(found: SymbolResolution | None) -> tuple[VulnerableSymbol, ...]:

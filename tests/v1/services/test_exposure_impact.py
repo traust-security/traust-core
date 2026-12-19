@@ -73,6 +73,7 @@ from traust_core.v1.repositories.objects import (
 from traust_core.v1.services.exposure import (
     FILING_RULE,
     IMPACT_ANALYSIS_VERSION,
+    MAX_KEPT_NAMES,
     REACHED_THROUGH,
     SHARED_FIX,
     UNKNOWN_COVERAGE,
@@ -2085,3 +2086,93 @@ def test_an_alias_a_kept_record_states_is_kept_then_read(engine: Engine, tmp_pat
     assert prepared.document("1").metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
     assert prepared.symbols is not None and prepared.symbols.gaps == ()
     assert exposure.stored_document("osv-record", cve) is not None
+
+
+def lib_record(identifier: str, *symbols: str, aliases: tuple[str, ...] = ()) -> AdvisoryRecord:
+    return maven(identifier, aliases=aliases).model_copy(
+        update={
+            "affected": tuple(
+                p.model_copy(update={"symbols": symbols}) for p in maven(identifier).affected
+            )
+        }
+    )
+
+
+def test_a_kept_document_stating_another_record_is_a_gap_never_its_symbols(
+    engine: Engine,
+) -> None:
+    asked, other = "RUSTSEC-2026-0002", "RUSTSEC-2026-0009"
+    stranger = maven(other, references=(FIX,)).model_copy(
+        update={
+            "affected": (AffectedPackage(ecosystem=Ecosystem.CARGO, name="x", symbols=("x::f",)),)
+        }
+    )
+    forge = Forge({"abc1234": LIB_PATCH}, LIB_FILES)
+    exposure = mining(engine, forge, maven(asked), kept={asked: osv_document(stranger)})
+    found = resolved(exposure, asked, include_fix_commits=True)
+    assert (found.symbols, found.fix_commits, forge.asked) == ((), (), [])
+    assert found.gaps == (f"{asked}: its kept osv-record document states {other}, not {asked}",)
+
+
+def test_an_alias_chain_is_followed_to_a_budget_and_the_rest_is_a_gap(engine: Engine) -> None:
+    chain = [f"GO-2026-{1000 + n}" for n in range(20)]
+    records = [
+        lib_record(c, f"org.lib.Parser#m{n}", aliases=(chain[n + 1],) if n + 1 < len(chain) else ())
+        for n, c in enumerate(chain)
+    ]
+    exposure = mining(engine, Forge({}), *records, lookup=Lookup(records[0]))
+    found = resolved(exposure, chain[0])
+    assert len(found.symbols) == MAX_KEPT_NAMES
+    assert found.gaps[-1] == (
+        f"1 alias or upstream id(s) past {MAX_KEPT_NAMES} unread: {chain[MAX_KEPT_NAMES]}"
+    )
+
+
+def test_a_damaged_manifest_is_a_gap_and_prepare_still_returns(
+    engine: Engine, tmp_path: Path
+) -> None:
+    advisory = maven("GHSA-2239-cccc-cccc", references=(FIX,))
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    exposure = mining(engine, Forge({"abc1234": LIB_PATCH}, LIB_FILES), advisory, kept=DAILY)
+    store = _STORES[id(engine)]
+    for key in list(store.list("feeds/ghsa/manifests/")):
+        store.put(key, b'{"damaged": true}')  # its bytes no longer match the recorded digest
+    exposure.ingest_sbom(
+        json.dumps(
+            {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:maven/org.lib/lib@1.0.0"}]}
+        ).encode(),
+        app.id,
+    )
+    record = exposure.find_advisory(advisory.identifier)
+    assert record is not None and record.advisory_id is not None
+    [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
+    assert prepared.symbols is not None and prepared.symbols.symbols == ()
+    keep_gap, read_gap = prepared.symbols.gaps
+    assert keep_gap.startswith("GHSA-2239-cccc-cccc: not kept in ghsa (")
+    assert read_gap.startswith("GHSA-2239-cccc-cccc: its kept ghsa document is unreadable (")
+
+
+def test_the_impact_path_uses_the_kept_documents_published_symbols_not_the_live_ones(
+    engine: Engine, tmp_path: Path
+) -> None:
+    live = lib_record("GHSA-223c-cccc-cccc", "org.lib.Parser#live")
+    kept = {live.identifier: osv_document(lib_record(live.identifier, "org.lib.Parser#parse"))}
+    prepared, _ = prepared_from(engine, tmp_path, live, kept={**DAILY, **kept}, served={})
+    assert prepared.evidence.symbol_usage_scan == "symbols_used"  # `p.parse(x)` in the checkout
+    assert prepared.document("1").metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
+
+
+def test_a_symbol_published_only_by_a_kept_alias_reaches_the_scan(
+    engine: Engine, tmp_path: Path
+) -> None:
+    cve = "CVE-2026-30001"
+    live = maven("GHSA-223f-cccc-cccc", aliases=(cve,))  # publishes nothing itself
+    served = {
+        live.identifier: osv_document(live),
+        cve: osv_document(lib_record(cve, "org.lib.Parser#parse")),
+    }
+    prepared, _ = prepared_from(engine, tmp_path, live, kept=DAILY, served=served)
+    assert prepared.evidence.symbol_usage_scan == "symbols_used"
+    assert prepared.document("1").metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
+    assert prepared.symbols is not None and prepared.symbols.symbols[0].source == "published"
