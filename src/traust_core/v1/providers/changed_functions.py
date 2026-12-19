@@ -88,7 +88,7 @@ class _Kind(Enum):
 class _Span:
     start: int
     end: int
-    name: str
+    name: str | None  # None for test and unparsed regions, which name nothing
     kind: _Kind
 
 
@@ -186,14 +186,14 @@ class ChangedFunctions:
                         found_kind, found_name = _enclosing(fallback, line, module)
                         if found_kind is _Kind.FUNCTION:
                             kind, name, confidence = found_kind, found_name, SymbolConfidence.LOW
-                    if old:
+                    if old and name is not None:
                         seen_old.add(name)
                     # a replacement's added lines speak only for what the removed lines didn't
-                    elif group == 2 and name in seen_old:
+                    elif group == 2 and name is not None and name in seen_old:
                         continue
                     if kind is _Kind.UNPARSED:
                         unparsed.append(line)
-                    elif kind is _Kind.FUNCTION:
+                    elif kind is _Kind.FUNCTION and name is not None:
                         symbols.setdefault(
                             (name, path, side),
                             VulnerableSymbol(
@@ -206,7 +206,7 @@ class ChangedFunctions:
                                 side=side,
                             ),
                         )
-                    elif kind is _Kind.SCOPE:
+                    elif kind is _Kind.SCOPE and name is not None:
                         modules.setdefault(
                             (name, path, side),
                             ModuleChange(
@@ -250,7 +250,7 @@ class ChangedFunctions:
         spans, module = _TREE_SITTER[lang](_Tree(root, data), path)
         broken = [n for n in syntax.walk(root) if n.type == "ERROR" or n.is_missing]
         fallback = _braces(text, lang) if broken else []
-        return [*spans, *(_span(n, "", _Kind.UNPARSED) for n in broken)], module, lang, fallback
+        return [*spans, *(_span(n, None, _Kind.UNPARSED) for n in broken)], module, lang, fallback
 
     def _parser(self, lang: _L, path: str) -> syntax.Parser:
         key = "tsx" if path.lower().endswith(".tsx") else lang.value
@@ -314,14 +314,14 @@ def changed_lines(patch: str) -> tuple[set[int], set[int], set[int]]:
     return old, new, replaced
 
 
-def _enclosing(spans: list[_Span], line: int, module: str) -> tuple[_Kind | None, str]:
+def _enclosing(spans: list[_Span], line: int, module: str) -> tuple[_Kind | None, str | None]:
     """The innermost function holding the line; else its innermost scope (or the file's module):
     a module-level change. Test code is neither."""
     holding = [s for s in spans if s.start <= line <= s.end]
     if any(s.kind is _Kind.TEST for s in holding):
-        return None, ""
+        return None, None
     if any(s.kind is _Kind.UNPARSED for s in holding):
-        return _Kind.UNPARSED, ""
+        return _Kind.UNPARSED, None
     for kind in (_Kind.FUNCTION, _Kind.SCOPE):
         if inner := min(
             (s for s in holding if s.kind is kind),
@@ -377,7 +377,7 @@ def _parent_type(node: Node) -> str:
     return node.parent.type if node.parent is not None else ""
 
 
-def _span(node: Node, name: str, kind: _Kind) -> _Span:
+def _span(node: Node, name: str | None, kind: _Kind) -> _Span:
     return _Span(node.start_point[0] + 1, node.end_point[0] + 1, name, kind)
 
 
@@ -526,7 +526,7 @@ def _rust(parsed: _Tree, path: str) -> tuple[list[_Span], str]:
         if node.type not in ("mod_item", "impl_item", "trait_item", "function_item"):
             return None, scope
         if _RUST_TEST.search(_attributes(parsed, node)):
-            return _span(node, "", _Kind.TEST), scope
+            return _span(node, None, _Kind.TEST), scope
         if node.type == "impl_item":
             target = parsed.text(node.child_by_field_name("type"))
             label = re.sub(r"<.*>", "", target, flags=re.S).split("::")[-1].strip("&* ")
@@ -536,7 +536,7 @@ def _rust(parsed: _Tree, path: str) -> tuple[list[_Span], str]:
         if node.type == "function_item":
             return _span(node, name, _Kind.FUNCTION), scope
         if node.type == "mod_item" and label in ("test", "tests"):
-            return _span(node, "", _Kind.TEST), scope
+            return _span(node, None, _Kind.TEST), scope
         return _span(node, name, _Kind.SCOPE), (*scope, label)
 
     return _walk(parsed.root, visit), "::".join(module) or "crate"

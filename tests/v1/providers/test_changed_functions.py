@@ -725,3 +725,17 @@ def test_a_rename_from_an_unparsed_language_is_a_gap_on_the_old_side() -> None:
     )
     assert functions(read) == [("parse.parse", "python", "new", "lib/parse.py")]
     assert read.gaps == (f"{URL}: lib/Parse.kt (old): no parser for .kt files",)
+
+
+def test_an_unparseable_replacement_is_a_gap_on_both_sides() -> None:
+    broken = "int f(void) {{\n    return 0;\n}}\nint ) {} (\n"
+    patch = "@@ -4 +4 @@\n-int ) g (\n+int ) h ("
+    read = synthetic(
+        [CommitFile(filename="src/bad.c", patch=patch)],
+        {f"{PARENT}/src/bad.c": broken.format("g"), f"{SHA}/src/bad.c": broken.format("h")},
+    )
+    assert read.symbols == ()
+    assert read.gaps == (
+        f"{URL}: src/bad.c (old): line(s) 4 unparseable as c",
+        f"{URL}: src/bad.c (new): line(s) 4 unparseable as c",
+    )
