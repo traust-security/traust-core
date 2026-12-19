@@ -1297,7 +1297,8 @@ class ExposureService:
         lease_generation: int | None = None,
     ) -> ImpactAnalysis:
         """One commit's impact analysis as an `impact` assessment; a positive verdict also gets
-        its dependency finding. Order-bound records are refused once the lease is lost."""
+        its dependency finding, filed under the recording lock shared, as an audit recording
+        files (`record_scope`). Order-bound records are refused once the lease is lost."""
         member = _impact_member(doc)
         meta = member.doc.metadata
         raw_scope = getattr(meta, "preparation_scope", None)
@@ -1319,10 +1320,11 @@ class ExposureService:
         record, ref, repository, guard = self._impact_target(
             meta.cve, repository_ref_id, run_order_id, worker, lease_generation
         )
-        with guard, self._uow as uow:
-            analysis, created = self._record_impact_member(
-                uow, ref, repository, member, record, provenance.occurred_at, run_order_id
-            )
+        with self._uow.write(RecordingLock.SHARED) as uow:
+            with guard:
+                analysis, created = self._record_impact_member(
+                    uow, ref, repository, member, record, provenance.occurred_at, run_order_id
+                )
             uow.commit()
         if created:
             self._uow.after_commit(
@@ -1346,20 +1348,23 @@ class ExposureService:
         lease_generation: int | None = None,
     ) -> list[ImpactAnalysis]:
         """A preparation scope's documents in one transaction, every member stamped with the
-        scope's preparation time: a run lands whole or not at all."""
+        scope's preparation time: a run lands whole or not at all. Its verdicts file findings
+        through intake as an audit recording does, so the transaction takes the recording lock
+        shared before any other statement, the order's lock included."""
         if not prepared and not docs:
             return []
         members, prepared_at, identifier = _scope_of(prepared, docs)
         record, ref, repository, guard = self._impact_target(
             identifier, repository_ref_id, run_order_id, worker, lease_generation
         )
-        with guard, self._uow as uow:
-            recorded = [
-                self._record_impact_member(
-                    uow, ref, repository, m, record, prepared_at, run_order_id
-                )
-                for m in members
-            ]
+        with self._uow.write(RecordingLock.SHARED) as uow:
+            with guard:
+                recorded = [
+                    self._record_impact_member(
+                        uow, ref, repository, m, record, prepared_at, run_order_id
+                    )
+                    for m in members
+                ]
             uow.commit()
         analyses = [analysis for analysis, _ in recorded]
         new = [analysis for analysis, created in recorded if created]

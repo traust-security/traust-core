@@ -1271,8 +1271,9 @@ still binds none.
 **The recording lock (PR-C's C1).** Report intake's recordings, settlements and feed link writes
 take one transaction lock (`RecordingLock`, `SqlUnitOfWork.write(lock=...)`) as the first statement
 of their transaction: PostgreSQL's `pg_advisory_xact_lock`, and SQLite's write intent. Recordings
-(`AssessmentService` for the kinds whose findings it takes in, `LOCKED_KINDS`) share it, so they
-still overlap one another; a settlement (`FindingService.settle_move`, and the answer to a
+(`AssessmentService` for the kinds whose findings it takes in, `LOCKED_KINDS`) and the impact
+door's filings (`ExposureService.record` and `record_scope`) share it, so they still overlap one
+another; a settlement (`FindingService.settle_move`, and the answer to a
 rebaseline review before it locks the finding) and a feed's write of advisories and package links
 (`ExposureService`'s advisory keeping and provenance link) hold it alone, so neither runs during
 any recording. A feed lookup whose advisory, aliases and links are all kept writes nothing and
@@ -1284,9 +1285,12 @@ waits until the database clock has passed it, and is refused, to retry, if its a
 dated at or before it; a feed's write waits until the clock has passed the newest audit recorded
 under the lock, and is refused if one is dated at or after a row it wrote. So every link a
 recording read is dated before its audit, and every link written since after it. A replay
-writes no audit and waits for no link. Each link table's newest row is one probe of its
-`created_at` index (contracts 0016). Two recordings of one document schema still queue on that
-schema's artifact stream lock (`lock_imported`) from publication to commit.
+writes no audit and waits for no link. An impact filing's identity is its kept advisory and the
+package its document names, never a stored link, and no read binds an impact analysis as of its
+audit, so the clock invariant leaves it out (`LOCKED_KINDS` has no `impact`). Each link table's
+newest row is one probe of its `created_at` index (contracts 0016). Two recordings of one
+document schema still queue on that schema's artifact stream lock (`lock_imported`) from
+publication to commit.
 
 **A row's finding (D31, PR-C's C2).** Which finding a recorded report or vuln-scan row names is
 computed from the stored document, never from today's feed (`FindingIntake.row_candidates`, the

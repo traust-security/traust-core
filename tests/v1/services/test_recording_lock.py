@@ -6,12 +6,14 @@ its audit, and every link a feed writes is dated after every recorded audit."""
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -28,6 +30,9 @@ from tests.v1.services.test_assessment_record_findings import (
     report,
 )
 from tests.v1.services.test_exposure_advisories import GRPC, FakeLookup, service
+from tests.v1.services.test_exposure_impact import provenance as impact_provenance
+from tests.v1.services.test_exposure_impact import service as impact_service
+from tests.v1.services.test_exposure_impact_answer import CVE, OPERATOR, _order_bound
 from tests.v1.services.test_identity_moves import (
     ADVISORY,
     _answer,
@@ -35,14 +40,25 @@ from tests.v1.services.test_identity_moves import (
     _review_of,
     _widget,
 )
+from tests.v1.services.test_operations import LEASE, W1
 from traust_core.v1.context import Context
 from traust_core.v1.errors import ConflictError, ForbiddenError
 from traust_core.v1.models.assessment import Assessment, AssessmentKind
 from traust_core.v1.models.attestation import AttestationDecision
+from traust_core.v1.models.dependencies import (
+    AdvisoryIdentifier,
+    AdvisoryRecord,
+    AffectedPackage,
+    AffectedSpan,
+    ImpactInput,
+    Version,
+)
 from traust_core.v1.models.findings import FindingCandidate, IntakeResult, RecordDecision
 from traust_core.v1.models.identity import Principal
-from traust_core.v1.models.vocabulary import ActorKind, Severity
+from traust_core.v1.models.operations import AssetName, OrderRequest
+from traust_core.v1.models.vocabulary import ActorKind, Ecosystem, Severity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services.exposure import ExposureService
 from traust_core.v1.services.findings.intake import FindingIntake
 
 engine, context, ref = recording.engine, recording.context, recording.ref
@@ -686,3 +702,277 @@ def test_a_lookup_of_a_kept_advisory_never_waits_for_a_recording(
     finally:
         go.set()
         first.join(30)
+
+
+WIDGET = AdvisoryRecord(
+    identifier=AdvisoryIdentifier(ADVISORY),
+    source="osv",
+    affected=(
+        AffectedPackage(
+            ecosystem=Ecosystem.NPM,
+            name="example-widget",
+            spans=(AffectedSpan(introduced=Version("0"), fixed=Version("1.0.1")),),
+        ),
+    ),
+)
+_WIDGET_SBOM = json.dumps(
+    {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:npm/example-widget@1.0.0"}]}
+).encode()
+
+
+def _impact_door(context: Context, ref: UUID) -> tuple[ExposureService, list[ImpactInput]]:
+    """The impact door on the context's store, its advisory kept, and the commit's prepared
+    scope for it (the commit holds example-widget 1.0.0, in range)."""
+    exposure = impact_service(context.database, WIDGET)
+    exposure.ingest_sbom(_WIDGET_SBOM, ref)
+    kept = exposure.find_advisory(AdvisoryIdentifier(ADVISORY))
+    assert kept is not None and kept.advisory_id is not None
+    return exposure, list(exposure.prepare(kept.advisory_id, ref))
+
+
+def _file_scope(exposure: ExposureService, ref: UUID, prepared: Sequence[ImpactInput]) -> UUID:
+    """The scope recorded through the impact door; the finding its one verdict filed."""
+    [analysis] = exposure.record_scope(ref, prepared, [p.document("1.0.0") for p in prepared])
+    assert analysis.finding_id is not None
+    return analysis.finding_id
+
+
+def _held_onto_the_exposure(context: Context, ref: UUID) -> tuple[UUID, UUID]:
+    """A path finding (its advisory not kept when first reported) and the review holding its
+    move onto the exposure identity a re-audit gives it once the advisory is kept: the
+    identity the impact door files for that advisory and package."""
+    held = _widget("H-1", "package.json")
+    (old,) = _occurrences(context, record(context, report(held), ref, CONTAINER).id)
+    impact_service(context.database, WIDGET).find_advisory(AdvisoryIdentifier(ADVISORY))
+    again = held | {"title": "re-audited once its advisory is kept"}
+    record(context, report(again), ref, CONTAINER)
+    return old, _review_of(context, old)
+
+
+@pytest.mark.parametrize("door", ["record", "record_scope", "leased record_scope"])
+def test_an_impact_filing_takes_the_lock_shared_as_its_first_statement(
+    context: Context, ref: UUID, tmp_path: Path, door: str
+) -> None:
+    """The impact door files findings through intake as recordings do, so its transaction
+    takes the lock shared before any other statement, the order's lock included (pg_locks
+    shows it held right after the first statement); SQLite takes write intent first."""
+    postgres = context.database.dialect.name == "postgresql"
+    if door == "leased record_scope":
+        exposure, ops, _, ref, repository_id = _order_bound(context.database, tmp_path)
+        answer = exposure.impact(CVE)
+        assert answer.advisory_id is not None
+        prepared = exposure.prepare(answer.advisory_id, ref)
+        held = ops.start(
+            OrderRequest(
+                asset=AssetName("impact_evidence"), priority=30, repository_id=repository_id
+            ),
+            OPERATOR,
+            W1,
+            LEASE,
+        )
+        with _transactions(context.database) as seen:
+            exposure.record_scope(
+                ref,
+                prepared,
+                [p.document("4.17.20") for p in prepared],
+                run_order_id=held.id,
+                worker=W1,
+                lease_generation=held.lease_generation,
+            )
+    else:
+        exposure, prepared = _impact_door(context, ref)
+        with _transactions(context.database) as seen:
+            if door == "record":
+                [item] = prepared
+                exposure.record(ref, item.document("1.0.0"), impact_provenance())
+            else:
+                _file_scope(exposure, ref, prepared)
+    [filed] = [t for t in seen if "assessment" in t.inserted]
+    assert "occurrence" in filed.inserted
+    _first(filed, "ShareLock", postgres)
+
+
+def test_an_impact_filing_while_a_held_move_settles_waits_and_files_the_moved_finding(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A held move onto an exposure identity is settling (its move written, not committed)
+    when the impact door files that exposure. The filing waits for the settlement's commit,
+    then files the moved finding: never a second finding at the identity, nor a refused
+    insert. The re-audit holding the move still binds it."""
+    old, item = _held_onto_the_exposure(context, ref)
+    exposure, prepared = _impact_door(context, ref)
+    settling, go = threading.Event(), threading.Event()
+    real = FindingIntake.accept
+
+    def paused(
+        self: FindingIntake, assessment_id: UUID, candidates: Sequence[FindingCandidate]
+    ) -> IntakeResult:
+        if threading.current_thread().name == "settling":  # its move written, not committed
+            settling.set()
+            go.wait(10)
+        return real(self, assessment_id, candidates)
+
+    monkeypatch.setattr(FindingIntake, "accept", paused)
+    filed: list[UUID] = []
+    failures: list[BaseException] = []
+
+    def settle() -> None:
+        try:
+            _answer(context, item, old, AttestationDecision.CONFIRM)
+        except BaseException as error:
+            failures.append(error)
+            settling.set()
+
+    def file() -> None:
+        try:
+            settling.wait(10)
+            filed.append(_file_scope(exposure, ref, prepared))
+        except BaseException as error:
+            failures.append(error)
+
+    threads = [
+        threading.Thread(target=settle, name="settling"),
+        threading.Thread(target=file, name="filing"),
+    ]
+    for thread in threads:
+        thread.start()
+    threads[1].join(2)  # without the lock the filing runs while the move is settling
+    waited = threads[1].is_alive()
+    go.set()
+    for thread in threads:
+        thread.join(30)
+    assert failures == []
+    with SqlTraustUnitOfWork(context.database) as uow:
+        moved = uow.findings.get(old)
+        at_identity = [
+            f.id
+            for f in uow.findings.list_for_repository(moved.repository_id)
+            if (f.fingerprint_algo, f.fingerprint) == (moved.fingerprint_algo, moved.fingerprint)
+        ]
+    assert moved.fingerprint_algo == "exposure-v1"
+    assert filed == [old] and at_identity == [old]
+    assert waited or context.database.dialect.name == "sqlite"
+
+
+def test_an_impact_filing_during_a_feed_link_write_waits_for_it(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PostgreSQL: while a feed is writing another advisory's links, the impact door's filing
+    waits for the lock until the feed commits, then files."""
+    _postgres_only(context)
+    exposure, prepared = _impact_door(context, ref)
+    inside, go = threading.Event(), threading.Event()
+    real = ExposureService._after_recordings
+
+    def paused(self: ExposureService, written: Sequence[Any]) -> None:
+        real(self, written)
+        if threading.current_thread().name == "feeding":  # its links written, not committed
+            inside.set()
+            go.wait(20)
+
+    monkeypatch.setattr(ExposureService, "_after_recordings", paused)
+    finished: list[str] = []
+    failures: list[BaseException] = []
+
+    def run(name: str, work: Callable[[], object]) -> threading.Thread:
+        def body() -> None:
+            try:
+                work()
+                finished.append(name)
+            except BaseException as error:
+                failures.append(error)
+                inside.set()
+
+        thread = threading.Thread(target=body, name=name)
+        thread.start()
+        return thread
+
+    feeding = run(
+        "feeding",
+        lambda: service(context.database, FakeLookup(GRPC)).find_advisory(GRPC.identifier),
+    )
+    try:
+        assert inside.wait(10)
+        filing = run("filing", lambda: _file_scope(exposure, ref, prepared))
+        assert _until(lambda: _advisory_waiters(context) == 1), "the impact filing never waited"
+        assert finished == [] and filing.is_alive()
+    finally:
+        go.set()
+        feeding.join(30)
+    filing.join(30)
+    assert failures == []
+    assert finished == ["feeding", "filing"]
+
+
+def test_an_impact_scope_and_an_audit_of_another_schema_overlap(
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PostgreSQL: the impact door takes the lock shared, so while an impact scope is inside
+    its transaction a report's recording runs to its end; a settlement waits for the scope's
+    commit, then finishes."""
+    _postgres_only(context)
+    held = finding("H-1", "src/h.py")
+    (old,) = _occurrences(context, record(context, report(held), ref, CONTAINER).id)
+    wider = held | {"locations": [{"path": "src/h.py"}, {"path": "src/i.py"}]}
+    record(context, report(wider), ref, CONTAINER)
+    item = _review_of(context, old)
+    other = _second_repository(context)
+    exposure, prepared = _impact_door(context, ref)
+    inside, go = threading.Event(), threading.Event()
+    real = FindingIntake.accept
+
+    def paused(
+        self: FindingIntake, assessment_id: UUID, candidates: Sequence[FindingCandidate]
+    ) -> IntakeResult:
+        if threading.current_thread().name == "impact":
+            inside.set()
+            go.wait(20)
+        return real(self, assessment_id, candidates)
+
+    monkeypatch.setattr(FindingIntake, "accept", paused)
+    finished: list[str] = []
+    failures: list[BaseException] = []
+
+    def run(name: str, work: Callable[[], object]) -> threading.Thread:
+        def body() -> None:
+            try:
+                work()
+                finished.append(name)
+            except BaseException as error:
+                failures.append(error)
+                inside.set()
+
+        thread = threading.Thread(target=body, name=name)
+        thread.start()
+        return thread
+
+    impact = run("impact", lambda: _file_scope(exposure, ref, prepared))
+    try:
+        assert inside.wait(10)
+        record(context, report(finding("A-1", "src/a.py")), other, CONTAINER)  # overlaps it
+        assert finished == [] and impact.is_alive()
+        settling = run("settling", lambda: _answer(context, item, old, AttestationDecision.CONFIRM))
+        assert _until(lambda: _advisory_waiters(context) == 1), "the settlement never waited"
+        assert finished == [] and settling.is_alive()
+    finally:
+        go.set()
+        impact.join(30)
+    settling.join(30)
+    assert failures == []
+    assert finished == ["impact", "settling"]
+
+
+def test_an_impact_filing_reads_no_link_so_one_ahead_of_the_clock_never_holds_it(
+    context: Context, ref: UUID
+) -> None:
+    """The clock rule's twin for the impact door: a filing's identity is its kept advisory and
+    the package the document names, never a stored link (`reads_links`), and no read binds an
+    impact analysis as of its audit. A link dated ahead of the clock neither delays nor
+    refuses it."""
+    _link_ahead(context)
+    exposure, prepared = _impact_door(context, ref)
+    started = time.monotonic()
+    filed = _file_scope(exposure, ref, prepared)
+    assert time.monotonic() - started < 2
+    with SqlTraustUnitOfWork(context.database) as uow:
+        assert uow.findings.get(filed).fingerprint_algo == "exposure-v1"
