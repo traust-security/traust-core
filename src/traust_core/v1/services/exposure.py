@@ -984,7 +984,9 @@ class ExposureService:
             return published
         mined = self._mined(record)
         symbols = tuple(dict.fromkeys((*published.symbols, *mined.symbols)))
-        return mined.model_copy(update={"status": SymbolStatus.RESOLVED, "symbols": symbols})
+        # the mined note explains an unresolved answer; published symbols resolve this one
+        update = {"status": SymbolStatus.RESOLVED, "symbols": symbols, "note": None}
+        return mined.model_copy(update=update)
 
     def _mined(self, record: AdvisoryRecord) -> SymbolResolution:
         assert self._advisories is not None

@@ -1671,3 +1671,14 @@ def test_repeated_resolutions_read_each_fix_commit_once(engine: Engine) -> None:
     first = resolved(exposure, "GHSA-once-0000-0000")
     assert resolved(exposure, "GHSA-once-0000-0000") == first
     assert forge.asked == [("https://github.com/org/lib", "abc1234")]
+
+
+def test_published_symbols_with_a_data_only_fix_commit_carry_no_data_fix_note(
+    engine: Engine,
+) -> None:
+    rustsec = recorded_osv("RUSTSEC-2021-0003")
+    record = rustsec.model_copy(update={"references": (*rustsec.references, FIX)})
+    forge = Forge({"abc1234": [("deny.json", "@@ -1 +1 @@\n-a\n+b")]})
+    found = resolved(mining(engine, forge, record), "RUSTSEC-2021-0003", include_fix_commits=True)
+    assert (found.status, found.note, found.fix_commits) == ("resolved", None, (FIX,))
+    assert [s.source for s in found.symbols] == ["published"]
