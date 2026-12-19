@@ -26,7 +26,8 @@ from tests.v1.services.test_assessment_record import unchecked as unchecked
 from traust_core.v1.errors import ConfigError, ConflictError, IntegrityError, ValidationError
 from traust_core.v1.models.artifacts import SecurityAuditArtifact, VulnFindingsArtifact
 from traust_core.v1.models.assessment import REPORTED_FINDINGS, Assessment, AssessmentKind
-from traust_core.v1.models.findings import StatedAdvisory
+from traust_core.v1.models.findings import FindingCandidate, StatedAdvisory
+from traust_core.v1.models.integrity import Fingerprint
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import PublishSpec, PublishSpecs
 from traust_core.v1.services.assessment import AssessmentService
@@ -269,7 +270,7 @@ def _stamped(kind: AssessmentKind, **stamp: str) -> SecurityAuditArtifact | Vuln
     return report(finding("WIDGET-1", "Dockerfile", "12-14", **stamp), kind=kind)
 
 
-def _native(context: Any, ref: UUID, kind: AssessmentKind) -> Any:
+def _native(context: Any, ref: UUID, kind: AssessmentKind) -> Fingerprint:
     with SqlTraustUnitOfWork(context.database) as uow:
         repository_id = uow.repository_refs.get(ref).repository_id
     (candidate,) = REPORTED_FINDINGS[kind](_stamped(kind), repository_id)
@@ -364,6 +365,36 @@ def test_a_report_dependency_on_a_stored_advisory_is_the_exposure_finding(
     with SqlTraustUnitOfWork(context.database) as uow:
         found = uow.findings.get(a.finding_id)
     assert (found.advisory_id, found.fingerprint_algo) == (canonical, "exposure-v1")
+
+
+@pytest.mark.parametrize("stamp", ["exposure", "path"])
+def test_a_dependency_rows_stamp_is_checked_against_its_exposure_identity(
+    context: Any, ref: UUID, stamp: str
+) -> None:
+    """A row naming a stored advisory is filed under its exposure identity, so that is the stamp
+    Core computes; the path recipe it would have without the advisory is refused."""
+    _store_advisory(context, "GHSA-m425-mq94-257g")
+    row = _dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")
+    [first] = _occurrences(context, record(context, report(row), ref, AssessmentKind.CONTAINER).id)
+    with SqlTraustUnitOfWork(context.database) as uow:
+        filed = uow.findings.get(first.finding_id)
+        repository_id = uow.repository_refs.get(ref).repository_id
+    (bare,) = FindingCandidate.of_report(report(row).findings, repository_id)
+    path = context.services().findings.intake.fingerprint(bare)
+    assert (filed.fingerprint_algo, path.algo) == ("exposure-v1", "v3")
+    # the report schema names only `v<N>` recipes, so an exposure stamp states its value alone
+    stated = (
+        {"fingerprint": filed.fingerprint}
+        if stamp == "exposure"
+        else {"fingerprint": path.value, "fingerprint_algo": path.algo}
+    )
+    later = report(row | {"title": "reported again", **stated})
+    if stamp == "path":
+        with pytest.raises(ValidationError, match="fingerprint stamp mismatch"):
+            record(context, later, ref, AssessmentKind.CONTAINER)
+        return
+    [again] = _occurrences(context, record(context, later, ref, AssessmentKind.CONTAINER).id)
+    assert again.finding_id == first.finding_id
 
 
 def test_a_report_dependency_on_an_unknown_advisory_keeps_its_report_identity(

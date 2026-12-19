@@ -872,11 +872,11 @@ class AssessmentService:
             if replayed is not None and isinstance(doc, ReportArtifact | VulnFindingsArtifact):
                 recorded, report = replayed
                 return recorded, report, self._replayed(recorded, doc)
-            if isinstance(doc, ReportArtifact | VulnFindingsArtifact):
-                self._check_stamps(doc.findings, candidates)
             # a replay writes no audit, so it waits for no link
             newest_link = None if replayed else hold_links(doc, self._advisories)
             candidates = with_exposures(doc, candidates, self._advisories)
+            if isinstance(doc, ReportArtifact | VulnFindingsArtifact):
+                self._check_stamps(doc.findings, candidates)
             self._intake.check(repository_id, candidates)
             if hold_moves:
                 # Before the audit row: its review then predates it, which is how settling
