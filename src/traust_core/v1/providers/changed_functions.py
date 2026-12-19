@@ -27,6 +27,7 @@ from traust_core.v1.providers import syntax
 from traust_core.v1.providers.sources import SourceProvider
 
 MAX_FILES = 50
+_KEPT = 256  # commits kept per reader
 
 _L = SourceLanguage
 _LANGUAGES = {
@@ -112,8 +113,20 @@ class ChangedFunctions:
     def __init__(self, sources: SourceProvider) -> None:
         self._sources = sources
         self._parsers: dict[str, syntax.Node | None] = {}
+        self._reads: dict[tuple[str, str, str], FixCommitRead] = {}
+        self._texts: dict[tuple[str, str, str], str | None] = {}
 
     def read(self, repo: HttpsRepoUrl, commit: FixCommit) -> FixCommitRead:
+        """Each commit is read once per reader: an impact run asks again per package and ref."""
+        key = (str(repo), commit.sha, commit.url)
+        if key not in self._reads:
+            if len(self._reads) >= _KEPT:
+                self._reads.clear()
+                self._texts.clear()
+            self._reads[key] = self._read(repo, commit)
+        return self._reads[key]
+
+    def _read(self, repo: HttpsRepoUrl, commit: FixCommit) -> FixCommitRead:
         url = commit.url
         try:
             found = self._sources.commit(repo, commit.sha).data
@@ -211,10 +224,14 @@ class ChangedFunctions:
     ) -> tuple[list[_Span], str, _L, list[_Span]]:
         if sha is None:
             raise _Unparsed("the commit names no parent")
-        try:
-            text = self._sources.file(repo, RepoPath.parse(path), GitSha.parse(sha)).data
-        except (ServiceError, ValidationError) as e:
-            raise _Unparsed(f"unreadable at {sha} ({e})") from e
+        key = (str(repo), sha, path)
+        if key not in self._texts:
+            try:
+                found = self._sources.file(repo, RepoPath.parse(path), GitSha.parse(sha)).data
+            except (ServiceError, ValidationError) as e:
+                raise _Unparsed(f"unreadable at {sha} ({e})") from e
+            self._texts[key] = found
+        text = self._texts[key]
         if text is None:
             raise _Unparsed(f"absent at {sha}")
         if lang is _L.PYTHON:

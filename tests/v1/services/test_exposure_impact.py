@@ -1663,3 +1663,11 @@ def test_shared_alias_preparation_keeps_ecosystem_version_fix_scope_and_record_i
     assert after["assessments"] == before["assessments"] + 3
     assert after["artifacts"] == before["artifacts"] + 3
     assert len(exposure.packages_affected(record.advisory_id)) == 2
+
+
+def test_repeated_resolutions_read_each_fix_commit_once(engine: Engine) -> None:
+    forge = Forge({"abc1234": LIB_PATCH}, LIB_FILES)
+    exposure = mining(engine, forge, maven("GHSA-once-0000-0000", references=(FIX,)))
+    first = resolved(exposure, "GHSA-once-0000-0000")
+    assert resolved(exposure, "GHSA-once-0000-0000") == first
+    assert forge.asked == [("https://github.com/org/lib", "abc1234")]

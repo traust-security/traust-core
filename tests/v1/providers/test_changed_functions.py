@@ -671,3 +671,32 @@ def test_a_macro_block_with_no_type_is_a_gap_not_a_function(header: str) -> None
     read = added("src/m.c", text, 2)
     assert read.symbols == ()
     assert read.gaps == (f"{URL}: src/m.c (new): line(s) 2 unparseable as c",)
+
+
+class Counting(Recorded):
+    def __init__(self, commit: Commit, contents: dict[str, str]) -> None:
+        super().__init__(commit, contents)
+        self.commits, self.files = 0, []
+
+    def commit(self, repo: HttpsRepoUrl, sha: str) -> Result[Commit]:
+        self.commits += 1
+        return super().commit(repo, sha)
+
+    def file(self, repo: HttpsRepoUrl, path: RepoPath, sha: GitSha) -> Result[str | None]:
+        self.files.append((str(sha), str(path)))
+        return super().file(repo, path, sha)
+
+
+def test_a_commit_and_each_file_text_are_read_once_per_reader() -> None:
+    patch = (
+        "@@ -1,6 +1,7 @@\n def a():\n-    return 1\n+    return 10\n \n \n def b():"
+        "\n+    log()\n     return 2"
+    )
+    source = Counting(
+        Commit(sha=SHA, parents=(PARENT,), files=(CommitFile(filename=PY, patch=patch),)),
+        {f"{PARENT}/{PY}": MIXED, f"{SHA}/{PY}": MIXED_FIXED},
+    )
+    reader = ChangedFunctions(source)
+    fix = FixCommit(host="h", repo="r", sha=SHA, url=URL)
+    assert reader.read(REPO, fix) == reader.read(REPO, fix)
+    assert (source.commits, sorted(source.files)) == (1, [(SHA, PY), (PARENT, PY)])
