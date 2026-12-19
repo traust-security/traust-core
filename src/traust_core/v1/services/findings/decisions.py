@@ -42,6 +42,7 @@ from traust_core.v1.models.assessment import (
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.cvss import CvssSource
 from traust_core.v1.models.findings import (
+    POLICY_COUNTERSIGNER,
     RATIONALE_MIN_LENGTH,
     AssessedJudgment,
     Decision,
@@ -1190,6 +1191,19 @@ class FindingDecisions:
             return None
         validity = _VALIDITY[verdict.verdict]
         votes = verdict.vote_breakdown
+        meets = self._review.auto_accepts(
+            terms,
+            {
+                k: getattr(votes, k, 0) or 0
+                for k in ("true_positive", "hardening", "false_positive", "not_affected")
+            }
+            if votes
+            else {},
+            verdict.confidence,
+            verdict.claimed_severity,
+            lint_clean,
+            validity,
+        )
         draft = Decision(
             finding_id=finding.id,
             assessment_id=triage_id,
@@ -1213,24 +1227,13 @@ class FindingDecisions:
                 else None
             ),
             rationale=_rationale(verdict),
-            # not_affected has no auto-accept tier: the decision DDL keeps the tier to
-            # false_positive, so every machine not_affected waits for a person
-            auto_accept_tier=validity == Validity.FALSE_POSITIVE
-            and self._review.auto_accepts(
-                terms,
-                {
-                    k: getattr(votes, k, 0) or 0
-                    for k in ("true_positive", "hardening", "false_positive", "not_affected")
-                }
-                if votes
-                else {},
-                verdict.confidence,
-                verdict.claimed_severity,
-                lint_clean,
-            ),
+            # the decision DDL keeps the tier to false_positive: a not_affected that meets its
+            # bar stands on the policy's countersign instead (`_countersign_by_policy`)
+            auto_accept_tier=validity == Validity.FALSE_POSITIVE and meets,
             occurred_at=self._clock.now(),
         )
-        return self._state(uow, draft, finding.repository_id, terms)[0]
+        waived = validity == Validity.NOT_AFFECTED and meets
+        return self._state(uow, draft, finding.repository_id, terms, waived=waived)[0]
 
     def record_assessed(
         self,
@@ -1344,18 +1347,68 @@ class FindingDecisions:
         draft: Decision,
         repository_id: UUID,
         terms: CountersignTerms = SHIPPED_TERMS,
+        *,
+        waived: bool = False,
     ) -> tuple[Decision, bool]:
+        """`waived`: a machine not_affected that met its bar, which the policy countersigns."""
         self._validate_classifiers(draft)
         draft = draft.model_copy(update={"statement_key": self.statement_key(draft)})
         if (same := self._same(draft)) is not None:
             return normalize_decision(same), False
         draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
         saved = uow.decisions.add_statement(draft)
-        if (reason := self._review.needs_signoff(saved, terms)) is not None:
-            request(uow, saved.finding_id, reason, saved.id)
         if self._ledger is not None:
             self._ledger.append_decision(saved, repository_id, sign=False)
+        self._countersign_by_policy(uow, saved, repository_id, terms, not_affected=waived)
+        if (reason := self._review.needs_signoff(saved, terms, waived=waived)) is not None:
+            request(uow, saved.finding_id, reason, saved.id)
         return saved, True
+
+    def _countersign_by_policy(
+        self,
+        uow: TraustUnitOfWork,
+        saved: Decision,
+        repository_id: UUID,
+        terms: CountersignTerms,
+        *,
+        not_affected: bool = False,
+    ) -> None:
+        """The policy's countersign of a new machine statement, in its transaction, where the
+        terms waive a person's: a not_affected that met its bar, or a challenged vector that
+        lowers the published band. Attributed to the policy, at the statement's own time."""
+        vector = None
+        if saved.challenged_cvss_vector is not None and not terms.cvss_lowering_countersign:
+            held = state_history.challenge_state(uow, self._rating, saved.finding_id, self._cvss)
+            if (
+                held is not None
+                and held.status == challenged.AWAITING_SIGNOFF
+                and held.vector == saved.challenged_cvss_vector
+            ):
+                vector = held.vector
+        if not not_affected and vector is None:
+            return
+        assert saved.assessment_id is not None
+        what = "a lowering challenged vector" if vector else "a not_affected that met its bar"
+        draft = Decision(
+            finding_id=saved.finding_id,
+            repository_ref_id=self._log.get(saved.assessment_id).repository_ref_id,
+            artifact_id=saved.artifact_id,
+            statement_key="pending",
+            validity=Validity.NOT_AFFECTED if not_affected else None,
+            evidence_grade=saved.evidence_grade,
+            challenged_cvss_vector=vector,
+            actor=POLICY_COUNTERSIGNER,
+            rationale=f"review.countersign waives a person's countersign of {what} "
+            f"(decision {saved.id})",
+            occurred_at=saved.occurred_at,
+        )
+        draft = draft.model_copy(update={"statement_key": self.statement_key(draft)})
+        if self._same(draft) is not None:
+            return
+        draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
+        signed = uow.decisions.add_statement(draft)
+        if self._ledger is not None:
+            self._ledger.append_decision(signed, repository_id, sign=False)
 
     def record_validation_order(
         self,
@@ -1786,7 +1839,7 @@ class FindingDecisions:
             ),
             occurred_at=assessment.occurred_at,
         )
-        return self._run_statement(uow, draft, finding.repository_id)
+        return self._run_statement(uow, draft, finding.repository_id, terms=terms)
 
     def _run_statement(
         self,
@@ -1794,6 +1847,8 @@ class FindingDecisions:
         draft: Decision,
         repository_id: UUID,
         history: Sequence[Decision] | None = None,
+        *,
+        terms: CountersignTerms = SHIPPED_TERMS,
     ) -> tuple[Decision, bool]:
         """An assessment-bound statement, appended unsigned; the same statement again is kept.
         `history`: the finding's decisions, when the caller has read them in this transaction;
@@ -1808,6 +1863,7 @@ class FindingDecisions:
         saved = uow.decisions.add_statement(draft)
         if self._ledger is not None:
             self._ledger.append_decision(saved, repository_id, sign=False)
+        self._countersign_by_policy(uow, saved, repository_id, terms)
         return saved, True
 
     def record_reproduced(
@@ -1839,6 +1895,10 @@ class FindingDecisions:
             if self._ledger is not None:
                 for repository_id in sorted({f.repository_id for f in findings.values()}, key=str):
                     self._ledger.require_intact(repository_id)
+            terms = {
+                repository_id: self._countersign_terms(repository_id)
+                for repository_id in {f.repository_id for f in findings.values()}
+            }
             for finding_id, finding in findings.items():
                 # recorded again, the run keeps what it already stated on the finding, a
                 # declined vector included, even if a Core since picks another digest or vector
@@ -1881,6 +1941,7 @@ class FindingDecisions:
                     ),
                     finding.repository_id,
                     history,
+                    terms=terms[finding.repository_id],
                 )
                 recorded.append(decision)
                 if created:
