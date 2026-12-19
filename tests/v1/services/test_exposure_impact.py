@@ -1682,3 +1682,49 @@ def test_published_symbols_with_a_data_only_fix_commit_carry_no_data_fix_note(
     found = resolved(mining(engine, forge, record), "RUSTSEC-2021-0003", include_fix_commits=True)
     assert (found.status, found.note, found.fix_commits) == ("resolved", None, (FIX,))
     assert [s.source for s in found.symbols] == ["published"]
+
+
+def zlib_with_a_parsed_file() -> Forge:
+    """zlib's CVE-2022-37434 fix (K&R behind macros: brace-fallback, low) plus a clean C file
+    the grammar parses (medium), in one commit."""
+    zlib = json.loads((FIXTURES / "fix_commits" / "zlib-CVE-2022-37434.json").read_text())
+    parent_sha, fixed_sha = zlib["parents"][0], zlib["sha"]
+    files = {
+        (PARENT, "inflate.c"): zlib["contents"][f"{parent_sha}/inflate.c"],
+        (FIXED, "inflate.c"): zlib["contents"][f"{fixed_sha}/inflate.c"],
+        (PARENT, "src/ok.c"): "int parsed(int x) {\n    return x + 1;\n}\n",
+        (FIXED, "src/ok.c"): "int parsed(int x) {\n    return x + 2;\n}\n",
+    }
+    patches = [
+        ("inflate.c", zlib["files"][0]["patch"]),
+        ("src/ok.c", "@@ -2 +2 @@\n-    return x + 1;\n+    return x + 2;"),
+    ]
+    return Forge({"abc1234": patches}, files)
+
+
+@pytest.mark.parametrize(
+    ("call", "usage"), [("inflate", "symbols_not_found"), ("parsed", "symbols_used")]
+)
+def test_a_low_confidence_fallback_name_never_reaches_the_source_scan(
+    engine: Engine, tmp_path: Path, call: str, usage: str
+) -> None:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    advisory = maven("GHSA-lowc-0000-0000", references=(FIX,))
+    exposure = mining(engine, zlib_with_a_parsed_file(), advisory)
+    exposure.ingest_sbom(
+        json.dumps(
+            {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:maven/org.lib/lib@1.0.0"}]}
+        ).encode(),
+        app.id,
+    )
+    (tmp_path / "App.java").write_text(f"class App {{ void f() {{ {call}(1); }} }}\n")
+    record = exposure.find_advisory(advisory.identifier)
+    assert record is not None and record.advisory_id is not None
+    [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
+    assert prepared.symbols is not None
+    assert {(s.symbol, s.confidence) for s in prepared.symbols.symbols} == {
+        ("parsed", "medium"),
+        ("inflate", "low"),
+    }
+    assert prepared.evidence.symbol_usage_scan == usage

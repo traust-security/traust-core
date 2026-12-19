@@ -1233,7 +1233,12 @@ class ExposureService:
                 advisory=scoped,
                 package=package,
                 version=Version(installed[0].version) if installed else None,
-                symbols=tuple(s.symbol for s in symbols.symbols) if symbols else (),
+                # a brace-fallback guess (low) is offered for review, never searched for
+                symbols=tuple(
+                    s.symbol
+                    for s in (symbols.symbols if symbols else ())
+                    if s.confidence is not SymbolConfidence.LOW
+                ),
             )
             evidence, ran = self._analyze(query, checkout, evidence, sha)
             tiers += ran
