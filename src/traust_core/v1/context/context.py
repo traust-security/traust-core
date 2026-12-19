@@ -110,6 +110,7 @@ from traust_core.v1.models.insight import SlaPolicy, ViewName
 from traust_core.v1.models.operations import IMPACT_INVESTIGATE, Invoice, Requirement
 from traust_core.v1.providers.analysis import Step
 from traust_core.v1.providers.base import ProviderRegistry
+from traust_core.v1.providers.changed_functions import ChangedFunctions
 from traust_core.v1.providers.checkout import GitCheckout
 from traust_core.v1.providers.clock import Clock, SystemClock
 from traust_core.v1.providers.collaboration import AdrSource, DocSource
@@ -1293,7 +1294,9 @@ class Context:
             portfolio=portfolio,
             clock=self.clock,
             analyzers=self._impact_analyzers(),
-            sources=command_source(hosts, clock=self.clock, api=self.forge_api),
+            changed_functions=ChangedFunctions(
+                command_source(hosts, clock=self.clock, api=self.forge_api)
+            ),
             hosts=hosts,
             sbom_tool=SyftSbom(self.process, self.clock),
             findings=findings,

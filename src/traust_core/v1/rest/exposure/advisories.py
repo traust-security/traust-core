@@ -16,6 +16,7 @@ from traust_core.v1.models.dependencies import (
     ImpactExport,
     ImpactGroupBy,
     ImpactInput,
+    SymbolResolution,
     parse_advisory_identifier,
 )
 from traust_core.v1.models.operations import InvestigateRequest, InvestigationPlan
@@ -54,6 +55,17 @@ def packages_affected(advisory_id: UUID, exposure: Exposure, _: Caller) -> list[
 def affected(advisory_id: UUID, exposure: Exposure, _: Caller) -> list[AffectedDependency]:
     """The advisory's blast radius: the commits and the path by which each is affected."""
     return exposure.affected(advisory_id)
+
+
+@router.get("/v1/advisories/{advisory_id}/symbols", responses=PROBLEMS(401, 404))
+def resolve_advisory_symbols(
+    advisory_id: UUID, exposure: Exposure, _: Caller, include_fix_commits: bool = False
+) -> SymbolResolution:
+    """The advisory's candidate vulnerable functions, each with its source (`published`: what
+    OSV publishes; `fix_commit`: what a fix commit changes, read only when nothing is published
+    unless `include_fix_commits`), its module-level changes, and each gap in what could be read.
+    Candidates, never a verdict; read live, nothing is recorded."""
+    return exposure.resolve_symbols(advisory_id, include_fix_commits=include_fix_commits)
 
 
 @router.get("/v1/advisories/{identifier}/impact", responses=PROBLEMS(401, 404, 422))

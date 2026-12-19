@@ -168,7 +168,7 @@ from traust_core.v1.models.findings import (
     Label,
     StatedPackage,
 )
-from traust_core.v1.models.fix_commits import changed_functions, fix_commits
+from traust_core.v1.models.fix_commits import fix_commits
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, Repository, RepositoryRef
@@ -204,6 +204,7 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.providers import CONTROL_BYTES
 from traust_core.v1.providers.analysis import AnalysisRequest, Step, analyze
 from traust_core.v1.providers.base import ProviderRegistry
+from traust_core.v1.providers.changed_functions import ChangedFunctions
 from traust_core.v1.providers.clock import Clock, SystemClock
 from traust_core.v1.providers.feeds import (
     AdvisoryLookup,
@@ -224,7 +225,7 @@ from traust_core.v1.providers.package_source import (
     go_replaced_pins,
     requirements_names,
 )
-from traust_core.v1.providers.sources import CheckoutRequest, SourceError, SourceProvider
+from traust_core.v1.providers.sources import CheckoutRequest
 from traust_core.v1.providers.syft import MANIFESTS, PROTECTED_ECOSYSTEMS, unresolved_manifests
 from traust_core.v1.providers.tools import ToolProvider, ToolRequest
 from traust_core.v1.providers.tools import govulncheck as govulncheck_tool
@@ -514,7 +515,7 @@ class ExposureService:
         portfolio: PortfolioService | None = None,
         clock: Clock | None = None,
         analyzers: Sequence[Step] = (),
-        sources: SourceProvider | None = None,
+        changed_functions: ChangedFunctions | None = None,
         hosts: Mapping[str, str] = DEFAULT_FORGE_HOSTS,
         sbom_tool: ToolProvider[bytes] | None = None,
         findings: FindingService | None = None,
@@ -548,7 +549,7 @@ class ExposureService:
                     f"impact analyzer {getattr(analyzer, 'name', analyzer)!r} declares no cost"
                 )
         self._analyzers = tuple(analyzers)
-        self._sources = sources
+        self._changed_functions = changed_functions
         self._hosts = hosts
         self._sbom_tool = sbom_tool
         self._checkout = checkout
@@ -966,66 +967,81 @@ class ExposureService:
         legacy = identity == (doc["tool"]["name"], doc["tool"]["version"])
         return ManifestScanCoverage(gaps if legacy else None, False, _LEGACY_UNCOVERED)
 
-    def resolve_symbols(self, advisory_id: UUID) -> SymbolResolution:
-        """The functions the advisory's fix touched: what its source publishes (Go's OSV
-        imports), else the changed declarations of the fix commits on it and its aliases."""
+    def resolve_symbols(
+        self, advisory_id: UUID, include_fix_commits: bool = False
+    ) -> SymbolResolution:
+        """The advisory's candidate vulnerable functions, each with its source: what its source
+        publishes (Go's OSV imports, RUSTSEC's functions), else what the fix commits on it and its
+        aliases change; `include_fix_commits` reads those commits even when it publishes some.
+        Inputs for analysis tiers and review; nothing here classifies."""
         advisory = self.get_advisory(advisory_id)
         record = self.find_advisory(AdvisoryIdentifier(advisory.identifier))
         if record is None:
             raise NotFoundError(f"advisory {advisory.identifier}: unknown to its source")
-        return _published(record) or self._mined(record)
+        published = _published(record)
+        if published is None:
+            return self._mined(record)
+        if not include_fix_commits:
+            return published
+        mined = self._mined(record)
+        symbols = tuple(dict.fromkeys((*published.symbols, *mined.symbols)))
+        # the mined note explains an unresolved answer; published symbols resolve this one
+        update = {"status": SymbolStatus.RESOLVED, "symbols": symbols, "note": None}
+        return mined.model_copy(update=update)
 
     def _mined(self, record: AdvisoryRecord) -> SymbolResolution:
         assert self._advisories is not None
-        records, unreadable = [record], 0
+        records, gaps = [record], []
         for name in dict.fromkeys((*record.aliases, *record.upstream)):
             try:
                 alias = self._advisories.record(name).data
-            except ServiceError:
-                unreadable += 1
+            except ServiceError as e:
+                gaps.append(f"alias {name}: record unreadable ({e}); the fix may be on it")
                 continue
             records += [alias] if alias else []
         commits, pulls = fix_commits(url for r in records for url in r.references)
         if not commits:
-            if unreadable:
-                note = f"{unreadable} alias record(s) unreadable; the fix may be on one of them"
-                return SymbolResolution(status=SymbolStatus.DEGRADED, note=note)
             note = f"{len(pulls)} pull request reference(s), not followed" if pulls else None
-            return SymbolResolution(status=SymbolStatus.NO_FIX_COMMIT, note=note)
-        sources = self._require_sources()
-        found: dict[str, VulnerableSymbol] = {}
-        unread: list[str] = []
+            status = SymbolStatus.DEGRADED if gaps else SymbolStatus.NO_FIX_COMMIT
+            return SymbolResolution(status=status, gaps=tuple(gaps), note=note)
+        reader = self._require_changed_functions()
+        if len(commits) > MAX_FIX_COMMITS:
+            unread = len(commits) - MAX_FIX_COMMITS
+            gaps.append(f"{unread} fix commit(s) past the first {MAX_FIX_COMMITS} unread")
+        reads = []
         for commit in commits[:MAX_FIX_COMMITS]:
             try:
                 repo = HttpsRepoUrl.parse(f"https://{commit.host}/{commit.repo}", self._hosts)
-                files = sources.commit(repo, commit.sha).data.files
-            except (ValidationError, SourceError):
-                unread.append(commit.url)
+            except ValidationError as e:
+                gaps.append(f"{commit.url}: not a readable forge repository ({e})")
                 continue
-            for symbol in changed_functions(commit.url, [(f.filename, f.patch) for f in files]):
-                known = found.get(symbol.symbol)
-                if known is None or symbol.confidence == SymbolConfidence.HIGH:
-                    found[symbol.symbol] = symbol
-        symbols = tuple(sorted(found.values(), key=lambda s: s.symbol))
+            reads.append(reader.read(repo, commit))
+        package = record.affected[0] if len(record.affected) == 1 else None
+        owner = {"ecosystem": package.ecosystem, "package": package.name} if package else {}
+        symbols = tuple(dict.fromkeys(s.model_copy(update=owner) for r in reads for s in r.symbols))
+        modules = tuple(dict.fromkeys(m for r in reads for m in r.module_changes))
+        gaps += [g for r in reads for g in r.gaps]
         return SymbolResolution(
             status=SymbolStatus.RESOLVED
             if symbols
             else SymbolStatus.DEGRADED
-            if unread
+            if gaps
             else SymbolStatus.NO_SYMBOLS_IN_DIFF,
             symbols=symbols,
+            module_changes=modules,
             fix_commits=tuple(c.url for c in commits[:MAX_FIX_COMMITS]),
-            note=f"unreadable: {', '.join(unread)}"
-            if unread
-            else None
-            if symbols
+            gaps=tuple(dict.fromkeys(gaps)),
+            note=None
+            if symbols or gaps
+            else "module-level changes only"
+            if modules
             else "no changed function: likely a data fix (deny-list, table, version bump)",
         )
 
-    def _require_sources(self) -> SourceProvider:
-        if self._sources is None:
+    def _require_changed_functions(self) -> ChangedFunctions:
+        if self._changed_functions is None:
             raise ConfigError("fix-commit symbols need a source provider (Context wires the forge)")
-        return self._sources
+        return self._changed_functions
 
     def prepare(
         self,
@@ -5274,6 +5290,8 @@ def _published(record: AdvisoryRecord) -> SymbolResolution | None:
             source=SymbolSource.PUBLISHED,
             confidence=SymbolConfidence.HIGH,
             reference=package.symbol_sources.get(symbol, record.source),
+            ecosystem=package.ecosystem,
+            package=package.name,
         )
         for package in record.affected
         for symbol in package.symbols
