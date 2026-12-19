@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 60
     services:
       postgres:
-        image: postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+        image: postgres:19@sha256:063f4a764cad949f953a00cc1495682c3f4cffdf8412b2c9270984041e274027
         env:
           POSTGRES_USER: traust
           POSTGRES_PASSWORD: traust-test-only
@@ -91,7 +91,7 @@ jobs:
     timeout-minutes: 90
     services:
       postgres:
-        image: postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+        image: postgres:19@sha256:063f4a764cad949f953a00cc1495682c3f4cffdf8412b2c9270984041e274027
         env:
           POSTGRES_USER: traust
           POSTGRES_PASSWORD: traust-test-only
@@ -151,7 +151,7 @@ jobs:
     timeout-minutes: 40
     services:
       postgres:
-        image: postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+        image: postgres:19@sha256:063f4a764cad949f953a00cc1495682c3f4cffdf8412b2c9270984041e274027
         env:
           POSTGRES_USER: traust
           POSTGRES_PASSWORD: traust-test-only
