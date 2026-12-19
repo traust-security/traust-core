@@ -7,12 +7,51 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from traust_core.v1.providers.base import Readiness
 from traust_core.v1.providers.tree import TreeFile
 
 Node = Any
+
+
+@runtime_checkable
+class ParseNode(Protocol):
+    """The parts of a tree-sitter node the fix-commit extractor reads."""
+
+    @property
+    def type(self) -> str: ...
+    @property
+    def children(self) -> list[ParseNode]: ...
+    @property
+    def named_children(self) -> list[ParseNode]: ...
+    @property
+    def parent(self) -> ParseNode | None: ...
+    @property
+    def prev_named_sibling(self) -> ParseNode | None: ...
+    @property
+    def start_byte(self) -> int: ...
+    @property
+    def end_byte(self) -> int: ...
+    @property
+    def start_point(self) -> tuple[int, int]: ...
+    @property
+    def end_point(self) -> tuple[int, int]: ...
+    @property
+    def is_missing(self) -> bool: ...
+    @property
+    def has_error(self) -> bool: ...
+    def child_by_field_name(self, name: str, /) -> ParseNode | None: ...
+
+
+class ParseTree(Protocol):
+    @property
+    def root_node(self) -> ParseNode: ...
+
+
+@runtime_checkable
+class Parser(Protocol):
+    def parse(self, source: bytes, /) -> ParseTree: ...
 
 
 def grammar_missing(language: str, package: str) -> str:

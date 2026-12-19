@@ -98,10 +98,10 @@ class _Unparsed(Exception):
 
 @dataclass(frozen=True, slots=True)
 class _Tree:
-    root: syntax.Node
+    root: syntax.ParseNode
     data: bytes
 
-    def text(self, node: syntax.Node | None) -> str:
+    def text(self, node: syntax.ParseNode | None) -> str:
         return self.data[node.start_byte : node.end_byte].decode("utf-8", "replace") if node else ""
 
 
@@ -112,7 +112,7 @@ class ChangedFunctions:
 
     def __init__(self, sources: SourceProvider) -> None:
         self._sources = sources
-        self._parsers: dict[str, syntax.Node | None] = {}
+        self._parsers: dict[str, syntax.Parser | None] = {}
         self._reads: dict[tuple[str, str, str], FixCommitRead] = {}
         self._texts: dict[tuple[str, str, str], str | None] = {}
 
@@ -247,7 +247,7 @@ class ChangedFunctions:
         fallback = _braces(text, lang) if broken else []
         return [*spans, *(_span(n, "", _Kind.UNPARSED) for n in broken)], module, lang, fallback
 
-    def _parser(self, lang: _L, path: str) -> syntax.Node:
+    def _parser(self, lang: _L, path: str) -> syntax.Parser:
         key = "tsx" if path.lower().endswith(".tsx") else lang.value
         if key not in self._parsers:
             self._parsers[key] = _load(lang, key)
@@ -257,7 +257,7 @@ class ChangedFunctions:
         return found
 
 
-def _load(lang: _L, key: str) -> syntax.Node | None:
+def _load(lang: _L, key: str) -> syntax.Parser | None:
     if lang in (_L.JAVASCRIPT, _L.TYPESCRIPT):
         parsers = syntax.js_parsers()
         return None if parsers is None else parsers[key]
@@ -352,7 +352,7 @@ def _python(text: str, path: str) -> tuple[list[_Span], str]:
     return spans, module
 
 
-Node = syntax.Node
+Node = syntax.ParseNode
 _Visit = Callable[[Node, tuple[str, ...]], tuple[_Span | None, tuple[str, ...]]]
 
 
@@ -366,6 +366,10 @@ def _walk(root: Node, visit: _Visit) -> list[_Span]:
             spans.append(span)
         stack.extend((c, inner) for c in node.children)
     return spans
+
+
+def _parent_type(node: Node) -> str:
+    return node.parent.type if node.parent is not None else ""
 
 
 def _span(node: Node, name: str, kind: _Kind) -> _Span:
@@ -418,7 +422,7 @@ def _java(parsed: _Tree, path: str) -> tuple[list[_Span], str]:
         if node.type in _JAVA_TYPES:
             inner = (*scope, parsed.text(node.child_by_field_name("name")))
             return _span(node, owner(inner), _Kind.SCOPE), inner
-        if node.type == "class_body" and node.parent.type not in _JAVA_TYPES:
+        if node.type == "class_body" and _parent_type(node) not in _JAVA_TYPES:
             return None, (*scope, _ANONYMOUS)
         if scope and scope[-1] == _ANONYMOUS:
             return None, scope
@@ -445,13 +449,15 @@ _JS_FIELDS = frozenset({"field_definition", "public_field_definition"})
 
 def _js(parsed: _Tree, path: str) -> tuple[list[_Span], str]:
     def own(node: Node, scope: tuple[str, ...], name: str) -> str:
-        return f"{scope[-1]}.{name}" if scope and node.parent.type == "class_body" else name
+        return f"{scope[-1]}.{name}" if scope and _parent_type(node) == "class_body" else name
 
     def named(node: Node, scope: tuple[str, ...]) -> str | None:
         """A function's name: its own, else what it is bound to; None for an anonymous one."""
         if own_name := node.child_by_field_name("name"):
             return parsed.text(own_name)
         parent = node.parent
+        if parent is None:
+            return None
         bound = {
             "variable_declarator": "name",
             "assignment_expression": "left",
@@ -466,9 +472,10 @@ def _js(parsed: _Tree, path: str) -> tuple[list[_Span], str]:
 
     def visit(node: Node, scope: tuple[str, ...]) -> tuple[_Span | None, tuple[str, ...]]:
         if node.type in _JS_CLASSES:
+            parent = node.parent
             label = node.child_by_field_name("name") or (
-                node.parent.child_by_field_name("name")
-                if node.parent.type == "variable_declarator"
+                parent.child_by_field_name("name")
+                if parent is not None and parent.type == "variable_declarator"
                 else None
             )
             inner = (*scope, parsed.text(label) if label else _ANONYMOUS)
@@ -477,8 +484,8 @@ def _js(parsed: _Tree, path: str) -> tuple[list[_Span], str]:
             name = own(node, scope, parsed.text(node.child_by_field_name("name")))
             return _span(node, name, _Kind.FUNCTION), scope
         if node.type in _JS_FUNCTIONS and node.child_by_field_name("body") is not None:
-            name = named(node, scope)
-            return (_span(node, name, _Kind.FUNCTION) if name else None), scope
+            bound_name = named(node, scope)
+            return (_span(node, bound_name, _Kind.FUNCTION) if bound_name else None), scope
         return None, scope
 
     return _walk(parsed.root, visit), str(PurePosixPath(path).with_suffix(""))
@@ -638,8 +645,8 @@ def _cpp(tree: _Tree, path: str) -> tuple[list[_Span], str]:
             label = re.sub(r"<.*>", "", tree.text(node.child_by_field_name("name")), flags=re.S)
             inner = (*scope, label.strip() or _ANONYMOUS)
             return _span(node, "::".join(inner), _Kind.SCOPE), inner
-        if node.type == "function_definition" and (name := _declared(tree, node)):
-            return _span(node, "::".join((*scope, name)), _Kind.FUNCTION), scope
+        if node.type == "function_definition" and (declared := _declared(tree, node)):
+            return _span(node, "::".join((*scope, declared)), _Kind.FUNCTION), scope
         return None, scope
 
     return _walk(tree.root, visit), str(PurePosixPath(path).with_suffix(""))

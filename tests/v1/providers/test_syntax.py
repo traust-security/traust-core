@@ -41,3 +41,16 @@ def test_a_grammar_that_wont_load_names_its_gap(
 def test_the_code_facts_service_reports_grammar_readiness(tmp_path: Path) -> None:
     readiness = Context(Config(home=tmp_path)).services().code_facts.grammar_readiness()
     assert readiness == syntax.grammar_readiness()
+
+
+@pytest.mark.parametrize(
+    "loader", ["java_parser", "rust_parser", "ruby_parser", "go_parser", "c_parser", "cpp_parser"]
+)
+def test_every_grammar_yields_the_parser_and_nodes_the_extractor_types_against(
+    loader: str,
+) -> None:
+    parser = getattr(syntax, loader)()
+    assert isinstance(parser, syntax.Parser)
+    root = parser.parse(b"x")
+    assert isinstance(root.root_node, syntax.ParseNode)
+    assert all(isinstance(n, syntax.ParseNode) for n in syntax.walk(root.root_node))
