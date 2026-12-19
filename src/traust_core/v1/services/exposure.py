@@ -56,6 +56,7 @@ from traust_core.v1.models.cvss import (
     CvssSource,
     CvssV2Quote,
     FindingPackage,
+    VexStatus,
     csaf_scores,
     csaf_statuses,
     cve_list_scores,
@@ -94,6 +95,7 @@ from traust_core.v1.models.dependencies import (
     ExposureRollup,
     ExposureSeriesPoint,
     ExposureWindow,
+    FailureReason,
     FeedName,
     FixUptake,
     FixUptakeState,
@@ -2649,6 +2651,11 @@ class ExposureService:
         if osv is not None and (failure := osv_tool.scan_failure(osv)) is not None:
             gaps.append(ScannerGap(scanner=MatchScanner.OSV, failure=failure))
             osv = None
+        if fork_lag is not None and fork_lag.upstreams and fork_lag.network != "ok":
+            # its upstreams' advisories weren't all looked up: unknown, never no matches
+            skipped = fork_lag.network == "skipped"
+            failed = FailureReason.COVERAGE_UNKNOWN if skipped else FailureReason.ERROR
+            gaps.append(ScannerGap(scanner=MatchScanner.FORK_LAG, failure=failed))
         matches, leads = ExposureService.scanner_matches(osv, grype, govulncheck, fork_lag)
         return matches, leads, gaps
 
@@ -2760,7 +2767,7 @@ class ExposureService:
             if not read_only:
                 try:
                     keep = self.keep_documents(source, wanted)
-                except (ServiceError, NotFoundError, ValidationError) as e:
+                except (ServiceError, NotFoundError, ValidationError, IntegrityError) as e:
                     refused = dict.fromkeys(wanted, _log_safe(str(e)))
                 else:
                     # a 404 is the source holding no document: an absence, never a gap
@@ -2807,31 +2814,34 @@ class ExposureService:
         package = FindingPackage.of(
             first.ecosystem, package_name(first.ecosystem, first.module), first.distribution
         )
-        shown = authority_cvss(
-            effective([s for i in identifiers for s in kept.scores.get(i, ())], package)
-        )
-        v2 = () if shown.selected else tuple(q for i in identifiers for q in kept.v2.get(i, ()))
-        gaps = {g for i in identifiers for g in kept.gaps.get(i, ())}
-        vendor: tuple[VexStatement, ...] = ()
+        shown = authority_cvss(effective([s for i in identifiers for s in kept.scores[i]], package))
+        v2 = () if shown.selected else tuple(q for i in identifiers for q in kept.v2[i])
+        # the pre-scan's gap first: it carries the error a later read of the same document lacks
+        gaps = {(g.source, g.identifier, g.reason): g for i in identifiers for g in kept.gaps[i]}
+        vendor: dict[tuple[str, str, VexStatus], VexStatement] = {}
         if package is not None:
-            reading = self.vex_status(
-                record.identifier if record is not None else first.advisory,
-                package,
-                first.installed_version,
-            )
-            vendor = reading.statements
-            for unreadable in reading.unreadable:
-                source, _, identifier = unreadable.partition(":")
-                reason = DocumentGapReason.UNREADABLE
-                gaps.add(DocumentGap(source=source, identifier=identifier, reason=reason))
+            for cve in (i for i in identifiers if _CVE_ID.fullmatch(i)):
+                key = (cve, package, first.installed_version)
+                if key not in kept.vendor:
+                    kept.vendor[key] = self.vex_status(AdvisoryIdentifier(cve), *key[1:])
+                reading = kept.vendor[key]
+                for stated in reading.statements:
+                    vendor.setdefault((stated.document, stated.product_id, stated.status), stated)
+                for unreadable in reading.unreadable:
+                    source, _, identifier = unreadable.partition(":")
+                    reason = DocumentGapReason.UNREADABLE
+                    gaps.setdefault(
+                        (source, identifier, reason),
+                        DocumentGap(source=source, identifier=identifier, reason=reason),
+                    )
         update: dict[str, object] = {
             "cvss": MatchCvss(**dict(shown), v2=v2),
-            "vendor": vendor,
-            "document_gaps": tuple(sorted(gaps, key=lambda g: (g.source, g.identifier, g.reason))),
+            "vendor": tuple(vendor.values()),
+            "document_gaps": tuple(gaps[k] for k in sorted(gaps)),
         }
         # NEED(cvss-platform): a vendor statement eliminates once Core records the finding's
         # release and the statement is for it (D50); until then it only keeps the match open.
-        cleared = [s.product_id for s in vendor if s.clears]
+        cleared = [s.product_id for s in vendor.values() if s.clears]
         if result.outcome is MatchOutcome.FINDING and cleared:
             update["unverified"] = True
             update["rationale"] = (
@@ -5342,12 +5352,14 @@ def _in_range(
 
 @dataclass
 class _KeptDocuments:
-    """The pre-scan's read of each advisory name's kept documents: scores, NVD's CVSS 2 quotes
-    and gaps."""
+    """The pre-scan's read of each advisory name's kept documents: scores, NVD's CVSS 2 quotes,
+    gaps and vendor statements."""
 
     scores: defaultdict[str, list[CvssScore]] = field(default_factory=lambda: defaultdict(list))
     v2: defaultdict[str, list[CvssV2Quote]] = field(default_factory=lambda: defaultdict(list))
     gaps: defaultdict[str, list[DocumentGap]] = field(default_factory=lambda: defaultdict(list))
+    # each CVE's vendor statements for one package and version, read once per run
+    vendor: dict[tuple[str, FindingPackage, Version], VexReading] = field(default_factory=dict)
 
     def gap(
         self, source: str, identifiers: Iterable[str], reason: DocumentGapReason, error: str | None

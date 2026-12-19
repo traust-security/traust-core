@@ -583,9 +583,8 @@ class _NvdMetric(Dto):
 
 
 class _NvdMetrics(Dto):
-    """The CVSS blocks only (CVSS 2 only for `nvd_v2_quotes`); NVD's SSVC is not read."""
+    """The CVSS blocks only; NVD's other metrics (SSVC, CVSS 2) are not read."""
 
-    v2: tuple[_NvdMetric, ...] = Field((), alias="cvssMetricV2")
     v31: tuple[_NvdMetric, ...] = Field((), alias="cvssMetricV31")
     v30: tuple[_NvdMetric, ...] = Field((), alias="cvssMetricV30")
     v40: tuple[_NvdMetric, ...] = Field((), alias="cvssMetricV40")
@@ -915,14 +914,32 @@ class CvssV2Quote(Model):
         return canonical_decimal(value)
 
 
+class _NvdV2Metrics(Dto):
+    v2: tuple[_NvdMetric, ...] = Field((), alias="cvssMetricV2")
+
+
+class _NvdV2Cve(_NvdCve):
+    """Parsed apart from `_NvdCve`, so a bad CVSS 2 block never costs a record its scores."""
+
+    v2_metrics: _NvdV2Metrics = Field(default_factory=_NvdV2Metrics, alias="metrics")
+
+
+class _NvdV2Vulnerability(Dto):
+    cve: _NvdV2Cve
+
+
+class _NvdV2Record(Dto):
+    vulnerabilities: tuple[_NvdV2Vulnerability, ...]
+
+
 def nvd_v2_quotes(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[CvssV2Quote, ...]:
     """An NVD CVE record's CVSS 2 statements, attributed as `nvd_scores` attributes; one whose
     stated score isn't the one its vector computes is left out, as `score_of` refuses one."""
-    record = _parsed(_NvdRecord, raw, "an NVD API 2.0 CVE record")
+    record = _parsed(_NvdV2Record, raw, "an NVD API 2.0 CVE record")
     found: dict[tuple[object, ...], CvssV2Quote] = {}
     for vulnerability in record.vulnerabilities:
         cve = vulnerability.cve
-        for metric in cve.metrics.v2:
+        for metric in cve.v2_metrics.v2:
             source = _nvd_source(metric, cve)
             stated = _bounded(metric.data.stated)
             if source is None or metric.data.version != "2.0" or stated is None:

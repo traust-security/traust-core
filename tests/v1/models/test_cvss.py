@@ -1492,3 +1492,15 @@ def test_nvd_cvss_2_statements_are_quoted_attributed_and_checked_never_ranked() 
         (CvssSource.CNA, v2, "7.5"),
     ]
     assert nvd_scores(raw) == ()  # a CVSS 2 statement ranks nowhere
+
+
+def test_a_malformed_cvss_2_block_never_costs_nvd_its_ranked_scores() -> None:
+    v31 = {"version": "3.1", "vectorString": V31_CRIT, "baseScore": 9.8}
+    metrics = {
+        "cvssMetricV31": [{"source": "nvd@nist.gov", "type": "Primary", "cvssData": v31}],
+        "cvssMetricV2": [{"source": "nvd@nist.gov", "type": "Primary", "cvssData": {}}],
+    }
+    raw = json.dumps({"vulnerabilities": [{"cve": {"id": "CVE-2099-0405", "metrics": metrics}}]})
+    assert [s.source for s in nvd_scores(raw.encode())] == [CvssSource.NIST]
+    with pytest.raises(ValidationError):
+        nvd_v2_quotes(raw.encode())

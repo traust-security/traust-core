@@ -1775,7 +1775,6 @@ class MatchCvss(AuthorityCvss):
 
     v2: tuple[CvssV2Quote, ...] = ()
 
-    @computed_field  # type: ignore[prop-decorator]
     @property
     def unscored(self) -> bool:
         """No 3.x or 4.0 statement: filed at medium with no vector, quoting `v2` (plan step 3)."""

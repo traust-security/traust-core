@@ -28,6 +28,7 @@ from traust_core.v1.models.dependencies import (
     DocumentGapReason,
     ImpactState,
     MatchAdjudication,
+    MatchAdjudications,
     MatchOutcome,
     MatchScanner,
     ScannerMatch,
@@ -39,7 +40,7 @@ from traust_core.v1.providers.base import ProviderRegistry
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.feeds import FeedProvider, FeedSource
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
-from traust_core.v1.repositories.objects import InMemoryObjectStore
+from traust_core.v1.repositories.objects import InMemoryObjectStore, ObjectKey
 from traust_core.v1.services.exposure import ExposureService, StoredPackages
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 from traust_core.v1.services.portfolio import PortfolioPolicy, PortfolioService
@@ -399,7 +400,7 @@ def test_a_fork_lag_match_is_scored_and_filed_unverified_never_eliminated(
         advisories=(PARSE_KIT,),
     )
     untracked = upstream.model_copy(update={"package": "@acme/other-kit", "tracked_version": None})
-    fact = ForkLagFact(upstreams=(upstream, untracked))
+    fact = ForkLagFact(upstreams=(upstream, untracked), network="ok")
     matches, leads, gaps = ExposureService.scanner_inputs(fork_lag=fact)
     assert [(m.scanner, m.fork, m.locations) for m in matches] == [
         (MatchScanner.FORK_LAG, True, ("third_party/parse-kit/package.json:3",))
@@ -447,3 +448,80 @@ def test_a_keep_failure_names_the_status_the_source_answered(
     )
     [failure] = service.keep_documents("nvd", [CVE]).failed
     assert failure.status == status
+
+
+@pytest.mark.parametrize(
+    ("network", "failure"), [("skipped", "coverage_unknown"), ("error: HTTP 503", "error")]
+)
+def test_a_fork_lag_input_that_didnt_look_up_advisories_is_a_gap_never_no_matches(
+    network: str, failure: str
+) -> None:
+    upstream = ForkUpstream(
+        identity="example.test/acme/parse-kit",
+        package=KIT,
+        ecosystem=Ecosystem.NPM,
+        tracked_version=Version("2.3.0"),
+    )
+    _, _, gaps = ExposureService.scanner_inputs(
+        fork_lag=ForkLagFact(upstreams=(upstream,), network=network)
+    )
+    assert [(g.scanner, g.failure.value) for g in gaps] == [(MatchScanner.FORK_LAG, failure)]
+    assert ExposureService.scanner_inputs(fork_lag=ForkLagFact(network="skipped"))[2] == []
+
+
+def test_a_document_two_reads_find_unreadable_is_one_gap_with_its_error(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head, http = world(engine, tmp_path)
+    serve(http, vex=csaf(CVE, {"known_affected": ["EXP-9:parse-kit"]}))
+    service.refresh_documents("vex", [CVE])
+    kept = service.stored_document("vex", CVE)
+    assert kept is not None
+    key = next(k for k in service._objects._blobs if kept.digest in str(k))  # type: ignore[attr-defined]
+    service._objects._blobs[key] = b'{"tampered": 1}'  # type: ignore[attr-defined]
+    for _ in range(3):  # any process, any hash seed: one gap, the pre-scan's own
+        [result] = service.adjudicate(head, [match()], read_only=True).results
+        vex_gaps = [g for g in result.document_gaps if g.source == "vex"]
+        assert [(g.reason, g.error is not None) for g in vex_gaps] == [
+            (DocumentGapReason.UNREADABLE, True)
+        ]
+
+
+def test_a_write_run_reads_an_unreadable_manifest_as_a_gap_never_an_error(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head, http = world(engine, tmp_path)
+    served_daily(http)
+    daily(service)
+    serve(http)
+    with SqlTraustUnitOfWork(engine) as uow:
+        latest = uow.feed_snapshots.latest("nvd-documents")
+        assert latest is not None
+        uri = uow.artifacts.get(latest.artifact_id).uri
+    service._objects.put(ObjectKey.parse(uri), b'{"tampered": 1}')  # type: ignore[attr-defined]
+    [result] = service.adjudicate(head, [match()]).results
+    assert [(g.source, g.reason) for g in result.document_gaps if g.source == "nvd"] == [
+        ("nvd", DocumentGapReason.UNREADABLE)
+    ]
+
+
+def test_a_read_only_run_reads_vendor_statements_through_a_cve_alias(
+    engine: Engine, tmp_path: Path
+) -> None:
+    by_ghsa = PARSE_KIT.model_copy(update={"identifier": GHSA, "aliases": (CVE,)})
+    service, head, http = world(engine, tmp_path, by_ghsa)
+    serve(http, vex=csaf(CVE, {"known_affected": ["EXP-9:parse-kit"]}))
+    service.refresh_documents("vex", [CVE])
+    [result] = service.adjudicate(head, [match(advisory=GHSA)], read_only=True).results
+    assert [(s.product_id, s.status) for s in result.vendor] == [
+        ("EXP-9:parse-kit", VexStatus.AFFECTED)
+    ]
+
+
+def test_an_adjudication_round_trips_through_its_own_json(engine: Engine, tmp_path: Path) -> None:
+    service, head, http = world(engine, tmp_path)
+    served_daily(http)
+    daily(service)
+    serve(http, vex=csaf(CVE, {"known_affected": ["EXP-9:parse-kit"]}))
+    answer = service.adjudicate(head, [match()])
+    assert MatchAdjudications.model_validate_json(answer.model_dump_json()) == answer
