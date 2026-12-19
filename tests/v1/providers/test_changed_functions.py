@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 
 import pytest
@@ -739,3 +740,8 @@ def test_an_unparseable_replacement_is_a_gap_on_both_sides() -> None:
         f"{URL}: src/bad.c (old): line(s) 4 unparseable as c",
         f"{URL}: src/bad.c (new): line(s) 4 unparseable as c",
     )
+
+
+def test_region_kinds_are_a_closed_string_set() -> None:
+    assert issubclass(changed_functions._Kind, StrEnum)
+    assert [k.value for k in changed_functions._Kind] == ["function", "scope", "test", "unparsed"]

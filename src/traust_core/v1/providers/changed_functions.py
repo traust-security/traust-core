@@ -9,7 +9,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import StrEnum
 from pathlib import PurePosixPath
 
 from traust_core.v1.errors import ServiceError, ValidationError
@@ -77,11 +77,11 @@ _GRAMMARS = {
 _TOLERANT = frozenset({_L.C, _L.CPP})
 
 
-class _Kind(Enum):
-    FUNCTION = auto()
-    SCOPE = auto()  # a class, module or impl: code in it outside a function is module-level
-    TEST = auto()
-    UNPARSED = auto()
+class _Kind(StrEnum):
+    FUNCTION = "function"
+    SCOPE = "scope"  # a class, module or impl: code in it outside a function is module-level
+    TEST = "test"
+    UNPARSED = "unparsed"
 
 
 @dataclass(frozen=True, slots=True)
