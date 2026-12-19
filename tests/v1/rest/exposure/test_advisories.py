@@ -197,9 +197,10 @@ def test_including_fix_commits_reads_them_beside_the_published_symbols(
         found.advisory_id, include_fix_commits=True
     )
     same_as_in_process(both.json(), in_process)
-    assert [(s["symbol"], s["source"]) for s in both.json()["symbols"]] == [
-        ("smallvec::SmallVec::insert_many", "published"),
-        ("SmallVec::insert_many", "fix_commit"),
+    assert [(s["symbol"], s["source"], s["side"]) for s in both.json()["symbols"]] == [
+        ("smallvec::SmallVec::insert_many", "published", None),
+        ("SmallVec::insert_many", "fix_commit", "old"),
+        ("SmallVec::insert_many", "fix_commit", "new"),
     ]
     published = client.get(url, headers=auth).json()
     assert [s["source"] for s in published["symbols"]] == ["published"]

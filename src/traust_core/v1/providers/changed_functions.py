@@ -142,7 +142,14 @@ class ChangedFunctions:
                     f"{url}: {file.filename}: no patch from the forge (binary or too large)"
                 )
                 continue
-            for side, lines in zip(DiffSide, changed_lines(file.patch), strict=True):
+            old_lines, new_lines, replaced = changed_lines(file.patch)
+            seen_old: set[str] = set()
+            groups = (
+                (DiffSide.OLD, old_lines),
+                (DiffSide.NEW, new_lines),
+                (DiffSide.NEW, replaced),
+            )
+            for group, (side, lines) in enumerate(groups):
                 if not lines:
                     continue
                 old = side is DiffSide.OLD
@@ -161,6 +168,11 @@ class ChangedFunctions:
                         found_kind, found_name = _enclosing(fallback, line, module)
                         if found_kind is _Kind.FUNCTION:
                             kind, name, confidence = found_kind, found_name, SymbolConfidence.LOW
+                    if old:
+                        seen_old.add(name)
+                    # a replacement's added lines speak only for what the removed lines didn't
+                    elif group == 2 and name in seen_old:
+                        continue
                     if kind is _Kind.UNPARSED:
                         unparsed.append(line)
                     elif kind is _Kind.FUNCTION:
@@ -242,39 +254,42 @@ def _load(lang: _L, key: str) -> syntax.Node | None:
     }[lang]()
 
 
-def changed_lines(patch: str) -> tuple[set[int], set[int]]:
-    """(old, new) line numbers a unified diff changes: a hunk's removed lines on the old side, a
-    hunk that only adds on the new side. Blank lines carry no code and are not counted."""
+def changed_lines(patch: str) -> tuple[set[int], set[int], set[int]]:
+    """(old, new, replaced) line numbers a unified diff changes, per run of changed lines: a run's
+    removed lines on the old side; a run that only adds on the new side; and the added lines of a
+    run that also removes, on the new side. Blank lines carry no code and are not counted."""
     old: set[int] = set()
     new: set[int] = set()
+    replaced: set[int] = set()
     removed: list[int] = []
     added: list[int] = []
     o = n = 0
     in_hunk = False
 
     def flush() -> None:
-        if removed:
-            old.update(removed)
-        else:
-            new.update(added)
+        old.update(removed)
+        (replaced if removed else new).update(added)
+        removed.clear()
+        added.clear()
 
     for line in patch.splitlines():
         if m := _HUNK.match(line):
             flush()
-            removed, added, in_hunk = [], [], True
+            in_hunk = True
             o, n = int(m[1]), int(m[2])
         elif not in_hunk or line.startswith("\\"):
             continue
         elif line.startswith("-"):
-            removed += [o] if line[1:].strip() else []
+            removed.extend([o] if line[1:].strip() else [])
             o += 1
         elif line.startswith("+"):
-            added += [n] if line[1:].strip() else []
+            added.extend([n] if line[1:].strip() else [])
             n += 1
         else:
+            flush()
             o, n = o + 1, n + 1
     flush()
-    return old, new
+    return old, new, replaced
 
 
 def _enclosing(spans: list[_Span], line: int, module: str) -> tuple[_Kind | None, str]:

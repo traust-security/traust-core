@@ -1275,10 +1275,12 @@ def test_published_and_fix_commit_candidates_come_back_together_each_with_its_so
     assert [s.source for s in resolved(exposure, "RUSTSEC-2021-0003").symbols] == ["published"]
     found = resolved(exposure, "RUSTSEC-2021-0003", include_fix_commits=True)
     assert found.status == "resolved" and found.gaps == ()
-    assert [(s.symbol, s.source, s.reference, s.language, s.package) for s in found.symbols] == [
-        ("smallvec::SmallVec::insert_many", "published", record.source, None, "smallvec"),
-        ("SmallVec::insert_many", "fix_commit", forge.doc["url"], "rust", "smallvec"),
+    assert [(s.symbol, s.source, s.side, s.language, s.package) for s in found.symbols] == [
+        ("smallvec::SmallVec::insert_many", "published", None, None, "smallvec"),
+        ("SmallVec::insert_many", "fix_commit", "old", "rust", "smallvec"),
+        ("SmallVec::insert_many", "fix_commit", "new", "rust", "smallvec"),
     ]
+    assert {s.reference for s in found.symbols[1:]} == {forge.doc["url"]}
 
 
 def test_a_module_level_fix_is_reported_apart_with_the_gaps_its_files_left(

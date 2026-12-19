@@ -65,7 +65,13 @@ def functions(read: FixCommitRead) -> list[tuple[str, str | None, str | None, st
 @pytest.mark.parametrize(
     ("name", "found"),
     [
-        ("smallvec-RUSTSEC-2021-0003", [("SmallVec::insert_many", "rust", "old", "src/lib.rs")]),
+        (
+            "smallvec-RUSTSEC-2021-0003",
+            [
+                ("SmallVec::insert_many", "rust", "old", "src/lib.rs"),
+                ("SmallVec::insert_many", "rust", "new", "src/lib.rs"),
+            ],
+        ),
         (
             "requests-CVE-2023-32681",
             [
@@ -77,7 +83,10 @@ def functions(read: FixCommitRead) -> list[tuple[str, str | None, str | None, st
                 )
             ],
         ),
-        ("zlib-CVE-2022-37434", [("inflate", "c", "old", "inflate.c")]),
+        (
+            "zlib-CVE-2022-37434",
+            [("inflate", "c", "old", "inflate.c"), ("inflate", "c", "new", "inflate.c")],
+        ),
         (
             "exiv2-CVE-2021-29457",
             [("Exiv2::Jp2Image::doWriteMetadata", "cpp", "new", "src/jp2image.cpp")],
@@ -137,7 +146,7 @@ def test_a_forge_failure_is_a_gap_never_an_empty_read() -> None:
 
 PY = "src/pkg/mod.py"
 PY_TEXT = "def f():\n    return 1\n"
-REMOVES_LINE_2 = "@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2"
+REMOVES_LINE_2 = "@@ -1,2 +1,1 @@\n def f():\n-    return 1"
 
 
 @pytest.mark.parametrize(
@@ -219,21 +228,63 @@ def test_a_renamed_file_is_read_under_its_old_name_on_the_old_side() -> None:
 
 
 @pytest.mark.parametrize(
-    ("patch", "old", "new"),
+    ("patch", "old", "new", "replaced"),
     [
-        ("@@ -10,3 +10,3 @@ def f():\n a\n-b\n+c\n d", {11}, set()),
-        ("@@ -10,2 +10,4 @@\n a\n+b\n+\n+c\n d", set(), {11, 13}),
-        ("@@ -1 +1 @@\n-\n+x", set(), {1}),
-        ("@@ -1,2 +1,2 @@\n-a\n\\ No newline at end of file\n+a\n b", {1}, set()),
-        ("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -5 +5 @@\n-x\n+y", {5}, set()),
-        ("@@ -1,1 +1,2 @@\n a\n+b\n@@ -9,2 +10,1 @@\n-c\n d", {9}, {2}),
-        ("", set(), set()),
+        ("@@ -10,3 +10,3 @@ def f():\n a\n-b\n+c\n d", {11}, set(), {11}),
+        ("@@ -10,2 +10,4 @@\n a\n+b\n+\n+c\n d", set(), {11, 13}, set()),
+        ("@@ -1 +1 @@\n-\n+x", set(), {1}, set()),
+        ("@@ -1,2 +1,2 @@\n-a\n\\ No newline at end of file\n+a\n b", {1}, set(), {1}),
+        ("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -5 +5 @@\n-x\n+y", {5}, set(), {5}),
+        ("@@ -1,1 +1,2 @@\n a\n+b\n@@ -9,2 +10,1 @@\n-c\n d", {9}, {2}, set()),
+        ("@@ -1,4 +1,5 @@\n a\n-b\n+B\n c\n+d\n e", {2}, {4}, {2}),
+        ("", set(), set(), set()),
     ],
 )
-def test_changed_lines_put_removals_on_the_old_side_and_pure_additions_on_the_new(
-    patch: str, old: set[int], new: set[int]
+def test_changed_lines_split_each_run_into_removals_additions_and_replacements(
+    patch: str, old: set[int], new: set[int], replaced: set[int]
 ) -> None:
-    assert changed_lines(patch) == (old, new)
+    assert changed_lines(patch) == (old, new, replaced)
+
+
+MIXED = """def a():
+    return 1
+
+
+def b():
+    return 2
+"""
+MIXED_FIXED = """def a():
+    return 10
+
+
+def b():
+    log()
+    return 2
+"""
+
+
+def test_one_hunk_changing_two_functions_names_both() -> None:
+    patch = (
+        "@@ -1,6 +1,7 @@\n def a():\n-    return 1\n+    return 10\n \n \n def b():"
+        "\n+    log()\n     return 2"
+    )
+    contents = {f"{PARENT}/{PY}": MIXED, f"{SHA}/{PY}": MIXED_FIXED}
+    read = synthetic([CommitFile(filename=PY, patch=patch)], contents)
+    assert functions(read) == [
+        ("pkg.mod.a", "python", "old", PY),
+        ("pkg.mod.b", "python", "new", PY),
+    ]
+
+
+def test_a_comment_replaced_by_a_function_names_the_new_function() -> None:
+    patch = "@@ -1,2 +1,3 @@\n import os\n-# TODO: guard\n+def guard():\n+    return os"
+    contents = {
+        f"{PARENT}/{PY}": "import os\n# TODO: guard\n",
+        f"{SHA}/{PY}": "import os\ndef guard():\n    return os\n",
+    }
+    read = synthetic([CommitFile(filename=PY, patch=patch)], contents)
+    assert functions(read) == [("pkg.mod.guard", "python", "new", PY)]
+    assert [(m.scope, m.side) for m in read.module_changes] == [("pkg.mod", "old")]
 
 
 def added(path: str, text: str, line: int) -> FixCommitRead:
@@ -608,8 +659,8 @@ def test_a_header_struct_with_member_functions_or_a_base_is_cpp(
 
 
 def test_a_brace_fallback_name_is_low_confidence() -> None:
-    [symbol] = recorded("zlib-CVE-2022-37434").symbols
-    assert (symbol.symbol, symbol.confidence) == ("inflate", "low")
+    found = {(s.symbol, s.confidence) for s in recorded("zlib-CVE-2022-37434").symbols}
+    assert found == {("inflate", "low")}
     parsed = [s.confidence for s in recorded("exiv2-CVE-2021-29457").symbols]
     assert parsed == ["medium"]
 
