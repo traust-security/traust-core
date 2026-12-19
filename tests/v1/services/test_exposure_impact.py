@@ -1148,12 +1148,13 @@ def mining(
     *records: AdvisoryRecord,
     lookup: Lookup | None = None,
     kept: Mapping[str, bytes] | None = None,
+    served: Mapping[str, bytes] | None = None,
 ) -> ExposureService:
     """An exposure service whose advisory documents are kept: by default each record's, as OSV
-    serves it; `kept` names exactly which documents are."""
+    serves it; `kept` names exactly which documents are, `served` what OSV would answer later."""
     uow = SqlTraustUnitOfWork(engine)
     documents = kept if kept is not None else {r.identifier: osv_document(r) for r in records}
-    http = OsvHttp(documents)
+    http = OsvHttp({**documents, **(served or {})})
     exposure = ExposureService(
         uow,
         FindingIntake(uow, IdentityPolicy(), TaxonomyPolicy(), packages=StoredPackages()),
@@ -1998,3 +1999,89 @@ def test_each_symbol_cites_the_alias_document_that_published_it(engine: Engine) 
         "lib.B": by_ghsa,
         "lib.C": by_go,
     }
+
+
+OTHER_GHSA, OTHER_OSV = "GHSA-2234-cccc-cccc", "RUSTSEC-2026-0001"
+# the daily refresh has run for both sources, with other advisories' documents
+DAILY = {
+    OTHER_GHSA: json.dumps({"id": OTHER_GHSA}).encode(),
+    OTHER_OSV: json.dumps({"id": OTHER_OSV}).encode(),
+}
+
+
+def prepared_from(
+    engine: Engine,
+    tmp_path: Path,
+    advisory: AdvisoryRecord,
+    *,
+    kept: Mapping[str, bytes],
+    served: Mapping[str, bytes],
+) -> tuple[ImpactInput, ExposureService]:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    exposure = mining(
+        engine, Forge({"abc1234": LIB_PATCH}, LIB_FILES), advisory, kept=kept, served=served
+    )
+    exposure.ingest_sbom(
+        json.dumps(
+            {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:maven/org.lib/lib@1.0.0"}]}
+        ).encode(),
+        app.id,
+    )
+    (tmp_path / "App.java").write_text(
+        "import org.lib.Parser;\nclass App { void f() { p.parse(x); } }\n"
+    )
+    record = exposure.find_advisory(advisory.identifier)
+    assert record is not None and record.advisory_id is not None
+    [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
+    return prepared, exposure
+
+
+def test_the_impact_path_keeps_an_unkept_advisory_then_mines_it_as_the_live_path_did(
+    engine: Engine, tmp_path: Path
+) -> None:
+    advisory = maven("GHSA-2235-cccc-cccc", references=(FIX,))
+    served = {advisory.identifier: osv_document(advisory)}
+    prepared, exposure = prepared_from(engine, tmp_path, advisory, kept=DAILY, served=served)
+    # development's live read gave exactly this for the same fix commit
+    assert prepared.evidence.symbol_usage_scan == "symbols_used"
+    assert prepared.document("1").metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
+    assert prepared.symbols is not None and prepared.symbols.gaps == ()
+    assert exposure.stored_document("ghsa", advisory.identifier) is not None
+
+
+def test_a_failed_keep_is_a_gap_and_prepare_still_returns(engine: Engine, tmp_path: Path) -> None:
+    advisory = maven("GHSA-2236-cccc-cccc", references=(FIX,))
+    prepared, _ = prepared_from(engine, tmp_path, advisory, kept=DAILY, served={})
+    assert prepared.symbols is not None and prepared.symbols.symbols == ()
+    assert prepared.symbols.gaps == (
+        "GHSA-2236-cccc-cccc: not kept in ghsa (HTTP 404)",
+        unkept("GHSA-2236-cccc-cccc", "ghsa"),
+    )
+    assert prepared.evidence.symbol_usage_scan is None
+
+
+def test_no_manifest_before_the_first_daily_refresh_is_a_gap(
+    engine: Engine, tmp_path: Path
+) -> None:
+    advisory = maven("GHSA-2237-cccc-cccc", references=(FIX,))
+    served = {advisory.identifier: osv_document(advisory)}
+    prepared, exposure = prepared_from(engine, tmp_path, advisory, kept={}, served=served)
+    assert prepared.symbols is not None and prepared.symbols.symbols == ()
+    [not_kept, unread] = prepared.symbols.gaps
+    assert not_kept.startswith("GHSA-2237-cccc-cccc: not kept (ghsa: no documents kept yet")
+    assert unread == unkept("GHSA-2237-cccc-cccc", "ghsa")
+    assert exposure.osv_http.asked == []  # type: ignore[attr-defined]
+
+
+def test_an_alias_a_kept_record_states_is_kept_then_read(engine: Engine, tmp_path: Path) -> None:
+    cve = "CVE-2026-20001"
+    live = maven("GHSA-2238-cccc-cccc")  # the live record names no alias and no fix
+    served = {
+        live.identifier: osv_document(maven(live.identifier, aliases=(cve,))),
+        cve: osv_document(maven(cve, references=(FIX,))),
+    }
+    prepared, exposure = prepared_from(engine, tmp_path, live, kept=DAILY, served=served)
+    assert prepared.document("1").metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
+    assert prepared.symbols is not None and prepared.symbols.gaps == ()
+    assert exposure.stored_document("osv-record", cve) is not None

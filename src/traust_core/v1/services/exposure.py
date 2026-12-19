@@ -1011,9 +1011,13 @@ class ExposureService:
         update = {"status": SymbolStatus.RESOLVED, "symbols": symbols, "note": None}
         return mined.model_copy(update=update)
 
-    def _kept_records(self, names: Iterable[str]) -> tuple[list[AdvisoryRecord], list[str]]:
+    def _kept_records(
+        self, names: Iterable[str], keep: bool = False
+    ) -> tuple[list[AdvisoryRecord], list[str]]:
         """The OSV records kept for these names and every alias or upstream id they state, each
-        read from the source that keeps it; a name with no readable kept document is a gap."""
+        read from the source that keeps it; a name with no readable kept document is a gap.
+        `keep` first adds each name's document to its source (`keep_documents`, the impact
+        path's pre-scan): a failed keep is a gap, never a live read of the record."""
         records: list[AdvisoryRecord] = []
         gaps: list[str] = []
         pending, seen = list(names), set()
@@ -1024,6 +1028,8 @@ class ExposureService:
             )
             pending = []
             for source, ids in routed:
+                if keep and (wanted := [i for i in ids if i.upper() not in seen]):
+                    gaps += self._keep_named(source, wanted)
                 for name in ids:
                     if name.upper() in seen:
                         continue
@@ -1035,6 +1041,18 @@ class ExposureService:
                         records.append(record)
                         pending += [*record.aliases, *record.upstream]
         return records, gaps
+
+    def _keep_named(self, source: str, names: Sequence[str]) -> list[str]:
+        """Add these names' documents to the source's manifest; each one not kept, a gap."""
+        if source not in self._feed_sources.names():
+            return []  # the read names the unregistered source
+        try:
+            kept = self.keep_documents(source, names)
+        except NotFoundError as e:  # no manifest before the source's first daily refresh
+            return [f"{', '.join(names)}: not kept ({_log_safe(str(e))})"]
+        except (ServiceError, ValidationError) as e:
+            return [f"{', '.join(names)}: not kept in {source} ({_log_safe(str(e))})"]
+        return [f"{f.identifier}: not kept in {source} ({f.error})" for f in kept.failed]
 
     def _kept_record(self, source: str, name: str) -> tuple[AdvisoryRecord | None, str | None]:
         if source not in self._feed_sources.names():
@@ -1264,7 +1282,9 @@ class ExposureService:
                 None
                 if package.ecosystem == Ecosystem.GO
                 else self._mined(
-                    *self._kept_records((record.identifier, *record.aliases, *record.upstream))
+                    *self._kept_records(
+                        (record.identifier, *record.aliases, *record.upstream), keep=True
+                    )
                 )
                 if len(record.affected) == 1
                 else SymbolResolution(status=SymbolStatus.DEGRADED, note=SHARED_FIX)
