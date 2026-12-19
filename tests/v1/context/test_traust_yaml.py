@@ -602,7 +602,9 @@ def test_countersign_policies_match_the_contract() -> None:
     defs = contracts.config_schema("traust")["$defs"]
     review = contracts.config_schema("traust")["properties"]["review"]["properties"]
     assert set(CountersignConfig.model_fields) == _schema_keys(review["countersign"])
-    assert set(CountersignPolicy.model_fields) == _schema_keys(defs["countersign_policy"])
+    # the phase-2 conditions this draft adds; traust-contracts gains them with it
+    pending = {"not_affected", "cvss_lowering"}
+    assert set(CountersignPolicy.model_fields) == _schema_keys(defs["countersign_policy"]) | pending
     assert set(AutoAcceptBar.model_fields) == _schema_keys(defs["auto_accept_bar"])
 
 
@@ -657,7 +659,8 @@ def test_without_a_countersign_section_every_repository_gets_the_shipped_terms(
         "{default: {false_positive: {auto_accept: {min_confidence: 11}}}}",
         "{default: {false_positive: {auto_accept: {claimed_severities: []}}}}",
         "{default: {false_positive: {auto_accept: {claimed_severities: [minor]}}}}",
-        "{default: {not_affected: {auto_accept: {}}}}",
+        "{default: {not_affected: {auto_accept: true}}}",
+        "{default: {not_affected: {auto_accept: {min_votes: 0}}}}",
         "{default: {false_positive: {auto_accept: {min_confidence: .nan}}}}",
         "{default: {false_positive: {auto_accept: {min_confidence: .inf}}}}",
     ],
@@ -669,7 +672,8 @@ def test_without_a_countersign_section_every_repository_gets_the_shipped_terms(
         "confidence-off-scale",
         "no-severities",
         "unknown-severity",
-        "not-affected-has-no-tier",
+        "not-affected-auto-accept-true",
+        "not-affected-no-votes",
         "confidence-nan",
         "confidence-inf",
     ],

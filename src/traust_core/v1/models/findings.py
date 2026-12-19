@@ -1038,6 +1038,9 @@ RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_rep
 REAPPLIER = "machine:traust-core-rating"
 # core's own actor for a settled rebaseline's move (its `baseline_rewrite` from -> to)
 REBASELINER = "machine:traust-core-rebaseline"
+# core's own actor for a countersign a repository's review.countersign policy waives: a machine
+# everywhere, a countersign only of a machine not_affected or a lowering challenged vector
+POLICY_COUNTERSIGNER = "machine:traust-core-review-countersign"
 MOVE_FIELDS = (
     "from_fingerprint_algo",
     "from_fingerprint",
@@ -1065,7 +1068,8 @@ def statement_key(decision: Decision) -> StatementKey:
         judged |= {
             k: str(v) if (v := getattr(decision, k)) is not None else None for k in MOVE_FIELDS
         }
-    if decision.actor in (REAPPLIER, REBASELINER):  # each is its own transition, at its time
+    # each is its own transition, at its time
+    if decision.actor in (REAPPLIER, REBASELINER, POLICY_COUNTERSIGNER):
         judged["occurred_at"] = decision.occurred_at.astimezone(UTC).isoformat("T", "milliseconds")
     if decision.reason == DecisionReason.BASELINE_REWRITE:
         judged["artifact_id"] = str(decision.artifact_id) if decision.artifact_id else None
@@ -1261,6 +1265,20 @@ class _Statement:
         return (self.decision.actor or "").startswith(f"{ActorKind.HUMAN}:")
 
     @property
+    def policy_countersign(self) -> bool:
+        return self.decision.actor == POLICY_COUNTERSIGNER
+
+    @property
+    def accepted(self) -> bool:
+        """A refutation that stands: a person's, an auto-accepted machine one, or the policy's
+        countersign of a machine not_affected."""
+        return (
+            self.human
+            or self.decision.auto_accept_tier
+            or (self.policy_countersign and self.decision.validity == Validity.NOT_AFFECTED)
+        )
+
+    @property
     def strength(self) -> int:
         return _EVIDENCE_RANK.get(self.decision.evidence_grade, len(_EVIDENCE_RANK))
 
@@ -1316,7 +1334,7 @@ def weighed_refutation(decisions: Sequence[Any]) -> Any | None:
     auto-accepted machine one) the strongest evidence grade, latest within it; with none
     accepted, the strongest of all refutations, so a machine-only refutation still has one."""
     refutations = [s for s in _statements(decisions) if s.decision.validity in REFUTED_VALIDITY]
-    accepted = [s for s in refutations if s.human or s.decision.auto_accept_tier]
+    accepted = [s for s in refutations if s.accepted]
     chosen = _strongest(accepted or refutations, "validity")
     return chosen.decision if chosen else None
 
@@ -1385,7 +1403,11 @@ def _proposal(said: Sequence[_Statement]) -> _Statement | None:
     or core's re-application), strongest evidence first, latest within it. A person's vector
     statement is only ever a countersign of one."""
     machine = [
-        s for s in said if getattr(s.decision, "challenged_cvss_vector", None) and not s.human
+        s
+        for s in said
+        if getattr(s.decision, "challenged_cvss_vector", None)
+        and not s.human
+        and not s.policy_countersign
     ]
     if not machine:
         return None
@@ -1395,7 +1417,8 @@ def _proposal(said: Sequence[_Statement]) -> _Statement | None:
 
 class DispositionChallenge(Model):
     """A finding's admitted challenged vector (D13) as the fold reads it: the vector, the
-    decision holding it, and the vectors a person countersigned since it was proposed (D17).
+    decision holding it, and the vectors a person (or the policy, when it waives the countersign)
+    countersigned since it was proposed (D17).
     Its score, band and whether it applies are `RatingPolicy`'s (D9)."""
 
     vector: str
@@ -1410,7 +1433,7 @@ class DispositionChallenge(Model):
         signed = {
             s.decision.challenged_cvss_vector
             for s in said
-            if s.human
+            if (s.human or s.policy_countersign)
             and getattr(s.decision, "challenged_cvss_vector", None)
             and s.at >= proposal.at
         }
@@ -1456,11 +1479,7 @@ class Disposition(Model):
         confirmed = Validity.CONFIRMED
         valid = [s for s in said if s.decision.validity in _JUDGEMENTS["validity"]]
         refuted = REFUTED_VALIDITY
-        eligible = [
-            s
-            for s in valid
-            if s.decision.validity not in refuted or s.human or s.decision.auto_accept_tier
-        ]
+        eligible = [s for s in valid if s.decision.validity not in refuted or s.accepted]
         chosen = _strongest(eligible, "validity")
         validity = chosen.decision.validity if chosen else None
         overridden = blocked = False
@@ -1480,10 +1499,7 @@ class Disposition(Model):
         seen = {s.decision.validity for s in valid}
         conflict = confirmed in seen and bool(refuted & seen)
         awaiting = (
-            any(
-                s.decision.validity in refuted and not s.human and not s.decision.auto_accept_tier
-                for s in valid
-            )
+            any(s.decision.validity in refuted and not s.accepted for s in valid)
             and validity not in refuted
             and not any(s.human for s in valid)
             and not conflict

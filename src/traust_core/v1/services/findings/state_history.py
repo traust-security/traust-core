@@ -60,6 +60,7 @@ class Folded:
     unverified: bool
     validity: Validity | None
     cvss_score: Decimal | None
+    challenge: challenged.ChallengeState | None = None
 
     def onto_finding(self, uow: TraustUnitOfWork, finding_id: UUID) -> None:
         """The finding's current answer: what dashboards read, stamped from this fold."""
@@ -149,7 +150,22 @@ def fold(
         unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
         validity=disposition.validity if disposition is not None else None,
         cvss_score=stated.effective_score if stated is not None else None,
+        challenge=challenge,
     )
+
+
+def challenge_state(
+    uow: TraustUnitOfWork,
+    rating: RatingPolicy,
+    finding_id: UUID,
+    cvss: AdvisoryCvssReader | None = None,
+) -> challenged.ChallengeState | None:
+    """The finding's admitted challenged vector as its decisions resolve it now (D17)."""
+    finding = uow.findings.get(finding_id)
+    decisions = uow.decisions.list_for_finding(finding_id)
+    return fold(
+        uow, rating, finding_id, finding.kind, decisions, cvss, finding.advisory_id
+    ).challenge
 
 
 def published(

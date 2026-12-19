@@ -58,15 +58,25 @@ class FalsePositiveCountersign(Model):
     auto_accept: Literal[False] | AutoAcceptBar | None = None
 
 
+class NotAffectedCountersign(Model):
+    auto_accept: Literal[False] | AutoAcceptBar | None = None
+
+
 class ValidationRefutationCountersign(Model):
     auto_accept: bool | None = None
+
+
+class CvssLoweringCountersign(Model):
+    countersign: bool | None = None
 
 
 class CountersignPolicy(Model):
     """One level's countersign conditions; an unset field inherits from the level below."""
 
     false_positive: FalsePositiveCountersign = FalsePositiveCountersign()
+    not_affected: NotAffectedCountersign = NotAffectedCountersign()
     validation_refutation: ValidationRefutationCountersign = ValidationRefutationCountersign()
+    cvss_lowering: CvssLoweringCountersign = CvssLoweringCountersign()
     audit_one_in: int | None = pydantic.Field(default=None, ge=1)
 
 
@@ -93,9 +103,26 @@ class CountersignTerms:
     allow_dissent: bool = False
     audit_one_in: int = 10
     validation_auto_accept: bool = False
+    not_affected_auto_accept: bool = False
+    not_affected_min_votes: int = 2
+    not_affected_min_confidence: float = 8
+    not_affected_claimed_severities: frozenset[Severity] = frozenset(
+        {Severity.LOW, Severity.INFORMATIONAL}
+    )
+    not_affected_require_clean_citations: bool = True
+    not_affected_allow_dissent: bool = False
+    cvss_lowering_countersign: bool = True
 
 
 SHIPPED_TERMS = CountersignTerms()
+_BAR = (
+    "auto_accept",
+    "min_votes",
+    "min_confidence",
+    "claimed_severities",
+    "require_clean_citations",
+    "allow_dissent",
+)
 
 # where each condition is set in traust.yaml's review.countersign policies
 _CONDITIONS = {
@@ -107,6 +134,13 @@ _CONDITIONS = {
     "allow_dissent": "false_positive.auto_accept.allow_dissent",
     "audit_one_in": "audit_one_in",
     "validation_auto_accept": "validation_refutation.auto_accept",
+    "not_affected_auto_accept": "not_affected.auto_accept",
+    "not_affected_min_votes": "not_affected.auto_accept.min_votes",
+    "not_affected_min_confidence": "not_affected.auto_accept.min_confidence",
+    "not_affected_claimed_severities": "not_affected.auto_accept.claimed_severities",
+    "not_affected_require_clean_citations": "not_affected.auto_accept.require_clean_citations",
+    "not_affected_allow_dissent": "not_affected.auto_accept.allow_dissent",
+    "cvss_lowering_countersign": "cvss_lowering.countersign",
 }
 
 _STRICTEST: dict[str, Callable[[list[Any]], Any]] = {
@@ -118,20 +152,32 @@ _STRICTEST: dict[str, Callable[[list[Any]], Any]] = {
     "allow_dissent": all,
     "audit_one_in": min,
     "validation_auto_accept": all,
+    "not_affected_auto_accept": all,
+    "not_affected_min_votes": max,
+    "not_affected_min_confidence": max,
+    "not_affected_claimed_severities": lambda values: frozenset.intersection(*values),
+    "not_affected_require_clean_citations": any,
+    "not_affected_allow_dissent": all,
+    "cvss_lowering_countersign": any,
 }
 
 
 def _conditions(policy: CountersignPolicy) -> dict[str, Any]:
     """The `CountersignTerms` fields a policy sets explicitly."""
-    bar = policy.false_positive.auto_accept
     fields: dict[str, Any] = {
         "audit_one_in": policy.audit_one_in,
         "validation_auto_accept": policy.validation_refutation.auto_accept,
+        "cvss_lowering_countersign": policy.cvss_lowering.countersign,
     }
-    if bar is False:
-        fields["auto_accept"] = False
-    elif bar is not None:
-        fields |= {"auto_accept": True, **dict(bar)}
+    for prefix, bar in (
+        ("", policy.false_positive.auto_accept),
+        ("not_affected_", policy.not_affected.auto_accept),
+    ):
+        if bar is False:
+            fields[f"{prefix}auto_accept"] = False
+        elif bar is not None:
+            fields |= {f"{prefix}auto_accept": True}
+            fields |= {f"{prefix}{name}": value for name, value in dict(bar).items()}
     return {name: value for name, value in fields.items() if value is not None}
 
 
@@ -201,20 +247,22 @@ class ReviewPolicy:
         confidence: float | None,
         claimed: str | None,
         lint_clean: bool,
+        validity: Validity = Validity.FALSE_POSITIVE,
     ) -> bool:
-        """A machine FP may stand without countersign when it meets the terms' bar. Dissent is a
-        confirming, hardening or not_affected vote. A machine not_affected has no such tier: it
-        always waits for a person."""
+        """A machine refutation may stand without countersign when it meets its bar in the
+        terms (false_positive's, or not_affected's); dissent is any other verdict's vote."""
+        prefix = {Validity.FALSE_POSITIVE: "", Validity.NOT_AFFECTED: "not_affected_"}.get(validity)
+        if prefix is None:
+            return False
+        bar = {name: getattr(terms, f"{prefix}{name}") for name in _BAR}
+        dissent = {"true_positive", "hardening", "false_positive", "not_affected"} - {validity}
         return (
-            terms.auto_accept
-            and (lint_clean or not terms.require_clean_citations)
-            and (
-                terms.allow_dissent
-                or not any(votes.get(k) for k in ("true_positive", "hardening", "not_affected"))
-            )
-            and votes.get("false_positive", 0) >= terms.min_votes
-            and (confidence or 0) >= terms.min_confidence
-            and (claimed or "").strip().lower() in terms.claimed_severities
+            bar["auto_accept"]
+            and (lint_clean or not bar["require_clean_citations"])
+            and (bar["allow_dissent"] or not any(votes.get(k) for k in dissent))
+            and votes.get(validity, 0) >= bar["min_votes"]
+            and (confidence or 0) >= bar["min_confidence"]
+            and (claimed or "").strip().lower() in bar["claimed_severities"]
         )
 
     def validation_auto_accepts(self, terms: CountersignTerms, validity: str | None) -> bool:
@@ -223,14 +271,15 @@ class ReviewPolicy:
         return terms.validation_auto_accept and validity == Validity.FALSE_POSITIVE
 
     def needs_signoff(
-        self, decision: Decision, terms: CountersignTerms = SHIPPED_TERMS
+        self, decision: Decision, terms: CountersignTerms = SHIPPED_TERMS, *, waived: bool = False
     ) -> ReviewReason | None:
-        """A salted one-in-`audit_one_in` sample of auto-accepted FPs goes to a person; with no
-        salt, all of them (an auto-accept tier without an audit valve isn't one)."""
+        """A salted one-in-`audit_one_in` sample of auto-accepted refutations (the FP tier, or a
+        not_affected the policy countersigned: `waived`) goes to a person; with no salt, all of
+        them (an auto-accept tier without an audit valve isn't one)."""
         decision = normalize_decision(decision)
         if decision.validity not in REFUTED_VALIDITY or (decision.actor or "").startswith("human:"):
             return None
-        if not decision.auto_accept_tier:
+        if not (decision.auto_accept_tier or waived):
             return ReviewReason.ANALYST_REVIEW
         if self._salt is None:
             return ReviewReason.FP_AUDIT_VALVE

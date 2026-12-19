@@ -11,7 +11,8 @@ Base vector, which stands (D7); for a finding with no advisory it is a corrected
 - `reapply` re-applies an Environmental proposal's metrics on a new published Base vector
   (D18).
 - `resolve` is what an admitted challenge does to a finding's severity: a raise applies at
-  once, a lowering waits for a person's countersign (D17).
+  once, a lowering waits for a person's countersign (D17), or the policy's where the
+  repository's review.countersign waives it.
 
 KEV, EPSS, vote and precondition counts and threat-model matches are never evidence: no
 evidence kind carries them and no exploit-maturity metric can be challenged.
@@ -34,6 +35,7 @@ from traust_core.v1.models.cvss import (
     severity_of,
 )
 from traust_core.v1.models.findings import (
+    POLICY_COUNTERSIGNER,
     REAPPLIER,
     ChallengeStatus,
     Decision,
@@ -296,12 +298,12 @@ def without(vector: str, metrics: Iterable[str]) -> str:
 
 def admitting(vectors: Sequence[Decision]) -> Decision | None:
     """The admitted proposal itself (triage, validation or fuzzing), never a re-application or
-    a person's countersign of it: strongest evidence first, latest within it."""
+    a person's or the policy's countersign of it: strongest evidence first, latest within it."""
     said = [
         d
         for d in judgement_order(vectors)
         if d.challenged_cvss_vector is not None
-        and d.actor != REAPPLIER
+        and d.actor not in (REAPPLIER, POLICY_COUNTERSIGNER)
         and not (d.actor or "").startswith("human:")
     ]
     if not said:

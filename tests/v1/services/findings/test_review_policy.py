@@ -10,7 +10,7 @@ from uuid import UUID
 import pytest
 
 from traust_core.v1.models.findings import Decision
-from traust_core.v1.models.vocabulary import Severity
+from traust_core.v1.models.vocabulary import Severity, Validity
 from traust_core.v1.services.findings.review import (
     SHIPPED_TERMS,
     CountersignConfig,
@@ -429,3 +429,202 @@ def test_only_a_validation_false_positive_takes_the_tier(
 ) -> None:
     terms = replace(SHIPPED_TERMS, validation_auto_accept=enabled)
     assert ReviewPolicy().validation_auto_accepts(terms, validity) is stamped
+
+
+def na_bar(**kw: object) -> dict[str, object]:
+    return {"not_affected": {"auto_accept": kw}}
+
+
+def na(**kw: object) -> dict[str, object]:
+    return {f"not_affected_{name}": value for name, value in kw.items()}
+
+
+@pytest.mark.parametrize(
+    ("countersign", "products", "expected", "looser"),
+    [
+        ({}, (), {}, []),
+        ({"default": na_bar()}, (), na(auto_accept=True), []),
+        ({"default": na_bar(min_votes=3)}, (), na(auto_accept=True, min_votes=3), []),
+        (
+            {
+                "products": {
+                    str(PRODUCT_A): {"not_affected": {"auto_accept": False}},
+                    str(PRODUCT_B): na_bar(min_votes=1),
+                }
+            },
+            (PRODUCT_A, PRODUCT_B),
+            {},
+            [],
+        ),
+        (
+            {
+                "products": {
+                    str(PRODUCT_A): na_bar(
+                        min_votes=3,
+                        min_confidence=9,
+                        claimed_severities=["low", "informational", "medium"],
+                        require_clean_citations=False,
+                        allow_dissent=True,
+                    ),
+                    str(PRODUCT_B): na_bar(
+                        min_votes=2,
+                        min_confidence=8.5,
+                        claimed_severities=["informational", "medium"],
+                        require_clean_citations=True,
+                        allow_dissent=False,
+                    ),
+                }
+            },
+            (PRODUCT_A, PRODUCT_B),
+            na(
+                auto_accept=True,
+                min_votes=3,
+                min_confidence=9,
+                claimed_severities=frozenset({Severity.INFORMATIONAL, Severity.MEDIUM}),
+                require_clean_citations=True,
+                allow_dissent=False,
+            ),
+            [],
+        ),
+        (
+            {"products": {str(PRODUCT_A): na_bar()}},
+            (PRODUCT_A, PRODUCT_B),
+            {},
+            [],
+        ),
+        (
+            {"default": na_bar(), "repositories": {str(REPOSITORY): na_bar(min_confidence=9.5)}},
+            (),
+            na(auto_accept=True, min_confidence=9.5),
+            [],
+        ),
+        (
+            {"repositories": {str(REPOSITORY): na_bar(min_votes=1, allow_dissent=True)}},
+            (),
+            {},
+            [
+                "not_affected.auto_accept",
+                "not_affected.auto_accept.min_votes",
+                "not_affected.auto_accept.allow_dissent",
+            ],
+        ),
+        (
+            {"default": na_bar(), "repositories": {str(REPOSITORY): na_bar(min_votes=1)}},
+            (),
+            na(auto_accept=True),
+            ["not_affected.auto_accept.min_votes"],
+        ),
+    ],
+    ids=[
+        "shipped-off",
+        "default-bar-on",
+        "default-partial-bar-inherits",
+        "false-beats-any-bar",
+        "field-wise-strictest",
+        "unset-product-holds-off",
+        "repository-tightens",
+        "repository-cannot-switch-it-on",
+        "repository-cannot-loosen-the-bar",
+    ],
+)
+def test_the_not_affected_bar_resolves_strictest_under_the_floor(
+    countersign: dict[str, object],
+    products: tuple[UUID, ...],
+    expected: dict[str, object],
+    looser: list[str],
+) -> None:
+    assert resolved(countersign, products) == replace(SHIPPED_TERMS, **expected)
+    assert loosened(countersign, products) == looser
+
+
+LOWER = {"cvss_lowering": {"countersign": False}}
+LOWER_ON = {"cvss_lowering": {"countersign": True}}
+
+
+@pytest.mark.parametrize(
+    ("countersign", "products", "required", "looser"),
+    [
+        ({}, (), True, []),
+        ({"default": LOWER}, (), False, []),
+        ({"products": {str(PRODUCT_A): LOWER}}, (PRODUCT_A,), False, []),
+        ({"products": {str(PRODUCT_A): LOWER}}, (PRODUCT_A, PRODUCT_B), True, []),
+        (
+            {"products": {str(PRODUCT_A): LOWER, str(PRODUCT_B): LOWER_ON}},
+            (PRODUCT_A, PRODUCT_B),
+            True,
+            [],
+        ),
+        ({"default": LOWER, "repositories": {str(REPOSITORY): LOWER_ON}}, (), True, []),
+        (
+            {"repositories": {str(REPOSITORY): LOWER}},
+            (),
+            True,
+            ["cvss_lowering.countersign"],
+        ),
+    ],
+    ids=[
+        "shipped-required",
+        "default-waives",
+        "product-waives",
+        "unset-product-holds-required",
+        "required-beats-waived",
+        "repository-tightens",
+        "repository-cannot-loosen",
+    ],
+)
+def test_the_lowering_countersign_is_strictest_required_under_the_floor(
+    countersign: dict[str, object], products: tuple[UUID, ...], required: bool, looser: list[str]
+) -> None:
+    assert resolved(countersign, products).cvss_lowering_countersign is required
+    assert loosened(countersign, products) == looser
+
+
+NA_VOTES = {"true_positive": 0, "hardening": 0, "false_positive": 0, "not_affected": 2}
+NA_ON = replace(SHIPPED_TERMS, not_affected_auto_accept=True)
+
+
+@pytest.mark.parametrize(
+    ("terms", "votes", "validity", "auto"),
+    [
+        (SHIPPED_TERMS, NA_VOTES, "not_affected", False),
+        (NA_ON, NA_VOTES, "not_affected", True),
+        (NA_ON, {**NA_VOTES, "false_positive": 1}, "not_affected", False),
+        (NA_ON, {**NA_VOTES, "not_affected": 1}, "not_affected", False),
+        (replace(NA_ON, not_affected_allow_dissent=True), {**NA_VOTES, "true_positive": 1},
+         "not_affected", True),
+        (replace(NA_ON, not_affected_min_votes=3), NA_VOTES, "not_affected", False),
+        (replace(NA_ON, auto_accept=False), NA_VOTES, "not_affected", True),
+        (NA_ON, NA_VOTES, "false_positive", False),
+        (NA_ON, NA_VOTES, "confirmed", False),
+    ],
+    ids=[
+        "shipped-off",
+        "bar-met",
+        "a-false-positive-vote-is-dissent",
+        "too-few-votes",
+        "dissent-allowed",
+        "own-min-votes",
+        "independent-of-the-fp-bar",
+        "fp-votes-are-not-na-votes",
+        "no-bar-for-a-confirmation",
+    ],
+)  # fmt: skip
+def test_the_not_affected_bar_counts_its_own_votes(
+    terms: CountersignTerms, votes: dict[str, int], validity: str, auto: bool
+) -> None:
+    policy = ReviewPolicy()
+    assert policy.auto_accepts(terms, votes, 9, "low", True, Validity(validity)) is auto
+
+
+def test_a_waived_not_affected_goes_through_the_audit_valve_never_to_an_analyst() -> None:
+    machine_na = auto_fp("k", validity="not_affected", auto_accept_tier=False)
+    assert ReviewPolicy().needs_signoff(machine_na) == "analyst_review"
+    assert ReviewPolicy().needs_signoff(machine_na, waived=True) == "fp_audit_valve"
+    salted = ReviewPolicy("s3cret")
+    keys = {
+        k
+        for k in KEYS
+        if salted.needs_signoff(auto_fp(k, validity="not_affected", auto_accept_tier=False),
+                                waived=True)
+    }  # fmt: skip
+    assert keys == sampled(salted)
