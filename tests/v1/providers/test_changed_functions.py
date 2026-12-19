@@ -94,7 +94,9 @@ def functions(read: FixCommitRead) -> list[tuple[str, str | None, str | None, st
 def test_recorded_fix_commits_yield_the_functions_they_change(name: str, found: list) -> None:
     read = recorded(name)
     assert functions(read) == found
-    assert {(s.source, s.confidence) for s in read.symbols} == {("fix_commit", "medium")}
+    fallback = name.startswith("zlib")  # K&R behind macros: the brace fallback names it
+    confidence = "low" if fallback else "medium"
+    assert {(s.source, s.confidence) for s in read.symbols} == {("fix_commit", confidence)}
     assert (read.module_changes, read.gaps) == ((), ())
 
 
@@ -603,3 +605,18 @@ def test_a_header_struct_with_member_functions_or_a_base_is_cpp(
 ) -> None:
     [symbol] = added("include/box.h", text, line).symbols
     assert (symbol.symbol, symbol.language) == found
+
+
+def test_a_brace_fallback_name_is_low_confidence() -> None:
+    [symbol] = recorded("zlib-CVE-2022-37434").symbols
+    assert (symbol.symbol, symbol.confidence) == ("inflate", "low")
+    parsed = [s.confidence for s in recorded("exiv2-CVE-2021-29457").symbols]
+    assert parsed == ["medium"]
+
+
+@pytest.mark.parametrize("header", ["DEFINE_X(foo)", "LOCK(flag)"])
+def test_a_macro_block_with_no_type_is_a_gap_not_a_function(header: str) -> None:
+    text = f"{header} {{\n    int ) y;\n}}\n"
+    read = added("src/m.c", text, 2)
+    assert read.symbols == ()
+    assert read.gaps == (f"{URL}: src/m.c (new): line(s) 2 unparseable as c",)

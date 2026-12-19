@@ -965,6 +965,7 @@ class SymbolSource(StrEnum):
 class SymbolConfidence(StrEnum):
     HIGH = "high"
     MEDIUM = "medium"
+    LOW = "low"  # inferred where no grammar parsed the code (the C/C++ brace fallback)
 
 
 class SourceLanguage(StrEnum):

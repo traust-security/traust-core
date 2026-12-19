@@ -156,10 +156,11 @@ class ChangedFunctions:
                 unparsed = []
                 for line in sorted(lines):
                     kind, name = _enclosing(spans, line, module)
+                    confidence = SymbolConfidence.MEDIUM
                     if kind is _Kind.UNPARSED and fallback:
                         found_kind, found_name = _enclosing(fallback, line, module)
                         if found_kind is _Kind.FUNCTION:
-                            kind, name = found_kind, found_name
+                            kind, name, confidence = found_kind, found_name, SymbolConfidence.LOW
                     if kind is _Kind.UNPARSED:
                         unparsed.append(line)
                     elif kind is _Kind.FUNCTION:
@@ -168,7 +169,7 @@ class ChangedFunctions:
                             VulnerableSymbol(
                                 symbol=name,
                                 source=SymbolSource.FIX_COMMIT,
-                                confidence=SymbolConfidence.MEDIUM,
+                                confidence=confidence,
                                 reference=url,
                                 file=path,
                                 language=language,
@@ -557,6 +558,15 @@ _C_STATEMENTS = frozenset(
 _HEADER_CHARS = 2000
 
 
+def _declares(header: str, named: re.Match[str]) -> bool:
+    """A call-shaped header declares a function only with a type before its name (`static int
+    f(`) or a qualified name (`X::X(`): `LOCK(flag) {` is a macro block, not a definition."""
+    name, before = named[1], header[: named.start(1)].rsplit(";", 1)[-1]
+    if name in _C_STATEMENTS:
+        return False
+    return "::" in name or name.startswith("~") or bool(re.search(r"[A-Za-z_]\w*[\s*&]+$", before))
+
+
 def _braces(text: str, lang: _L) -> list[_Span]:
     """Where the grammar gave up (K&R definitions, unexpanded macros): each outermost brace block
     whose header ends in a call-shaped signature is a function. Unbalanced braces: none."""
@@ -570,7 +580,7 @@ def _braces(text: str, lang: _L) -> list[_Span]:
             begin = max(last, i - _HEADER_CHARS)
             header, scope = code[begin:i], stack[-1][2] if stack else ()
             named = None if any(n for _, n, _ in stack) else _C_SIGNATURE.search(header)
-            if named and named[1] not in _C_STATEMENTS:
+            if named and _declares(header, named):
                 stack.append((begin + named.start(1), "::".join((*scope, named[1])), scope))
             else:
                 kind = None if lang is _L.C else _C_SCOPE.search(header)
