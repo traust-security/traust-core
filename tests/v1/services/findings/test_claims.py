@@ -790,3 +790,23 @@ def test_racing_identical_requests_retain_one_proposal(claims: Claims) -> None:
     assert first == second
     assert len(claims.findings.history(claims.finding_id)) == 1
     assert len(claims.findings.review.for_finding(claims.finding_id)) == 1
+
+
+def test_an_intake_read_before_a_claims_acceptance_is_the_pre_claim_finding(
+    claims: Claims,
+) -> None:
+    """The store as it stood before a retained claim was accepted (a held audit's intake) reads
+    the finding before the claim: its identity, title, weaknesses and places."""
+    before = claims.findings.get(claims.finding_id)
+    claims.accept(claims.request().id)
+    [accepted] = [d for d in claims.findings.history(claims.finding_id) if d.restates_id]
+    assert accepted.created_at is not None
+    repository_id = before.finding.repository_id
+    [then] = claims.findings._previous(repository_id, accepted.created_at)
+    assert (then.finding.fingerprint, then.finding.title) == (
+        before.finding.fingerprint,
+        before.finding.title,
+    )
+    assert (then.cwes, then.locations) == (before.cwes, before.locations)
+    [now] = claims.findings._previous(repository_id, None)
+    assert now.finding.title == "Corrected destination buffer claim"

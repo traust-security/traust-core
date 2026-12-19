@@ -106,21 +106,14 @@ class FindingViewQuery:
             # is read, so neither the queries nor the rows grow with the history
             unplaced = [seen for seen in reported.values() if seen[-1].id not in held]
             earlier = [o.id for seen in unplaced for o in seen[:-1] if o.id]
-            if cut is not None:  # any of them may hold places only since the cut
-                read(earlier)
-            else:
-                placed = uow.locations.located(earlier) if earlier else set()
-                read(
-                    [
-                        newest
-                        for seen in unplaced
-                        if (
-                            newest := next(
-                                (o.id for o in reversed(seen[:-1]) if o.id in placed), None
-                            )
-                        )
-                    ]
-                )
+            placed = uow.locations.located(earlier, before=cut) if earlier else set()
+            read(
+                [
+                    newest
+                    for seen in unplaced
+                    if (newest := next((o.id for o in reversed(seen[:-1]) if o.id in placed), None))
+                ]
+            )
             places = held
         return [
             view

@@ -103,11 +103,16 @@ from traust_core.v1.services.findings.census import (
     FindingCensus,
     FindingCensusRow,
 )
-from traust_core.v1.services.findings.claims import FindingClaims, retained_claim_artifact
+from traust_core.v1.services.findings.claims import (
+    ApprovedClaim,
+    FindingClaims,
+    approved_claims_for,
+    retained_claim_artifact,
+)
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.exposures import wait_past, with_exposures
 from traust_core.v1.services.findings.facts import FindingFacts, finding_packages
-from traust_core.v1.services.findings.identity import moved, primary_cwe
+from traust_core.v1.services.findings.identity import canon_path, moved, primary_cwe
 from traust_core.v1.services.findings.intake import (
     CATEGORY,
     CWE_IDENTIFIER,
@@ -552,12 +557,8 @@ class FindingService:
             if item.status == ReviewItemStatus.PENDING:
                 raise ConflictError(f"review item {review_item_id} is still pending")
             # a report dated ahead of the clock would fall outside the as-of-audit holds read
-            reports = {o.assessment_id for o in uow.occurrences.list_for_finding(item.finding_id)}
             wait_past(
-                lambda: max(
-                    (lead for a in reports if (lead := uow.occurrences.newest_lead(a)) is not None),
-                    default=None,
-                ),
+                lambda: uow.occurrences.newest_lead_for_finding(item.finding_id),
                 "a report that admitted it",
             )
             held = self._held(item)
@@ -629,6 +630,7 @@ class FindingService:
         if not audits:
             return []
         schemas = {RECORDED_SCHEMAS[AssessmentKind(a.kind)] for a in audits}
+        reach = self._reach(item.finding_id)
         held = []
         for assessment, artifact in sorted(
             self._log.documents(audits, schemas),
@@ -640,6 +642,9 @@ class FindingService:
             candidates = with_exposures(doc, stated, self._advisories, as_of=assessment.created_at)
             # a row its audit admitted, or one settled since, binds its finding (D31): never held
             bound = self.intake.row_candidates(assessment, doc, advisories=self._advisories)
+            unbound = [c for c, found in zip(candidates, bound, strict=True) if not found]
+            if reach is not None and not any(reach & _paths(c) for c in unbound):
+                continue  # a held tier needs a shared path: no row here can be the finding's
             keys = self.intake.identities(candidates)
             previous = self._previous(repository_id, assessment.created_at)
             for move in self.intake.moves(previous, candidates):
@@ -654,6 +659,16 @@ class FindingService:
                     held.append((assessment.id, rows, move))
         return held
 
+    def _reach(self, finding_id: UUID) -> frozenset[str] | None:
+        """Every path the finding was ever reported at, which its view at any instant draws from;
+        None when a retained claim may state other places."""
+        with self._uow as uow:
+            if finding_id in set(uow.decisions.list_finding_ids_with_claims()):
+                return None
+            occurrences = [o.id for o in uow.occurrences.list_for_finding(finding_id) if o.id]
+            located = uow.locations.list_for_occurrences(occurrences) if occurrences else []
+        return frozenset(p for loc in located if (p := canon_path(loc.path)))
+
     def _previous(self, repository_id: UUID, before: datetime | None) -> list[FindingView]:
         """The repository's findings as a re-audit's rebaseline ladder reads them: now, or as the
         store held them just before an audit's intake (`before`), each on its identity then."""
@@ -665,6 +680,12 @@ class FindingService:
                 for f in uow.findings.list_for_repository(repository_id)
                 if f.id is not None and f.created_at is not None and f.created_at < before
             ]
+            # a claim accepted since rewrote the row: read its base, onto which moves unwind
+            claimed = set(uow.decisions.list_finding_ids_with_claims())
+            chains = approved_claims_for(
+                uow, self._objects, [f for f in findings if f.id in claimed]
+            )
+            findings = [_before_claims(f, chains.get(f.id, ()), before) for f in findings]
             ids = [f.id for f in findings if f.id is not None]
             moves = uow.decisions.list_moves(ids) if ids else []
             held = identities_at(
@@ -1440,6 +1461,26 @@ class FindingService:
 _AUDIT = "report"
 _SCANS = ("vuln-findings", "verification")
 _REPLACED_BY_NEGATIVE = frozenset({"negative", "not_applicable", "not_assessed"})
+
+
+def _paths(candidate: FindingCandidate) -> frozenset[str]:
+    return frozenset(p for span in candidate.locations if (p := canon_path(span.path)))
+
+
+def _before_claims(finding: Finding, chain: Sequence[ApprovedClaim], cut: datetime) -> Finding:
+    """The finding as it read before its first claim, when every claim was accepted at or after
+    `cut`; else as it is."""
+    first = chain[0] if chain else None
+    if first is None or (first.decision.created_at or cut) < cut:
+        return finding
+    base = first.base
+    return finding.model_copy(
+        update={
+            "title": base.title,
+            "fingerprint_algo": base.fingerprint_algo,
+            "fingerprint": base.fingerprint,
+        }
+    )
 
 
 def _newest_first(view: FindingView) -> tuple[float, str]:

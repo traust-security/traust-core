@@ -239,6 +239,29 @@ def test_an_audits_newest_admission_lead_uses_its_index(
     fast(statement, "idx_occurrence_assessment", 5)
 
 
+def test_a_findings_newest_report_lead_uses_its_index(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    """Settling a held move waits past the finding's newest report (`newest_lead_for_finding`)."""
+    with SqlTraustUnitOfWork(engine) as unit:
+        table = unit.occurrences.table
+        finding_id = unit.connection.scalar(sa.select(table.c.finding_id).limit(1))
+    (statement,) = explained(lambda unit: unit.occurrences.newest_lead_for_finding(finding_id))
+    fast(statement, "occurrence_finding_id_assessment_id_key", 5)
+
+
+def test_occurrences_placed_before_an_instant_read_by_index(
+    engine: sa.Engine, explained: Profile
+) -> None:
+    """A held audit's as-of view: which earlier occurrences had places then (`located`)."""
+    with SqlTraustUnitOfWork(engine) as unit:
+        table = unit.occurrences.table
+        ids = list(unit.connection.scalars(sa.select(table.c.id).limit(50)))
+    at = datetime.now(UTC)
+    (statement,) = explained(lambda unit: unit.locations.located(ids, before=at))
+    fast(statement, ("uq_location_range", "uq_location_file"), 10)
+
+
 def test_the_census_latest_per_ref_and_kind_groups_by_index(
     engine: sa.Engine, explained: Profile
 ) -> None:

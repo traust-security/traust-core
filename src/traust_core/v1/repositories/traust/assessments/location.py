@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -38,7 +39,9 @@ class LocationRepository(RecordRepository[Location], Protocol):
     def list_for_occurrences(
         self, occurrence_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
     ) -> list[Location]: ...
-    def located(self, occurrence_ids: Collection[UUID]) -> set[UUID]: ...
+    def located(
+        self, occurrence_ids: Collection[UUID], *, before: datetime | None = None
+    ) -> set[UUID]: ...
     def list_with_symbols(self, symbols: Collection[str]) -> list[Location]: ...
     def list_with_symbols_page(
         self, symbols: Collection[str], limit: int, after: tuple[str, UUID] | None = None
@@ -68,13 +71,18 @@ class SqlLocationRepository(SqlAppendOnlyRepository[Location]):
             read_budget=read_budget,
         )
 
-    def located(self, occurrence_ids: Collection[UUID]) -> set[UUID]:
-        """Which of the occurrences have at least one location: their ids only, never the rows,
-        one read per batch of ids."""
+    def located(
+        self, occurrence_ids: Collection[UUID], *, before: datetime | None = None
+    ) -> set[UUID]:
+        """Which of the occurrences have at least one location (written `before` that instant):
+        their ids only, never the rows, one read per batch of ids."""
         c = self.table.c
         found: set[UUID] = set()
         for batch in batches(occurrence_ids):
-            stmt = sa.select(c.occurrence_id).where(_of(c, c.occurrence_id.in_(batch))).distinct()
+            where = _of(c, c.occurrence_id.in_(batch))
+            if before is not None:
+                where = sa.and_(where, c.created_at < before)
+            stmt = sa.select(c.occurrence_id).where(where).distinct()
             found.update(row[0] for row in self._execute(f"located of {len(batch)}", stmt))
         return found
 

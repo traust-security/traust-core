@@ -48,6 +48,11 @@ class OccurrenceRepository(RecordRepository[Occurrence], Protocol):
         (negative once the clock has passed it); None when it has none."""
         ...
 
+    def newest_lead_for_finding(self, finding_id: UUID) -> timedelta | None:
+        """How far this finding's newest occurrence is dated ahead of the database clock
+        (negative once the clock has passed it); None when it has none."""
+        ...
+
     def list_for_findings(
         self, finding_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
     ) -> list[Occurrence]: ...
@@ -92,6 +97,11 @@ class SqlOccurrenceRepository(SqlAppendOnlyRepository[Occurrence]):
         if newest is None:
             return None
         return newest - (clock if postgres else datetime.fromisoformat(clock))
+
+    def newest_lead_for_finding(self, finding_id: UUID) -> timedelta | None:
+        return self._newest_lead(
+            f"newest occurrence lead of finding {finding_id}", self.table.c.finding_id == finding_id
+        )
 
     def admitted_after(self, finding_id: UUID, at: datetime, excluding: UUID) -> bool:
         c = self.table.c

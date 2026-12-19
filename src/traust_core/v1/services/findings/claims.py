@@ -68,8 +68,8 @@ def claim_fold(
     *,
     recorded_before: datetime | None = None,
 ) -> ClaimFold | None:
-    """None when the finding has no accepted claims at all; `recorded_before` folds only the
-    claims accepted before that instant."""
+    """None when the finding has no accepted claims at all, or (`recorded_before`) none accepted
+    before that instant: its reader restores the pre-claim finding itself."""
     if not claims:
         return None
     cut = recorded_before
@@ -79,6 +79,8 @@ def claim_fold(
         if (as_of is None or claim.decision.occurred_at <= as_of)
         and (cut is None or (claim.decision.created_at or cut) < cut)
     ]
+    if not current and cut is not None:
+        return None
     if current:
         newest = current[-1].claim
         return ClaimFold(
