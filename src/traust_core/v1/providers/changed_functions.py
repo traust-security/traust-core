@@ -149,7 +149,7 @@ class ChangedFunctions:
         symbols: dict[tuple[str, str, DiffSide], VulnerableSymbol] = {}
         modules: dict[tuple[str, str, DiffSide], ModuleChange] = {}
         parent = found.parents[0] if found.parents else None
-        for file, file_language in sources[:MAX_FILES]:
+        for file, _ in sources[:MAX_FILES]:
             if not file.patch:
                 gaps.append(
                     f"{url}: {file.filename}: no patch from the forge (binary or too large)"
@@ -168,8 +168,13 @@ class ChangedFunctions:
                 old = side is DiffSide.OLD
                 path = (file.previous_filename if old else None) or file.filename
                 sha = parent if old else found.sha
+                suffix = PurePosixPath(path).suffix.lower()
+                # a rename keeps each side in its own language; the old one may have none
+                if (side_language := _LANGUAGES.get(suffix)) is None:
+                    gaps.append(f"{url}: {path} ({side}): no parser for {suffix or 'its'} files")
+                    continue
                 try:
-                    spans, module, language, fallback = self._spans(repo, path, sha, file_language)
+                    spans, module, language, fallback = self._spans(repo, path, sha, side_language)
                 except _Unparsed as e:
                     gaps.append(f"{url}: {path} ({side}): {e}")
                     continue

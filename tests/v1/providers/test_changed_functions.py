@@ -700,3 +700,28 @@ def test_a_commit_and_each_file_text_are_read_once_per_reader() -> None:
     fix = FixCommit(host="h", repo="r", sha=SHA, url=URL)
     assert reader.read(REPO, fix) == reader.read(REPO, fix)
     assert (source.commits, sorted(source.files)) == (1, [(SHA, PY), (PARENT, PY)])
+
+
+def test_a_rename_across_languages_reads_each_side_with_its_own_grammar() -> None:
+    patch = "@@ -1,2 +1,2 @@\n-def parse(raw):\n-    return raw\n+def parse(raw)\n+  raw"
+    read = synthetic(
+        [CommitFile(filename="lib/parse.rb", previous_filename="lib/parse.py", patch=patch)],
+        {
+            f"{PARENT}/lib/parse.py": "def parse(raw):\n    return raw\n",
+            f"{SHA}/lib/parse.rb": "def parse(raw)\n  raw\nend\n",
+        },
+    )
+    assert functions(read) == [
+        ("parse.parse", "python", "old", "lib/parse.py"),
+        ("parse", "ruby", "new", "lib/parse.rb"),
+    ]
+
+
+def test_a_rename_from_an_unparsed_language_is_a_gap_on_the_old_side() -> None:
+    patch = "@@ -1 +1 @@\n-fun parse() = 1\n+def parse(): return 1"
+    read = synthetic(
+        [CommitFile(filename="lib/parse.py", previous_filename="lib/Parse.kt", patch=patch)],
+        {f"{SHA}/lib/parse.py": "def parse(): return 1\n"},
+    )
+    assert functions(read) == [("parse.parse", "python", "new", "lib/parse.py")]
+    assert read.gaps == (f"{URL}: lib/Parse.kt (old): no parser for .kt files",)
