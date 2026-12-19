@@ -958,7 +958,9 @@ def nvd_v2_quotes(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[C
                 scored_by=metric.source,
                 acquired_at=acquired_at,
             )
-            found.setdefault((source, quote.vector, quote.score, metric.source), quote)
+            found.setdefault(
+                (quote.document, source, quote.vector, quote.score, metric.source), quote
+            )
     return tuple(found.values())
 
 

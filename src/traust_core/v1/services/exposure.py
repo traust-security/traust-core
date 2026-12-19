@@ -88,6 +88,7 @@ from traust_core.v1.models.dependencies import (
     DependencyVia,
     DocumentGap,
     DocumentGapReason,
+    DocumentSource,
     ExploitSignal,
     ExposureDimension,
     ExposureFilter,
@@ -2764,16 +2765,15 @@ class ExposureService:
             if not wanted:
                 continue
             refused: dict[str, str] = {}  # the keep's own failure, for the gap it leaves
+            absent: set[str] = set()  # the source answered 404: it holds no document
             if not read_only:
                 try:
                     keep = self.keep_documents(source, wanted)
                 except (ServiceError, NotFoundError, ValidationError, IntegrityError) as e:
                     refused = dict.fromkeys(wanted, _log_safe(str(e)))
                 else:
-                    # a 404 is the source holding no document: an absence, never a gap
                     refused = {f.identifier: f.error for f in keep.failed if f.status != 404}
                     absent = {f.identifier for f in keep.failed if f.status == 404}
-                    wanted = [i for i in wanted if i not in absent]
             try:
                 manifest = self.document_manifest(source)
             except (ValidationError, NotFoundError, IntegrityError) as e:
@@ -2782,6 +2782,8 @@ class ExposureService:
                 continue
             for identifier in wanted:
                 entry = None if manifest is None else manifest.documents.get(identifier)
+                if entry is None and identifier in absent:
+                    continue  # an absence, never a gap; a held entry is still read (lost bytes)
                 if entry is None:
                     error = refused.get(identifier)
                     kept.gap(source, [identifier], DocumentGapReason.NOT_KEPT, error)
@@ -2818,7 +2820,7 @@ class ExposureService:
         v2 = () if shown.selected else tuple(q for i in identifiers for q in kept.v2[i])
         # the pre-scan's gap first: it carries the error a later read of the same document lacks
         gaps = {(g.source, g.identifier, g.reason): g for i in identifiers for g in kept.gaps[i]}
-        vendor: dict[tuple[str, str, VexStatus], VexStatement] = {}
+        vendor: dict[tuple[str, str, VexStatus, tuple[str, ...]], VexStatement] = {}
         if package is not None:
             for cve in (i for i in identifiers if _CVE_ID.fullmatch(i)):
                 key = (cve, package, first.installed_version)
@@ -2826,13 +2828,16 @@ class ExposureService:
                     kept.vendor[key] = self.vex_status(AdvisoryIdentifier(cve), *key[1:])
                 reading = kept.vendor[key]
                 for stated in reading.statements:
-                    vendor.setdefault((stated.document, stated.product_id, stated.status), stated)
+                    key_of = (stated.document, stated.product_id, stated.status, stated.flags)
+                    vendor.setdefault(key_of, stated)
                 for unreadable in reading.unreadable:
                     source, _, identifier = unreadable.partition(":")
                     reason = DocumentGapReason.UNREADABLE
                     gaps.setdefault(
                         (source, identifier, reason),
-                        DocumentGap(source=source, identifier=identifier, reason=reason),
+                        DocumentGap(
+                            source=DocumentSource(source), identifier=identifier, reason=reason
+                        ),
                     )
         update: dict[str, object] = {
             "cvss": MatchCvss(**dict(shown), v2=v2),
@@ -5365,7 +5370,9 @@ class _KeptDocuments:
         self, source: str, identifiers: Iterable[str], reason: DocumentGapReason, error: str | None
     ) -> None:
         for identifier in identifiers:
-            gap = DocumentGap(source=source, identifier=identifier, reason=reason, error=error)
+            gap = DocumentGap(
+                source=DocumentSource(source), identifier=identifier, reason=reason, error=error
+            )
             self.gaps[identifier].append(gap)
 
 

@@ -1504,3 +1504,14 @@ def test_a_malformed_cvss_2_block_never_costs_nvd_its_ranked_scores() -> None:
     assert [s.source for s in nvd_scores(raw.encode())] == [CvssSource.NIST]
     with pytest.raises(ValidationError):
         nvd_v2_quotes(raw.encode())
+
+
+def test_two_cves_in_one_nvd_response_each_keep_their_cvss_2_quote() -> None:
+    data = {"version": "2.0", "vectorString": "AV:N/AC:L/Au:N/C:P/I:P/A:P", "baseScore": 7.5}
+    metric = {"source": "nvd@nist.gov", "type": "Primary", "cvssData": data}
+    vulns = [
+        {"cve": {"id": c, "metrics": {"cvssMetricV2": [metric]}}}
+        for c in ("CVE-2099-0406", "CVE-2099-0407")
+    ]
+    raw = json.dumps({"vulnerabilities": vulns}).encode()
+    assert [q.document for q in nvd_v2_quotes(raw)] == ["nvd:CVE-2099-0406", "nvd:CVE-2099-0407"]

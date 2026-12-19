@@ -1754,6 +1754,16 @@ class RangeStatement(Model):
     in_range: bool | None
 
 
+class DocumentSource(StrEnum):
+    """The per-identifier sources an advisory's documents are kept from (`keep_documents`)."""
+
+    CVE_LIST = "cve-list"
+    NVD = "nvd"
+    VENDOR_CVE = "rh-cve"
+    VEX = "vex"
+    GHSA = "ghsa"
+
+
 class DocumentGapReason(StrEnum):
     NOT_KEPT = "not_kept"  # no kept document: a keep failed, or a read-only run keeps none
     UNREADABLE = "unreadable"
@@ -1763,7 +1773,7 @@ class DocumentGap(Model):
     """An advisory document a match's CVSS or vendor evidence needed and couldn't read: what it
     states is unknown, never none (D7)."""
 
-    source: str
+    source: DocumentSource
     identifier: str
     reason: DocumentGapReason
     error: str | None = None

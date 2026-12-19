@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
 
+import pydantic
 import pytest
 from sqlalchemy.engine import Engine
 
@@ -25,7 +26,9 @@ from traust_core.v1.models.dependencies import (
     AdvisoryRecord,
     AffectedPackage,
     AffectedSpan,
+    DocumentGap,
     DocumentGapReason,
+    DocumentSource,
     ImpactState,
     MatchAdjudication,
     MatchAdjudications,
@@ -525,3 +528,56 @@ def test_an_adjudication_round_trips_through_its_own_json(engine: Engine, tmp_pa
     serve(http, vex=csaf(CVE, {"known_affected": ["EXP-9:parse-kit"]}))
     answer = service.adjudicate(head, [match()])
     assert MatchAdjudications.model_validate_json(answer.model_dump_json()) == answer
+
+
+def test_a_held_document_whose_bytes_were_lost_is_a_gap_even_when_its_refetch_is_a_404(
+    engine: Engine, tmp_path: Path
+) -> None:
+    service, head, http = world(engine, tmp_path)
+    served_daily(http)
+    daily(service)
+    serve(http)
+    service.refresh_documents("nvd", ["CVE-2099-0999", CVE])
+    kept = service.stored_document("nvd", CVE)
+    assert kept is not None
+    lost = next(k for k in service._objects._blobs if kept.digest in str(k))  # type: ignore[attr-defined]
+    del service._objects._blobs[lost]  # type: ignore[attr-defined]
+    http.answers["https://nvd.test/cves?cveId=CVE-2099-0101"] = ServiceError("HTTP 404", status=404)
+    [result] = service.adjudicate(head, [match()]).results
+    assert [(g.source, g.reason) for g in result.document_gaps] == [
+        (DocumentSource.NVD, DocumentGapReason.UNREADABLE)
+    ]
+    assert CvssSource.NIST not in {s.source for s in result.cvss.authority_scores}
+
+
+def test_one_documents_statements_for_two_cves_keep_each_cves_flags(
+    engine: Engine, tmp_path: Path
+) -> None:
+    second = AdvisoryIdentifier("CVE-2099-0102")
+    both = PARSE_KIT.model_copy(update={"aliases": (GHSA, second)})
+    service, head, http = world(engine, tmp_path, both)
+    served_daily(http)
+    daily(service)
+    doc = json.loads(csaf(CVE, {"known_not_affected": ["EXP-8:parse-kit"]}, scored=False))
+    first = doc["vulnerabilities"][0]
+    first["flags"] = [{"label": "component_not_present", "product_ids": ["EXP-8:parse-kit"]}]
+    doc["vulnerabilities"].append(
+        first
+        | {
+            "cve": second,
+            "flags": [{"label": "vulnerable_code_not_present", "product_ids": ["EXP-8:parse-kit"]}],
+        }
+    )
+    raw = json.dumps(doc).encode()
+    serve(http, vex=raw)
+    http.answers["https://vex.test/2099/cve-2099-0102.json"] = raw
+    [result] = service.adjudicate(head, [match()]).results
+    assert sorted(s.flags for s in result.vendor) == [
+        ("component_not_present",),
+        ("vulnerable_code_not_present",),
+    ]
+
+
+def test_a_document_gap_names_one_of_the_document_sources() -> None:
+    with pytest.raises(pydantic.ValidationError):
+        DocumentGap(source="elsewhere", identifier=CVE, reason=DocumentGapReason.NOT_KEPT)  # type: ignore[arg-type]
