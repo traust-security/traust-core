@@ -4250,8 +4250,10 @@ class ExposureService:
             for source, snapshot in latest.items()
             if snapshot is not None
         ]
-        if built is not None:
-            statuses.append(self._build_status(built, latest, min(ages.values())))
+        scored = [s for s in sources if s in _SCORED]  # the build ages with what it scores
+        if built is not None and scored:
+            documents = {s: latest[s] for s in scored}
+            statuses.append(self._build_status(built, documents, min(ages[s] for s in scored)))
         return statuses
 
     def _build_status(
