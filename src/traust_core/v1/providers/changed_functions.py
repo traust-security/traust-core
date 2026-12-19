@@ -339,6 +339,17 @@ def _span(node: Node, name: str, kind: _Kind) -> _Span:
     return _Span(node.start_point[0] + 1, node.end_point[0] + 1, name, kind)
 
 
+def _go_receiver_type(receiver: Node | None) -> Node | None:
+    """The receiver's type name, through `*` and type arguments (`*Map[K, V]` is `Map`)."""
+    declared = receiver.named_children[0] if receiver and receiver.named_children else None
+    found = declared.child_by_field_name("type") if declared else None
+    while found is not None and found.type in ("pointer_type", "parenthesized_type"):
+        found = found.named_children[0] if found.named_children else None
+    if found is not None and found.type == "generic_type":
+        found = found.child_by_field_name("type")
+    return found
+
+
 def _go(parsed: _Tree, path: str) -> tuple[list[_Span], str]:
     clause = next((c for c in parsed.root.children if c.type == "package_clause"), None)
     package = parsed.text(clause.named_children[0]) if clause and clause.named_children else ""
@@ -349,8 +360,7 @@ def _go(parsed: _Tree, path: str) -> tuple[list[_Span], str]:
         if node.type == "function_declaration":
             return _span(node, f"{prefix}{name}", _Kind.FUNCTION), scope
         if node.type == "method_declaration":
-            receiver = parsed.text(node.child_by_field_name("receiver"))
-            owner = re.sub(r"\[.*?\]", "", receiver.strip("()").split()[-1]).lstrip("*")
+            owner = parsed.text(_go_receiver_type(node.child_by_field_name("receiver")))
             return _span(node, f"{prefix}{owner}.{name}", _Kind.FUNCTION), scope
         return None, scope
 

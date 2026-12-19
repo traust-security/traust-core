@@ -566,3 +566,20 @@ def test_a_java_class_ending_in_test_lowercase_is_source() -> None:
 def test_an_uppercase_tsx_file_is_read_with_the_tsx_grammar() -> None:
     read = added("src/App.TSX", TSX, 1)
     assert ([s.symbol for s in read.symbols], read.gaps) == (["App"], ())
+
+
+GO_GENERIC = """package store
+
+func (m *Map[K, V]) Get(k K) V { return m.v }
+func (*Map[K, List[V]]) Put() {}
+func (s (Server)) Run() {}
+"""
+
+
+@pytest.mark.parametrize(
+    ("line", "symbol"), [(3, "store.Map.Get"), (4, "store.Map.Put"), (5, "store.Server.Run")]
+)
+def test_a_go_method_is_named_by_its_receivers_type_without_type_arguments(
+    line: int, symbol: str
+) -> None:
+    assert [s.symbol for s in added("store/map.go", GO_GENERIC, line).symbols] == [symbol]
