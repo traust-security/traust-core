@@ -548,3 +548,21 @@ def test_a_missing_c_grammar_is_a_gap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(changed_functions.syntax, "cpp_parser", lambda: None)
     [gap] = added("src/a.cpp", CPP, 6).gaps
     assert "tree-sitter-cpp" in gap and "won't import" in gap
+
+
+@pytest.mark.parametrize("path", ["Tests/Unit/mod.py", "SPEC/helper.rb", "src/Test/java/A.java"])
+def test_test_paths_are_skipped_whatever_their_case(path: str) -> None:
+    read = synthetic([CommitFile(filename=path, patch=REMOVES_LINE_2)], {})
+    assert read == FixCommitRead(
+        gaps=(f"{URL}: only test files changed (1); the fix's code is elsewhere",)
+    )
+
+
+def test_a_java_class_ending_in_test_lowercase_is_source() -> None:
+    text = "class Contest {\n    void f() {\n        g();\n    }\n}\n"
+    assert [s.symbol for s in added("src/Contest.java", text, 3).symbols] == ["Contest#f"]
+
+
+def test_an_uppercase_tsx_file_is_read_with_the_tsx_grammar() -> None:
+    read = added("src/App.TSX", TSX, 1)
+    assert ([s.symbol for s in read.symbols], read.gaps) == (["App"], ())

@@ -54,9 +54,10 @@ _UNPARSED = frozenset(
      ".exs", ".erl", ".clj", ".lua", ".pl"}
 )  # fmt: skip
 _TEST = re.compile(
-    r"(^|/)(src/test|tests?|testdata|__tests__|spec|specs|benches|examples)(/|$)"
-    r"|(_test\.go|_spec\.rb|_test\.rb|_test\.py|Tests?\.java|\.(test|spec)\.[cm]?[jt]sx?)$"
-    r"|(^|/)(test_[^/]*\.(py|rb)|conftest\.py|tests?\.rs)$"
+    r"(?i:(^|/)(src/test|tests?|testdata|__tests__|spec|specs|benches|examples)(/|$))"
+    r"|(?i:(_test\.go|_spec\.rb|_test\.rb|_test\.py|\.(test|spec)\.[cm]?[jt]sx?)$)"
+    r"|Tests?\.java$"  # case-sensitive: `Contest.java` is not a test
+    r"|(?i:(^|/)(test_[^/]*\.(py|rb)|conftest\.py|tests?\.rs)$)"
 )
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _PY_ROOTS = frozenset({"src", "lib", "lib2", "lib3"})
@@ -217,7 +218,7 @@ class ChangedFunctions:
         return [*spans, *(_span(n, "", _Kind.UNPARSED) for n in broken)], module, lang, fallback
 
     def _parser(self, lang: _L, path: str) -> syntax.Node:
-        key = "tsx" if path.endswith(".tsx") else lang.value
+        key = "tsx" if path.lower().endswith(".tsx") else lang.value
         if key not in self._parsers:
             self._parsers[key] = _load(lang, key)
         found = self._parsers[key]
