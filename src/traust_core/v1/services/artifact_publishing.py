@@ -4,7 +4,7 @@ import logging
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import perf_counter
 from typing import Any, Generic, Protocol, TypeVar
 from uuid import UUID
@@ -29,6 +29,7 @@ from traust_core.v1.models.artifacts import (
     ReportArtifact,
 )
 from traust_core.v1.models.assessment import (
+    LOCKED_KINDS,
     Artifact,
     Assessment,
     AssessmentImpact,
@@ -292,6 +293,17 @@ class AssessmentLog:
     def get(self, assessment_id: UUID) -> Assessment:
         with self._uow as uow:
             return uow.assessments.get(assessment_id)
+
+    def recordings_lead(self) -> timedelta | None:
+        """How far the newest audit recorded under the recording lock is dated ahead of the
+        database clock; None when there is none."""
+        with self._uow as uow:
+            return uow.assessments.newest_lead(LOCKED_KINDS)
+
+    def recorded_since(self, at: datetime) -> bool:
+        """Whether an audit recorded under the recording lock is dated at or after `at`."""
+        with self._uow as uow:
+            return uow.assessments.any_since(at, LOCKED_KINDS)
 
     def add_impact(self, facts: AssessmentImpact) -> AssessmentImpact:
         """An impact assessment's facts, in the caller's transaction with the assessment."""

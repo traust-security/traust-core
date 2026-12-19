@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from tests.v1.conftest import SQL_BACKENDS, contract_db
@@ -23,12 +24,13 @@ from traust_core.v1.providers.feeds import FeedProvider, FeedSource
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import InMemoryObjectStore, ObjectKey
 from traust_core.v1.services.artifact_publishing import record_artifact
-from traust_core.v1.services.exposure import ExposureService
+from traust_core.v1.services.exposure import ExposureService, SnapshotOutcome
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 
 AT = datetime(2026, 11, 17, tzinfo=UTC)
 TEMPLATE = "https://cve.test/api/cve/{ident_upper}"
 A, B, C = "CVE-2026-0001", "CVE-2026-0002", "CVE-2026-0003"
+D = "CVE-2026-0004"
 
 
 def doc(cve: str, rev: int = 1) -> bytes:
@@ -52,6 +54,7 @@ class Http:
 
     def __init__(self) -> None:
         self.answers: dict[str, bytes | Exception] = {}
+        self.asked: list[str] = []
 
     def serve(self, cve: str, answer: bytes | Exception) -> None:
         self.answers[TEMPLATE.format(ident_upper=cve)] = answer
@@ -64,6 +67,7 @@ class Http:
         secret_headers: dict[str, str] | None = None,
         limit: int | None = None,
     ) -> bytes:
+        self.asked.append(url)
         answer = self.answers.get(url, ServiceError("HTTP 404", status=404))
         if isinstance(answer, Exception):
             raise answer
@@ -440,3 +444,178 @@ def test_a_stale_document_source_names_the_document_refresh_not_a_feed_fetch(wor
     [row] = [i for i in freshness.stale() if i.item == "feeds:cve-list-documents"]
     assert row.status.value == "stale"
     assert row.refresh == "refresh the advisory documents (refresh_advisory_documents)"
+
+
+def manifest_of(world: World) -> dict[str, bytes]:
+    manifest = world.svc.document_manifest("cve-list")
+    assert manifest is not None
+    stored = {i: world.svc.stored_document("cve-list", i) for i in manifest.documents}
+    return {i: doc.data for i, doc in stored.items() if doc is not None}
+
+
+def asked_for(world: World, cve: str) -> int:
+    return world.http.asked.count(TEMPLATE.format(ident_upper=cve))
+
+
+def test_a_keep_adds_documents_and_never_drops_or_replaces_a_held_one(world: World) -> None:
+    world.http.serve(A, doc(A))
+    world.http.serve(B, doc(B))
+    world.svc.refresh_documents("cve-list", [A, B])
+    world.clock.at += timedelta(hours=2)
+    world.http.serve(A, doc(A, rev=2))  # the daily refresh owns a held document's freshness
+    world.http.serve(C, doc(C))
+    kept = world.svc.keep_documents("cve-list", [A, C])
+    assert (kept.fetched, kept.failed, kept.carried, kept.withdrawn) == ((C,), (), (), ())
+    assert manifest_of(world) == {A: doc(A), B: doc(B), C: doc(C)}
+    assert (asked_for(world, A), asked_for(world, C)) == (1, 1)  # a held document isn't fetched
+    held = world.svc.stored_document("cve-list", A)
+    added = world.svc.stored_document("cve-list", C)
+    assert held is not None and added is not None
+    assert (held.acquired_at, added.acquired_at) == (AT, AT + timedelta(hours=2))
+
+
+def test_a_keep_of_documents_already_held_fetches_and_writes_nothing(world: World) -> None:
+    world.http.serve(A, doc(A))
+    world.svc.refresh_documents("cve-list", [A])
+    before = world.latest()
+    kept = world.svc.keep_documents("cve-list", [A.lower()])
+    assert (kept.fetched, kept.failed) == ((), ())
+    assert world.latest() == before and asked_for(world, A) == 1
+
+
+def test_a_keep_never_makes_the_manifest_look_freshly_refreshed(world: World) -> None:
+    world.http.serve(A, doc(A))
+    world.svc.refresh_documents("cve-list", [A])
+    world.clock.at += timedelta(hours=30)  # the daily refresh stopped working
+    world.http.serve(C, doc(C))
+    world.svc.keep_documents("cve-list", [C])
+    [status] = world.svc.feed_statuses()
+    assert status.name == "cve-list-documents"
+    assert status.fetched_at == AT + timedelta(milliseconds=1)
+    assert status.stale(world.clock.at)
+    latest = world.latest()
+    assert latest is not None and latest.run_order_id is None
+
+
+def test_a_keep_before_any_refresh_is_refused_and_never_reads_as_fresh(world: World) -> None:
+    world.http.serve(A, doc(A))
+    with pytest.raises(NotFoundError, match="cve-list: no documents kept yet"):
+        world.svc.keep_documents("cve-list", [A])
+    assert world.latest() is None and asked_for(world, A) == 0
+    assert world.svc.feed_statuses() == []  # never refreshed: still not watched as fresh
+
+
+def test_a_keep_that_fetched_nothing_names_each_failure_and_writes_nothing(world: World) -> None:
+    world.http.serve(A, doc(A))
+    world.svc.refresh_documents("cve-list", [A])
+    before = world.latest()
+    world.http.serve(B, ServiceError("HTTP 503", status=503))  # C answers 404: never withdrawn
+    kept = world.svc.keep_documents("cve-list", [A, B, C])
+    assert kept.fetched == () and [(f.identifier, f.error) for f in kept.failed] == [
+        (B, "HTTP 503"),
+        (C, "HTTP 404"),
+    ]
+    assert world.latest() == before and manifest_of(world) == {A: doc(A)}
+
+
+def test_a_keep_fetches_again_a_held_document_the_store_lost(world: World) -> None:
+    world.http.serve(A, doc(A))
+    world.http.serve(B, doc(B))
+    world.svc.refresh_documents("cve-list", [A, B])
+    world.objects._blobs.pop(doc_key(doc(A)))
+    world.clock.at += timedelta(hours=2)
+    kept = world.svc.keep_documents("cve-list", [A])
+    assert kept.fetched == (A,) and manifest_of(world) == {A: doc(A), B: doc(B)}
+    restored = world.svc.stored_document("cve-list", A)
+    assert restored is not None and restored.acquired_at == AT  # unchanged content: first fetch
+
+
+def test_a_retry_of_the_daily_order_after_a_keep_still_records_its_documents(
+    world: World,
+) -> None:
+    world.http.serve(A, doc(A))
+    order = world.run_order()
+    world.svc.refresh_documents("cve-list", [A], order)
+    world.http.serve(C, doc(C))
+    world.svc.keep_documents("cve-list", [C])
+    kept = world.latest()
+    assert kept is not None and kept.run_order_id == order  # the merge is that refresh's
+    world.http.serve(A, doc(A, rev=2))
+    world.svc.refresh_documents("cve-list", [A], order)  # never read as superseded
+    stored = world.svc.stored_document("cve-list", A)
+    assert stored is not None and stored.data == doc(A, rev=2)
+
+
+def test_a_refresh_landing_during_a_keep_is_merged_onto_never_reverted(world: World) -> None:
+    world.http.serve(A, doc(A))
+    world.http.serve(B, doc(B))
+    world.svc.refresh_documents("cve-list", [A, B])
+    world.http.serve(D, doc(D))
+    url = TEMPLATE.format(ident_upper=C)
+    get = world.http.get
+
+    def daily_lands_mid_keep(target: str, *args: object, **kwargs: object) -> bytes:
+        if target == url and not world.http.asked.count(url):
+            world.svc.refresh_documents("cve-list", [A, D])  # the daily's exact manifest
+        return get(target, *args, **kwargs)  # type: ignore[arg-type]
+
+    world.http.get = daily_lands_mid_keep  # type: ignore[method-assign]
+    world.http.serve(C, doc(C))
+    kept = world.svc.keep_documents("cve-list", [C])
+    assert kept.fetched == (C,) and asked_for(world, C) == 1  # merged again, never refetched
+    assert manifest_of(world) == {A: doc(A), C: doc(C), D: doc(D)}  # B: the daily dropped it
+    # the refused merge stored no manifest: every stored one is a recorded snapshot's
+    with SqlTraustUnitOfWork(world.engine) as uow:
+        table = uow.feed_snapshots.table
+        recorded = {
+            uow.artifacts.get(a).uri
+            for a in uow.connection.scalars(
+                sa.select(table.c.artifact_id).where(table.c.feed == "cve-list-documents")
+            )
+        }
+    stored = {
+        str(k) for k in world.objects._blobs if str(k).startswith("feeds/cve-list/manifests/")
+    }
+    assert stored == recorded
+
+
+def test_a_keep_never_logs_an_identifiers_credentials(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.http.serve(A, doc(A))
+    world.svc.refresh_documents("cve-list", [A])
+    [failure] = world.svc.keep_documents("cve-list", ["https://user:s3cret@cve.test/x"]).failed
+    assert "not its kind of identifier" in failure.error  # refused, and logged
+    assert "s3cret" not in caplog.text
+
+
+def test_a_keep_gives_up_when_other_manifests_keep_landing(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.http.serve(A, doc(A))
+    world.svc.refresh_documents("cve-list", [A])
+    before = world.latest()
+    world.http.serve(C, doc(C))
+    monkeypatch.setattr(world.svc, "_snapshot", lambda *a, **k: SnapshotOutcome.MOVED)
+    with pytest.raises(ServiceError, match="3 other manifests landed"):
+        world.svc.keep_documents("cve-list", [C])
+    assert world.latest() == before and asked_for(world, C) == 1
+
+
+def test_a_keep_of_no_identifiers_or_from_an_unregistered_source_is_refused(world: World) -> None:
+    world.http.serve(A, doc(A))
+    world.svc.refresh_documents("cve-list", [A])
+    with pytest.raises(ValidationError, match="cve-list: no identifiers to keep"):
+        world.svc.keep_documents("cve-list", [])
+    with pytest.raises(NotFoundError, match="feed source nvd: not registered"):
+        world.svc.keep_documents("nvd", [A])
+
+
+def test_a_keep_never_logs_a_token_the_sources_refusal_repeats(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    world.http.serve(A, doc(A))
+    world.svc.refresh_documents("cve-list", [A])
+    token = "ghp_" + "a1B2" * 9  # a GitHub token's shape, pasted where an id belongs
+    [failure] = world.svc.keep_documents("cve-list", [token]).failed
+    assert token not in caplog.text and token not in failure.error

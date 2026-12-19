@@ -90,6 +90,7 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.providers.comments import JIRA
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectStore
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
@@ -538,8 +539,9 @@ class FindingService:
         (the caller's, when it answered the review in it): accepted, the recorded finding takes
         each held re-audit's identity in turn, ending on the newest, and every held occurrence
         (same id, so its decisions follow); rejected, each held candidate is admitted as the
-        finding it is. Settling again admits nothing more."""
-        with self._uow.write() as uow:
+        finding it is. Settling again admits nothing more. Under the recording lock, alone: no
+        recording admits the finding, and no feed writes a link, while it settles."""
+        with self._uow.write(RecordingLock.EXCLUSIVE) as uow:
             item = uow.review_items.get(review_item_id)
             if item.reason != REBASELINE_MAPPING:
                 raise ValidationError(f"review item {review_item_id} is not a rebaseline review")

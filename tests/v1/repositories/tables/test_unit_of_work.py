@@ -173,3 +173,47 @@ def test_options_carried_inside_the_database_component_are_never_trusted(tmp_pat
         assert SqlTraustUnitOfWork(engine).in_memory()
     finally:
         engine.dispose()
+
+
+def test_the_recording_lock_is_refused_after_a_row_was_written_or_locked(engine: Engine) -> None:
+    """PostgreSQL: a transaction that wrote or locked a row before waiting for the recording lock
+    could wait on a recording that waits on that row, so the lock is refused there; after plain
+    reads it is taken. SQLite's write intent is the lock, so it is taken either way."""
+    from traust_core.v1.repositories.unit_of_work import RecordingLock
+
+    postgres = engine.dialect.name == "postgresql"
+    with SqlTraustUnitOfWork(engine) as setup:
+        repo = Seed(setup).repository(url="https://forge.example.test/org/lock")
+        setup.commit()
+    assert repo.id is not None
+    uow = SqlTraustUnitOfWork(engine)
+    with uow:
+        uow.repositories.get(repo.id)
+        with uow.write(RecordingLock.SHARED):
+            pass  # plain reads first: taken
+    with uow:
+        uow.repositories.get_for_update(repo.id)
+        if postgres:
+            with (
+                pytest.raises(RepositoryError, match="comes before any row"),
+                uow.write(RecordingLock.EXCLUSIVE),
+            ):
+                pass
+        else:
+            with uow.write(RecordingLock.EXCLUSIVE):
+                pass
+
+
+def test_a_transaction_sharing_the_recording_lock_cant_hold_it_alone(engine: Engine) -> None:
+    """Holding it alone would wait for every other recording, its own share included."""
+    from traust_core.v1.repositories.unit_of_work import RecordingLock
+
+    uow = SqlTraustUnitOfWork(engine)
+    with uow.write(RecordingLock.SHARED):
+        with (
+            pytest.raises(RepositoryError, match="can't hold it alone"),
+            uow.write(RecordingLock.EXCLUSIVE),
+        ):
+            pass
+        with uow.write(RecordingLock.SHARED):
+            pass  # sharing again takes nothing more

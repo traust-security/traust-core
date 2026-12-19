@@ -40,7 +40,7 @@ from traust_core.v1.repositories.traust.inventory.team import (
     SqlTeamRepository,
     TeamRepository,
 )
-from traust_core.v1.repositories.unit_of_work import UnitOfWork
+from traust_core.v1.repositories.unit_of_work import RecordingLock, UnitOfWork
 
 TABLES = (PRODUCT, RELEASE, COMPONENT, REPOSITORY, REPOSITORY_REF, TEAM, OWNERSHIP)
 
@@ -54,7 +54,7 @@ class InventoryUnitOfWork(UnitOfWork, Protocol):
     teams: TeamRepository
     ownerships: OwnershipRepository
 
-    def write(self) -> AbstractContextManager[Self]: ...
+    def write(self, lock: RecordingLock | None = None) -> AbstractContextManager[Self]: ...
 
 
 __all__ = [

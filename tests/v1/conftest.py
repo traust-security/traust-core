@@ -458,8 +458,16 @@ def lift_append_only_guards(connection: sa.Connection, *tables: str) -> None:
             connection.exec_driver_sql(f"ALTER TABLE traust.{table} DISABLE TRIGGER USER")
 
 
+def drop_since_advisory_created_index(connection: sa.Connection) -> None:
+    """A SQLite store back to its shape before contracts 0016 (the advisory time indexes)."""
+    connection.exec_driver_sql("DROP INDEX idx_advisory_created")
+    connection.exec_driver_sql("DROP INDEX idx_advisory_package_created")
+
+
 def drop_since_dependency_replacement(connection: sa.Connection) -> None:
-    """A SQLite store back to its shape before contracts 0015 (the dependency replacement)."""
+    """A SQLite store back to its shape before contracts 0015 (the dependency replacement):
+    0016's advisory time indexes go first."""
+    drop_since_advisory_created_index(connection)
     connection.exec_driver_sql("ALTER TABLE dependency DROP COLUMN replacement_package_id")
 
 

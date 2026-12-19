@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -21,7 +22,14 @@ from traust_core.v1.errors import NotFoundError, ValidationError
 from traust_core.v1.models.artifacts import ImpactAnalysisArtifact
 from traust_core.v1.models.base import AppendOnly, Entity, Model
 from traust_core.v1.models.common import RepoPath
-from traust_core.v1.models.cvss import AuthorityCvss, CvssSource, cvss_base_score
+from traust_core.v1.models.cvss import (
+    AuthorityCvss,
+    CsafFlagLabel,
+    CvssPublisher,
+    CvssSource,
+    VexStatus,
+    cvss_base_score,
+)
 from traust_core.v1.models.findings import (
     AdvisoryMatch,
     FindingDependency,
@@ -183,6 +191,145 @@ def version_key(version: str, ecosystem: Ecosystem) -> VersionKey | None:
         stage = _pep440_stage(rest)
         return None if stage is None else VersionKey(parts, stage)
     return VersionKey(parts)
+
+
+_EVR_PART = re.compile(r"[A-Za-z0-9._+~^]+")
+_RPM_SKIPPED = re.compile(r"^[^A-Za-z0-9~^]+")
+_RPM_DIGITS = re.compile(r"[0-9]+")
+_RPM_LETTERS = re.compile(r"[A-Za-z]+")
+_PEP440_LOCAL = re.compile(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*")
+# ecosystems `version_key` orders whole (SemVer, PEP 440); the others by leading numbers only
+_FULLY_ORDERED = _SEMVER_ECOSYSTEMS | {Ecosystem.PYPI}
+
+
+@dataclass(frozen=True, slots=True)
+class Evr:
+    """An RPM epoch, version and release, compared as rpm does; `epoch` None: not stated."""
+
+    epoch: int | None
+    version: str
+    release: str | None
+
+    @classmethod
+    def parse(cls, text: str, epoch: str | None = None) -> Evr | None:
+        """`[epoch:]version[-release]`, the epoch maybe apart (a purl's qualifier); None when it
+        isn't one, or two epochs disagree."""
+        stated, _, rest = text.strip().rpartition(":")
+        version, dash, release = rest.partition("-")
+        epochs = {e for e in (stated, epoch) if e}
+        if (
+            len(epochs) > 1
+            or not all(e.isascii() and e.isdigit() for e in epochs)
+            or not _EVR_PART.fullmatch(version)
+            or (dash and not _EVR_PART.fullmatch(release))
+        ):
+            return None
+        try:
+            stated_epoch = int(epochs.pop()) if epochs else None
+        except ValueError:  # past int()'s digit limit: unorderable, never a crash
+            return None
+        return cls(stated_epoch, version, release or None)
+
+    def compare(self, other: Evr) -> int | None:
+        """-1, 0 or 1 as rpm orders them; None when a missing epoch or release could decide it
+        (rpm would call them equal: never guessed)."""
+        if (self.epoch is None) != (other.epoch is None) and (self.epoch or other.epoch):
+            return None
+        if order := (self.epoch or 0) - (other.epoch or 0):
+            return 1 if order > 0 else -1
+        if order := rpmvercmp(self.version, other.version):
+            return order
+        if self.release is None or other.release is None:
+            return 0 if self.release == other.release else None
+        return rpmvercmp(self.release, other.release)
+
+
+def rpmvercmp(a: str, b: str) -> int:
+    """rpm's `rpmvercmp`: alphanumeric segments, numbers newer than letters, `~` lowest, `^` after
+    the base version."""
+    if a == b:
+        return 0
+    one, two = a, b
+    while one or two:
+        one, two = _RPM_SKIPPED.sub("", one, count=1), _RPM_SKIPPED.sub("", two, count=1)
+        if one[:1] == "~" or two[:1] == "~":
+            if one[:1] != "~":
+                return 1
+            if two[:1] != "~":
+                return -1
+            one, two = one[1:], two[1:]
+            continue
+        if one[:1] == "^" or two[:1] == "^":
+            if not one:
+                return -1
+            if not two:
+                return 1
+            if one[:1] != "^":
+                return 1
+            if two[:1] != "^":
+                return -1
+            one, two = one[1:], two[1:]
+            continue
+        if not (one and two):
+            break
+        numeric = one[0].isdigit()
+        segment = _RPM_DIGITS if numeric else _RPM_LETTERS
+        mine, theirs = segment.match(one), segment.match(two)
+        assert mine is not None  # `one` starts with a letter or a digit here
+        if theirs is None:
+            return 1 if numeric else -1  # a number is newer than letters
+        x, y = mine.group(), theirs.group()
+        one, two = one[len(x) :], two[len(y) :]
+        if numeric:
+            x, y = x.lstrip("0"), y.lstrip("0")
+            if len(x) != len(y):
+                return 1 if len(x) > len(y) else -1
+        if x != y:
+            return 1 if x > y else -1
+    if not one and not two:
+        return 0
+    return -1 if not one else 1
+
+
+def installed_is_fixed(installed: str, fixed: str, ecosystem: Ecosystem) -> bool | None:
+    """Whether `installed` is at or after a vendor's fix, for eliminations only (ranges keep
+    `version_key`); None when they can't be ordered (README: Vendor statuses)."""
+    if ecosystem is Ecosystem.RPM:
+        have, fix = Evr.parse(installed), Evr.parse(fixed)
+        order = None if have is None or fix is None else have.compare(fix)
+        return None if order is None else order >= 0
+    if ecosystem in (Ecosystem.DEB, Ecosystem.APK):
+        return None
+    if ecosystem is Ecosystem.PYPI and _pep440_epoch(installed) != _pep440_epoch(fixed):
+        return None  # `version_key` drops the epoch
+    have_key, fix_key = version_key(installed, ecosystem), version_key(fixed, ecosystem)
+    if have_key is None or fix_key is None:
+        return None
+    if have_key == fix_key and ecosystem not in _FULLY_ORDERED:
+        return True if installed.strip() == fixed.strip() else None
+    if ecosystem is Ecosystem.PYPI:
+        locals_ = (_pep440_local(installed), _pep440_local(fixed))
+        if None in locals_ or (have_key == fix_key and locals_[0] != locals_[1]):
+            return (
+                None  # `version_key` drops a PEP 440 local version (`+foo`), even a malformed one
+            )
+    return have_key >= fix_key
+
+
+def _pep440_local(version: str) -> tuple[str, ...] | None:
+    """A PEP 440 local version's segments as PEP 440 compares them: case and separators folded,
+    a numeric segment's leading zeros dropped; None when its `+` names no valid local version."""
+    _, plus, local = version.strip().lower().partition("+")
+    if not plus:
+        return ()
+    if not _PEP440_LOCAL.fullmatch(local):
+        return None
+    return tuple((s.lstrip("0") or "0") if s.isdigit() else s for s in re.split(r"[-_.]", local))
+
+
+def _pep440_epoch(version: str) -> str:
+    epoch, bang, _ = version.strip().partition("!")
+    return (epoch.lstrip("0") or "0") if bang else "0"
 
 
 class Package(Entity):
@@ -512,11 +659,47 @@ class RepositoryReach(Model):
     deployed: bool | None = None
 
 
-class VexStatus(StrEnum):
-    NOT_AFFECTED = "not_affected"
-    AFFECTED = "affected"
-    FIXED = "fixed"
-    UNDER_INVESTIGATION = "under_investigation"
+class VexStatement(Model):
+    """A vendor product's CSAF status naming the finding's package (D33), and whether it clears
+    the installed version on that product (None: undecided); `version`: its URL's, if any."""
+
+    document: str
+    publisher: CvssPublisher
+    product_id: str
+    purl: str
+    status: VexStatus
+    flags: tuple[CsafFlagLabel, ...] = ()
+    version: str | None = None
+    clears: bool | None
+    acquired_at: datetime | None = None
+
+
+class VexReading(Model):
+    """`ExposureService.vex_status`'s answer; `unreadable`: kept documents (`source:CVE`) whose
+    statuses couldn't be read, so what they state is unknown, never none."""
+
+    statements: tuple[VexStatement, ...] = ()
+    unreadable: tuple[str, ...] = ()
+
+
+def vendor_clears(
+    status: VexStatus, version: str | None, installed: str, ecosystem: Ecosystem
+) -> bool | None:
+    """Not affected clears (a versioned product only its own version), a fix only at or
+    before the installed version; affected and under investigation never do."""
+    if status is VexStatus.NOT_AFFECTED:
+        return True if version is None else _same_version(installed, version, ecosystem)
+    if status is not VexStatus.FIXED:
+        return False
+    return None if version is None else installed_is_fixed(installed, version, ecosystem)
+
+
+def _same_version(installed: str, stated: str, ecosystem: Ecosystem) -> bool | None:
+    """True for the same version; None otherwise, as a statement about another says nothing."""
+    later, earlier = installed_is_fixed(installed, stated, ecosystem), None
+    if later:
+        earlier = installed_is_fixed(stated, installed, ecosystem)
+    return True if later and earlier else None
 
 
 _L = DependencyEvidenceLevel

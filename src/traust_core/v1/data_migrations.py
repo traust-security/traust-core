@@ -431,7 +431,8 @@ def channel_stamped(engine: Engine) -> bool:
 # never stamped here, only run. One column is a proof of presence, not of
 # shape: a store whose columns arrived by hand is its operator's to resolve.
 # A script that adds no column is proved by the object it creates instead
-# (its PostgreSQL constraint, every SQLite trigger it installs on its table).
+# (its PostgreSQL constraint, every SQLite trigger it installs on its table,
+# every index it creates).
 _Sentinel = Callable[[sa.Inspector, bool], bool]
 
 
@@ -464,6 +465,22 @@ def _object(table: str, constraint: str, triggers: tuple[str, ...]) -> _Sentinel
                 )
             }
         return set(triggers) <= installed
+
+    return carries
+
+
+def _indexes(*indexes: tuple[str, str]) -> _Sentinel:
+    """Every (table, index) a script creates: one name alone would stamp a script the runner
+    never finished. A store carrying some but not all runs the script, whose
+    `CREATE INDEX IF NOT EXISTS` creates only the missing ones."""
+
+    def carries(inspector: sa.Inspector, postgres: bool) -> bool:
+        schema = "traust" if postgres else None
+        return all(
+            inspector.has_table(table, schema=schema)
+            and any(i["name"] == index for i in inspector.get_indexes(table, schema=schema))
+            for table, index in indexes
+        )
 
     return carries
 
@@ -626,6 +643,13 @@ _CHANNEL_PREFIX_SENTINELS: tuple[tuple[str, _Sentinel], ...] = (
     ),
     ("0014_assessment_impact", _column("assessment_impact", "classification")),
     ("0015_dependency_replacement", _column("dependency", "replacement_package_id")),
+    (
+        "0016_advisory_created_index",
+        _indexes(
+            ("advisory", "idx_advisory_created"),
+            ("advisory_package", "idx_advisory_package_created"),
+        ),
+    ),
 )
 
 

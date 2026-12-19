@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from heapq import merge
 from itertools import islice
 from typing import Protocol
@@ -10,7 +10,7 @@ from uuid import UUID
 import sqlalchemy as sa
 
 from traust_core.v1.errors import NotFoundError
-from traust_core.v1.models.assessment import Assessment, CensusAssessment
+from traust_core.v1.models.assessment import Assessment, AssessmentKind, CensusAssessment
 from traust_core.v1.models.common import RecordBudget
 from traust_core.v1.repositories.tables import (
     TRAUST,
@@ -117,6 +117,15 @@ class AssessmentRepository(RecordRepository[Assessment], Protocol):
         read_budget: RecordBudget | None = None,
     ) -> list[Assessment]: ...
     def list_for_run_order(self, run_order_id: UUID) -> list[Assessment]: ...
+    def newest_lead(self, kinds: Collection[AssessmentKind]) -> timedelta | None:
+        """How far the newest assessment of `kinds` dated within the last minute is ahead of the
+        database clock; None when there is none (any older one the clock has passed)."""
+        ...
+
+    def any_since(self, at: datetime, kinds: Collection[AssessmentKind]) -> bool:
+        """Whether an assessment of `kinds` is dated at or after `at`."""
+        ...
+
     def list_by_ids(
         self, assessment_ids: Collection[UUID], *, read_budget: RecordBudget | None = None
     ) -> list[Assessment]: ...
@@ -360,6 +369,14 @@ class SqlAssessmentRepository(SqlAppendOnlyRepository[Assessment]):
             c.repository_ref_id == repository_ref_id,
             order_by=(c.occurred_at,),
         )
+
+    def newest_lead(self, kinds: Collection[AssessmentKind]) -> timedelta | None:
+        return self._newest_lead(
+            "newest assessment lead", self.table.c.kind.in_(list(kinds)), recent=True
+        )
+
+    def any_since(self, at: datetime, kinds: Collection[AssessmentKind]) -> bool:
+        return self._any_since("assessment since", at, self.table.c.kind.in_(list(kinds)))
 
     def list_for_run_order(self, run_order_id: UUID) -> list[Assessment]:
         return self._many(

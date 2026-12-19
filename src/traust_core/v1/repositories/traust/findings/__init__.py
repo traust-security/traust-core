@@ -51,7 +51,7 @@ from traust_core.v1.repositories.traust.findings.review_item import (
     ReviewItemRepository,
     SqlReviewItemRepository,
 )
-from traust_core.v1.repositories.unit_of_work import UnitOfWork
+from traust_core.v1.repositories.unit_of_work import RecordingLock, UnitOfWork
 
 if TYPE_CHECKING:
     from traust_core.v1.repositories.contract import CensusReads
@@ -71,7 +71,7 @@ TABLES = (
 
 
 class FindingsUnitOfWork(UnitOfWork, Protocol):
-    def write(self) -> AbstractContextManager[Self]: ...
+    def write(self, lock: RecordingLock | None = None) -> AbstractContextManager[Self]: ...
 
     findings: FindingRepository
     census_reads: CensusReads

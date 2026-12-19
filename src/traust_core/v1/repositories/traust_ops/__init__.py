@@ -33,7 +33,7 @@ from traust_core.v1.repositories.traust_ops.spend_event import (
     SpendEventRepository,
     SqlSpendEventRepository,
 )
-from traust_core.v1.repositories.unit_of_work import UnitOfWork
+from traust_core.v1.repositories.unit_of_work import RecordingLock, UnitOfWork
 
 if TYPE_CHECKING:
     from traust_core.v1.models.operations import OrderQueryPosition, OrderQueryRequest, RunOrder
@@ -57,7 +57,7 @@ class OpsUnitOfWork(UnitOfWork, Protocol):
     feed_snapshots: FeedSnapshotRepository
     assessment_inputs: AssessmentInputRepository
 
-    def write(self) -> AbstractContextManager[Self]: ...
+    def write(self, lock: RecordingLock | None = None) -> AbstractContextManager[Self]: ...
 
 
 __all__ = [

@@ -975,24 +975,18 @@ def test_intake_looks_each_identity_up_once_and_reads_no_moves_it_has_none_of(
 
 
 def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the_report(
-    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A settlement commits a move of the finding a recording has just looked up: the move must
-    land after the admission, so the report still reads the identity it named. Interim gap on
-    PostgreSQL until PR-C's transaction lock serialises recordings and settlements
-    (traust-core#592); SQLite has one writer."""
+    """A settlement reaches the finding a recording has just looked up: it takes the recording
+    lock first, as every settlement does, so its move lands after the admission and the report
+    still reads the identity it named, on SQLite and PostgreSQL alike."""
     import threading
 
     from traust_core.v1.errors import IntegrityError
     from traust_core.v1.repositories.traust.assessments.occurrence import (
         SqlOccurrenceRepository,
     )
-
-    postgres = context.database.dialect.name == "postgresql"
-    if postgres:
-        # only the final strict read's refusal is the gap: any other failure fails the test
-        gap = "interim: PR-C's transaction lock (traust-core#592) closes it"
-        request.applymarker(pytest.mark.xfail(strict=True, raises=_BindingGap, reason=gap))
+    from traust_core.v1.repositories.unit_of_work import RecordingLock
 
     container = AssessmentKind.CONTAINER
     row = finding("X-1", "src/x.py")
@@ -1002,7 +996,8 @@ def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the
     moved = threading.Event()
 
     def settle() -> None:
-        with SqlTraustUnitOfWork(context.database) as uow:
+        uow = SqlTraustUnitOfWork(context.database)
+        with uow.write(RecordingLock.EXCLUSIVE):
             locked = uow.findings.get_for_update(found)
             uow.findings.update(locked.model_copy(update={"fingerprint": "e" * 64}))
             Seed(uow).decision(
@@ -1024,10 +1019,9 @@ def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the
             mover = threading.Thread(target=settle)
             settlers.append(mover)
             mover.start()
-            # PostgreSQL: the gap's order exactly, the move committing after the lookup and
-            # before the admission (PR-C's lock holds the mover back, and the test then passes);
-            # SQLite's one writer holds it back until this recording commits
-            committed_first.append(moved.wait(10 if postgres else 0.5))
+            # the gap's order exactly, were the mover not held back: its move committing after
+            # the lookup and before the admission
+            committed_first.append(moved.wait(1))
         return added(self, record)
 
     settlers: list[threading.Thread] = []
@@ -1036,7 +1030,7 @@ def test_a_move_committed_while_a_recording_admits_its_finding_never_unbinds_the
     again = record(context, report(row | {"title": "reported again"}), ref, container)
     for mover in settlers:
         mover.join(10)
-    assert committed_first == [postgres]
+    assert committed_first == [False] and moved.is_set()
     monkeypatch.setattr(SqlOccurrenceRepository, "add", added)
     services = context.services()
     doc = services.assessment.report(again.id)

@@ -41,6 +41,27 @@ class CvssSource(StrEnum):
     SCANNER = "scanner"
 
 
+class VexStatus(StrEnum):
+    """A vendor's status for one of its products, as its CSAF VEX `product_status` states it."""
+
+    NOT_AFFECTED = "not_affected"
+    AFFECTED = "affected"
+    FIXED = "fixed"
+    UNDER_INVESTIGATION = "under_investigation"
+
+
+class CsafFlagLabel(StrEnum):
+    """CSAF's flag labels: why a vendor's product is not affected."""
+
+    COMPONENT_NOT_PRESENT = "component_not_present"
+    INLINE_MITIGATIONS_ALREADY_EXIST = "inline_mitigations_already_exist"
+    VULNERABLE_CODE_CANNOT_BE_CONTROLLED_BY_ADVERSARY = (
+        "vulnerable_code_cannot_be_controlled_by_adversary"
+    )
+    VULNERABLE_CODE_NOT_IN_EXECUTE_PATH = "vulnerable_code_not_in_execute_path"
+    VULNERABLE_CODE_NOT_PRESENT = "vulnerable_code_not_present"
+
+
 log = logging.getLogger(__name__)
 
 # the vendor source's value before traust-contracts#214, in builds stored before it
@@ -76,6 +97,17 @@ _NIST = "nvd@nist.gov"
 _NVD_BLOCKS: tuple[tuple[str, CvssVersion], ...] = (("v31", "3.1"), ("v30", "3.0"), ("v40", "4.0"))
 _OSV_TYPES: dict[str, CvssVersion | None] = {"CVSS_V3": None, "CVSS_V4": "4.0"}
 _Stated = StrictFloat | StrictInt | StrictStr | None
+# CSAF's product_status categories as statuses, each one of CSAF's four exclusive groups (its
+# test 6.1.6); `recommended` names a version to install, no status
+_CSAF_STATUSES: dict[str, VexStatus] = {
+    "known_not_affected": VexStatus.NOT_AFFECTED,
+    "first_fixed": VexStatus.FIXED,
+    "fixed": VexStatus.FIXED,
+    "first_affected": VexStatus.AFFECTED,
+    "known_affected": VexStatus.AFFECTED,
+    "last_affected": VexStatus.AFFECTED,
+    "under_investigation": VexStatus.UNDER_INVESTIGATION,
+}
 _D = TypeVar("_D", bound=Dto)
 
 
@@ -621,6 +653,22 @@ class _CsafMetric(Dto):
     source: StrictStr | None = None
 
 
+class _CsafProductStatus(Dto):
+    first_affected: tuple[_CsafId, ...] = ()
+    first_fixed: tuple[_CsafId, ...] = ()
+    fixed: tuple[_CsafId, ...] = ()
+    known_affected: tuple[_CsafId, ...] = ()
+    known_not_affected: tuple[_CsafId, ...] = ()
+    last_affected: tuple[_CsafId, ...] = ()
+    under_investigation: tuple[_CsafId, ...] = ()
+
+
+class _CsafFlag(Dto):
+    label: CsafFlagLabel
+    product_ids: tuple[_CsafId, ...] = ()
+    group_ids: tuple[_CsafId, ...] = ()
+
+
 class _CsafVulnerability(Dto):
     cve_id: StrictStr | None = Field(None, alias="cve")
     scores: tuple[_CsafScore, ...] = ()
@@ -706,6 +754,30 @@ class _CsafDocument(Dto):
     meta: _CsafMeta = Field(default_factory=_CsafMeta, alias="document")
     product_tree: _CsafProductTree = Field(default_factory=_CsafProductTree)
     vulnerabilities: tuple[_CsafVulnerability, ...] = ()
+
+
+class _CsafProductGroup(Dto):
+    group_id: _CsafId
+    product_ids: tuple[_CsafId, ...] = ()
+
+
+class _CsafStatusTree(_CsafProductTree):
+    product_groups: tuple[_CsafProductGroup, ...] = ()
+
+
+class _CsafStatusVulnerability(Dto):
+    cve_id: StrictStr | None = Field(None, alias="cve")
+    product_status: _CsafProductStatus = Field(default_factory=_CsafProductStatus)
+    flags: tuple[_CsafFlag, ...] = ()
+
+
+class _CsafStatusDocument(Dto):
+    """What `csaf_statuses` reads, apart from `_CsafDocument`, so a status error never costs a
+    document its scores."""
+
+    meta: _CsafMeta = Field(default_factory=_CsafMeta, alias="document")
+    product_tree: _CsafStatusTree = Field(default_factory=_CsafStatusTree)
+    vulnerabilities: tuple[_CsafStatusVulnerability, ...] = ()
 
 
 def _parsed(shape: type[_D], raw: bytes, kind: str) -> _D:
@@ -916,6 +988,93 @@ def csaf_scores(
     if whole and None in found:
         raise ValidationError(f"{where}: a vendor score isn't the one its vector computes")
     return distinct(found)
+
+
+class VexProductStatus(Model):
+    """One product's status in a vendor's CSAF document; not affected with its flag labels."""
+
+    product_id: str = Field(min_length=1)
+    status: VexStatus
+    flags: tuple[CsafFlagLabel, ...] = ()
+
+
+class VexStatuses(Model):
+    """A vendor's CSAF product statuses for one CVE; `scope` resolves the listed products
+    (`scored`) as a score's are."""
+
+    document: str
+    publisher: CvssPublisher
+    statuses: tuple[VexProductStatus, ...] = Field(min_length=1)
+    scope: CvssProductScope
+    acquired_at: datetime | None = None
+    # products whose several definitions state differing versions, which their merged URL drops
+    versions_dropped: frozenset[str] = frozenset()
+
+
+def csaf_statuses(
+    raw: bytes, cve_id: str, *, acquired_at: datetime | None = None
+) -> VexStatuses | None:
+    """A CSAF VEX document's product statuses for `cve_id`, per product (README: Vendor
+    statuses); None when it lists none."""
+    document = _parsed(_CsafStatusDocument, raw, "a CSAF VEX document")
+    where = f"csaf:{cve_id}"
+    groups = {g.group_id: g.product_ids for g in document.product_tree.product_groups}
+    flags: dict[str, set[CsafFlagLabel]] = {}
+    listed: dict[tuple[str, VexStatus], None] = {}
+    for vulnerability in document.vulnerabilities:
+        if (vulnerability.cve_id or "").upper() != cve_id.upper():
+            continue
+        for flag in vulnerability.flags:
+            if missing := set(flag.group_ids) - set(groups):
+                raise ValidationError(f"{where}: a flag names {len(missing)} undefined group(s)")
+            for product_id in (*flag.product_ids, *(p for g in flag.group_ids for p in groups[g])):
+                flags.setdefault(product_id, set()).add(flag.label)
+        for category, status in _CSAF_STATUSES.items():
+            listed |= dict.fromkeys(
+                (p, status) for p in getattr(vulnerability.product_status, category)
+            )
+    if not listed:
+        return None
+    if len({product_id for product_id, _ in listed}) < len(listed):
+        raise ValidationError(f"{where}: a product is listed under contradicting statuses")
+    statuses = tuple(
+        VexProductStatus(
+            product_id=product_id,
+            status=status,
+            flags=tuple(sorted(flags.get(product_id, ())))
+            if status is VexStatus.NOT_AFFECTED
+            else (),
+        )
+        for product_id, status in listed
+    )
+    tree = _csaf_products(document.product_tree)
+    scope = _csaf_scope(tree, [s.product_id for s in statuses], where)
+    return VexStatuses(
+        document=f"csaf:{document.meta.tracking.tracking_id or cve_id}",
+        publisher=_csaf_publisher(document, where),
+        statuses=statuses,
+        scope=scope,
+        acquired_at=acquired_at,
+        versions_dropped=_versions_dropped(tree, scope),
+    )
+
+
+def _versions_dropped(
+    tree: Mapping[str, Sequence[_Definition]], scope: CvssProductScope
+) -> frozenset[str]:
+    from traust_core.v1.models.purl import Purl  # see `_one_package`
+
+    def version(purl: str | None) -> str | None:
+        parsed = Purl.try_parse(purl) if purl else None
+        return parsed.version if parsed is not None else None
+
+    return frozenset(
+        product_id
+        for product_id, product in scope.products.items()
+        if product.purl is not None
+        and version(product.purl) is None
+        and any(version(p) for d in tree[product_id] for p in d.purls)
+    )
 
 
 def _authored(

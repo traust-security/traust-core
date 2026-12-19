@@ -28,7 +28,10 @@ from traust_core.v1.models.cvss import (
     CvssStatement,
     FindingPackage,
     SelectedCvss,
+    VexProductStatus,
+    VexStatus,
     csaf_scores,
+    csaf_statuses,
     cve_list_scores,
     cvss_base_score,
     cvss_computed_score,
@@ -1375,3 +1378,89 @@ def test_a_stored_red_hat_statement_that_isnt_a_trustworthy_score_refuses_the_bu
     for publishers in ({}, {"rh-cve": VENDOR}):
         with pytest.raises(ValidationError, match="not an advisory CVSS build"):
             stored_build(raw, publishers)
+
+
+STATUSES_VEX = "csaf-example-vendor-statuses-CVE-2099-0202.json"
+FIXED_LIB = "EXP-9:libexample-1:2.4.1-3.ex9.x86_64"
+
+
+def test_a_csaf_documents_product_statuses_are_read_per_product() -> None:
+    read = csaf_statuses(_raw(STATUSES_VEX), "cve-2099-0202", acquired_at=None)
+    assert read is not None
+    assert (read.document, read.publisher) == ("csaf:EXAMPLE-VEX-2099-0202", VENDOR)
+    # first_fixed and fixed are one status; `recommended` names a version to install, no status
+    assert read.statuses == (
+        VexProductStatus(
+            product_id="EXP-8:parse-kit",
+            status=VexStatus.NOT_AFFECTED,
+            flags=("vulnerable_code_not_present",),  # set on its product group
+        ),
+        VexProductStatus(
+            product_id="EXP-8:libexample",
+            status=VexStatus.NOT_AFFECTED,
+            flags=("component_not_present",),
+        ),
+        VexProductStatus(product_id=FIXED_LIB, status=VexStatus.FIXED),
+        VexProductStatus(product_id="EXP-9:parse-kit", status=VexStatus.AFFECTED),
+    )
+    # every product they name resolves, as a score's scope does, down to its package URL
+    assert read.scope.scored == tuple(s.product_id for s in read.statuses)
+    fixed = read.scope.products["libexample-1:2.4.1-3.ex9.x86_64"]
+    assert fixed.purl == "pkg:rpm/example/libexample@2.4.1-3.ex9?arch=x86_64&epoch=1"
+    assert read.scope.products["EXP-9"].cpe == "cpe:/o:example:platform:9"
+
+
+def test_only_the_asked_cves_statuses_are_read_and_none_listed_is_none() -> None:
+    other = csaf_statuses(_raw(STATUSES_VEX), "CVE-2099-0303")
+    assert other is not None and [(s.product_id, s.status) for s in other.statuses] == [
+        ("EXP-9:parse-kit", VexStatus.UNDER_INVESTIGATION)
+    ]
+    assert csaf_statuses(_raw(STATUSES_VEX), "CVE-2099-9999") is None
+    assert csaf_statuses(_raw(EXAMPLE_VEX), "CVE-2099-0101") is not None  # a scored document
+
+
+@pytest.mark.parametrize("category", ["known_affected", "under_investigation", "fixed"])
+def test_a_product_under_contradicting_statuses_is_refused(category: str) -> None:
+    doc = _doc(STATUSES_VEX)
+    doc["vulnerabilities"][0]["product_status"][category] = ["EXP-8:parse-kit"]
+    with pytest.raises(ValidationError, match="contradicting statuses"):
+        csaf_statuses(json.dumps(doc).encode(), "CVE-2099-0202")
+
+
+def test_a_status_the_parser_refuses_never_costs_the_document_its_scores() -> None:
+    doc = _doc(EXAMPLE_VEX)
+    doc["vulnerabilities"][0]["flags"] = [{"label": "not_a_csaf_label"}]
+    doc["vulnerabilities"][0]["product_status"]["fixed"] = [{"not": "an id"}]
+    doc["product_tree"]["product_groups"] = [{"group_id": ""}]
+    assert len(parse_csaf(doc, "CVE-2099-0101")) == 3
+    with pytest.raises(ValidationError, match="not a CSAF VEX document"):
+        csaf_statuses(json.dumps(doc).encode(), "CVE-2099-0101")
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (
+            lambda d: d["vulnerabilities"][0]["product_status"]["known_affected"].append("NOPE"),
+            "isn't in its product tree",
+        ),
+        (
+            lambda d: d["vulnerabilities"][0]["flags"].append(
+                {"label": "component_not_present", "group_ids": ["NOPE"]}
+            ),
+            "a flag names 1 undefined group",
+        ),
+        (
+            lambda d: d["vulnerabilities"][0]["flags"].append({"label": "not_a_csaf_label"}),
+            "not a CSAF VEX document",
+        ),
+        (lambda d: d["document"].pop("publisher"), "names no publisher"),
+    ],
+)
+def test_a_status_document_csaf_would_refuse_is_refused(
+    change: Callable[[dict[str, Any]], object], error: str
+) -> None:
+    doc = _doc(STATUSES_VEX)
+    change(doc)
+    with pytest.raises(ValidationError, match=error):
+        csaf_statuses(json.dumps(doc).encode(), "CVE-2099-0202")

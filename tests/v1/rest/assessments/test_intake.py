@@ -209,3 +209,74 @@ def test_intake_operation_exposes_mapping_only_native_result(client: TestClient)
     assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/AssessmentIntakeBindings"
     }
+
+
+def test_two_rows_at_one_path_and_cwe_bind_their_exposure_and_path_finding_on_every_door(
+    context: Context, client: TestClient, ref: UUID
+) -> None:
+    """W-1 names a kept advisory of `example-widget` (filed as its exposure) and U-1 one Core
+    doesn't keep, of `example-gizmo` (filed by its path), both at `package.json` with
+    CWE-1395: W-1's path identity is U-1's. W-1's exposure binds it, so the strict door
+    returns both labels, a canonical replay returns its receipt, validation citing W-1 binds
+    its finding, and W-1's triage item carries its stated row."""
+    from tests.v1.rest.validation.test_audit_source_bindings import validation
+    from tests.v1.services.test_assessment_record_findings import _store_advisory
+    from tests.v1.services.test_assessment_record_packages import ADVISORY, _widget
+    from tests.v1.services.test_validation import PROVENANCE
+    from traust_core.v1.models.validation import (
+        ValidationFindingBinding,
+        ValidationRecordInput,
+        ValidationSourceBinding,
+    )
+
+    _store_advisory(context, ADVISORY)
+    widget = _widget("W-1", "package.json")
+    gizmo = _widget("U-1", "package.json", advisory="CVE-2099-0999", module="example-gizmo") | {
+        "title": "CVE-2099-0999 in example-gizmo"
+    }
+    request = recording.body(context, ref, recording.report(widget, gizmo))
+    response = client.post(recording.URL, json=request, headers=runner(context))
+    assert response.status_code == 200, response.text
+    receipt = AssessmentRecordResult.model_validate(response.json())
+    services = context.services()
+    by_algo = {
+        services.findings.intake.get(f).fingerprint_algo: f
+        for f in receipt.intake.findings.values()
+    }
+    assert set(by_algo) == {"exposure-v1", "v3"}
+
+    read = client.get(path(receipt.assessment_id), headers=bearer(context))
+    assert read.status_code == 200, read.text
+    assert read.json() == {
+        "findings": {"W-1": str(by_algo["exposure-v1"]), "U-1": str(by_algo["v3"])}
+    }
+
+    replay = client.post(recording.URL, json=request, headers=runner(context))
+    assert replay.status_code == 200, replay.text
+    again = AssessmentRecordResult.model_validate(replay.json())
+    assert (again.assessment_id, again.artifact_id) == (receipt.assessment_id, receipt.artifact_id)
+    assert again.intake.findings == receipt.intake.findings
+
+    (artifact,) = (
+        a for a in services.assessment.list_artifacts(receipt.assessment_id) if a.kind == "report"
+    )
+    doc = validation(artifact.digest, "W-1")
+    cited = ValidationRecordInput(
+        sources=(
+            ValidationSourceBinding(
+                source_report=doc.source_reports[0].path,
+                assessment_id=receipt.assessment_id,
+                artifact_id=receipt.artifact_id,
+                findings=(
+                    ValidationFindingBinding(source_id="W-1", finding_id=by_algo["exposure-v1"]),
+                ),
+            ),
+        )
+    )
+    (outcome,) = services.validation.record(doc, PROVENANCE, cited).findings
+    assert outcome.finding_id == by_algo["exposure-v1"]
+
+    items = services.findings.decisions.prepare(receipt.assessment_id).items
+    stated = {i.finding.id: i.stated for i in items}
+    [row] = stated[by_algo["exposure-v1"]] or ()
+    assert row.dependency is not None and row.dependency.advisory == ADVISORY

@@ -1,5 +1,5 @@
-"""ExposureService.impacts and summary on SQLite and Postgres, over impact analyses recorded through
-record; vex_status until its provider exists."""
+"""ExposureService.impacts and summary on SQLite and Postgres, over impact analyses recorded
+through record."""
 
 from __future__ import annotations
 
@@ -320,8 +320,3 @@ def test_an_impact_stays_linked_to_its_advisory_when_the_registry_renames_it(
         uow.commit()
     page = exposure.impacts(ImpactFilter(), PageRequest())
     assert {i.advisory_id for i in page.items} == {recorded[0].advisory_id}
-
-
-def test_vex_status_needs_a_provider_core_lacks(engine: Engine) -> None:
-    with pytest.raises(ConfigError, match=r"NEED\(provider"):
-        reads(engine).vex_status(CVE, uuid4())

@@ -86,6 +86,9 @@ REPORTED_FINDINGS: dict[AssessmentKind, Callable[[Any, UUID], list[FindingCandid
     AssessmentKind.VULN_SCAN_CANONICAL: lambda doc, r: FindingCandidate.of_scan(doc.findings, r),
     AssessmentKind.FUZZ: lambda doc, r: FindingCandidate.of_fuzz(doc.crashers, r),
 }
+# Kinds recorded under the recording lock (`AssessmentService._record_findings`): each admits
+# the findings its document states, so a feed's link write and a settlement wait for it.
+LOCKED_KINDS = frozenset({*REPORTED_FINDINGS, AssessmentKind.CLOUD_CONFIG_CANONICAL})
 # The report profile (`metadata.audit_profile`) each audit skill's kind writes; a secure-code
 # report may leave it out, since the contract defaults nothing and older writers omit it.
 REPORT_PROFILES: dict[AssessmentKind, AuditProfile] = {

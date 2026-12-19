@@ -630,11 +630,11 @@ def test_a_row_recorded_before_its_advisory_was_stored_still_binds(context: Any,
     assert evidence.dependency.advisory == "GHSA-m425-mq94-257g"
 
 
-def test_a_prepared_item_passes_each_documents_own_artifact_to_the_row_binding(
+def test_a_prepared_item_binds_each_documents_own_rows(
     context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Triage hands intake the artifact whose rows it binds, the key its recorded rows are
-    read by once they exist (D31): with two documents, each its own, never the first."""
+    """Triage binds the rows of each document the assessment holds: with two documents, each
+    is read and bound once, its own, never the first again."""
     from collections.abc import Collection, Iterable
 
     from traust_core.v1.models.artifacts import ReportArtifact
@@ -648,8 +648,8 @@ def test_a_prepared_item_passes_each_documents_own_artifact_to_the_row_binding(
     assessment = record(
         context, report(finding("CODE-1", "cmd/main.go")), ref, AssessmentKind.CONTAINER
     )
-    read: list[UUID | None] = []
-    bound: list[UUID | None] = []
+    read: list[tuple[UUID | None, bytes]] = []
+    bound: list[bytes] = []
     documents = AssessmentLog.documents
     stored, candidates = decisions.stored_bytes, FindingIntake.row_candidates
 
@@ -660,25 +660,27 @@ def test_a_prepared_item_passes_each_documents_own_artifact_to_the_row_binding(
         return [(held, row), (held, row.model_copy(update={"id": uuid4()}))]
 
     def reading(objects: ObjectStore, artifact: Artifact) -> bytes:
-        read.append(artifact.id)
-        return stored(objects, artifact)
+        # each document's own bytes (trailing whitespace apart), so a binding names its source
+        payload = stored(objects, artifact) + b"\n" * (len(read) + 1)
+        read.append((artifact.id, payload))
+        return payload
 
     def binding(
         self: FindingIntake,
         assessment: Assessment,
         doc: ReportArtifact | VulnFindingsArtifact,
         *,
-        artifact_id: UUID | None = None,
         advisories: StoredAdvisories | None = None,
     ) -> list[frozenset[UUID]]:
-        bound.append(artifact_id)
-        return candidates(self, assessment, doc, artifact_id=artifact_id, advisories=advisories)
+        bound.append(doc.payload)
+        return candidates(self, assessment, doc, advisories=advisories)
 
     monkeypatch.setattr(AssessmentLog, "documents", two)
     monkeypatch.setattr(decisions, "stored_bytes", reading)
     monkeypatch.setattr(FindingIntake, "row_candidates", binding)
     assert list(_prepared(context, assessment).values()) == [(StatedAdvisory(), StatedAdvisory())]
-    assert len(set(read)) == 2 and bound == read and None not in bound
+    assert len({artifact_id for artifact_id, _ in read}) == 2
+    assert bound == [payload for _, payload in read] and len(set(bound)) == 2
 
 
 def test_a_missing_document_leaves_the_items_unknown_not_the_request_failed(
@@ -787,10 +789,10 @@ def test_an_alias_stored_later_never_binds_a_row_to_another_finding(
     context: Any, ref: UUID
 ) -> None:
     """A row filed under an advisory unknown at recording keeps its report identity; once the
-    advisory is stored as an alias of another row's advisory, the row's exposure is that other
-    row's finding. Which one recording bound can't be told, so the row binds neither, and
-    since its gap may be either one's, neither finding reads as gap-free from its other rows:
-    both are unknown, and the gap never lands on the canonical finding."""
+    advisory is stored as an alias of another row's advisory, today's exposure would be that
+    other row's finding. Each row is read as the store held it when its audit was recorded
+    (D31), so each binds the finding it was admitted as: its gap stays with its own finding
+    and never lands on the canonical one."""
     canonical = _store_advisory(context, "GHSA-m425-mq94-257g")
     known = _dependency_finding("GRPC-1", "GHSA-m425-mq94-257g")
     alias = _gapped(_dependency_finding("GRPC-2", "CVE-2023-44487"))
@@ -804,7 +806,11 @@ def test_an_alias_stored_later_never_binds_a_row_to_another_finding(
     assert assessment.id is not None
     items = context.services().findings.decisions.prepare(assessment.id).items
     stated = {i.finding.advisory_id: i.stated for i in items}
-    assert stated == {canonical: None, None: None}
+    assert set(stated) == {canonical, None}
+    [own] = stated[canonical] or ()
+    [aliased] = stated[None] or ()
+    assert own.dependency is not None and own.dependency.advisory == "GHSA-m425-mq94-257g"
+    assert aliased.dependency is not None and aliased.dependency.gap == "undetermined"
 
 
 @pytest.mark.parametrize(
@@ -1078,8 +1084,8 @@ def test_an_ungapped_row_that_binds_two_findings_hides_no_gap(
 def test_a_resolved_ecosystem_is_read_once_per_row(
     context: Any, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A row whose omitted ecosystem the stored advisory settles is resolved once when its
-    evidence is prepared, never again for the alternatives."""
+    """A row whose omitted ecosystem the stored advisory settles is read once when its evidence
+    is prepared (`StoredAdvisories.kept`, one read per advisory and module)."""
     from traust_core.v1.services.exposure import StoredAdvisories
 
     canonical = _store_advisory(context, "GHSA-m425-mq94-257g")
@@ -1087,13 +1093,13 @@ def test_a_resolved_ecosystem_is_read_once_per_row(
     bare = _with_dependency("DEP-1", "go.mod", module="google.golang.org/grpc")
     assessment = record(context, report(bare), ref, AssessmentKind.CONTAINER)
     calls: list[str] = []
-    real = StoredAdvisories.ecosystems_of
+    real = StoredAdvisories.kept
 
-    def counted(self: Any, advisory_id: UUID, module: str) -> frozenset[str]:
+    def counted(self: Any, identifier: str, module: str) -> Any:
         calls.append(module)
-        return real(self, advisory_id, module)
+        return real(self, identifier, module)
 
-    monkeypatch.setattr(StoredAdvisories, "ecosystems_of", counted)
+    monkeypatch.setattr(StoredAdvisories, "kept", counted)
     [evidence] = list(_prepared(context, assessment).values())
     assert evidence is not None
     assert calls == ["google.golang.org/grpc"]

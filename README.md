@@ -461,6 +461,32 @@ as the contract checks a publisher's namespace (RFC 3986). A score listing no
   package only when one of their purls is covered by every other (the least qualified,
   versions dropped); purls no one covers, such as two architectures, name none, so the product
   never matches rather than matching wider. Each product is resolved once.
+- **Vendor statuses (CVSS plan step 3, D8).** `csaf_statuses` reads a CSAF document's
+  `product_status` for one CVE, per product: `known_not_affected` (with the flag labels set on
+  it, directly or through a `product_groups` entry), `fixed` and `first_fixed`, the three
+  affected categories, and `under_investigation`; `recommended` is no status. A product in two
+  of CSAF's exclusive groups (affected, not affected, fixed, under investigation: CSAF test
+  6.1.6) makes the statuses unreadable, and the listed products resolve through the product
+  tree as a score's do, with the same refusals. Statuses are parsed apart from scores, so a
+  status a document gets wrong never costs it its scores. `exposure.vex_status(advisory,
+  package, installed)` reads the kept `vex` documents of the advisory's stored CVE names (a GHSA
+  through its stored CVE aliases; nothing is fetched or looked up) and returns each status
+  whose product is the finding's package by its package URL identity (D33), with whether it
+  clears the installed version on that product (`VexStatement.clears`); a document whose
+  statuses can't be read is named in `VexReading.unreadable`, never read as stating none.
+  Not affected clears (a versioned product only its own version), affected and under
+  investigation don't, a fix clears only at or before the installed version, and a product
+  URL's version that can't be read (two epochs that disagree), that the product's several
+  definitions disagree on (merging them drops it), or that differs between two package URLs
+  reaching the same listed product, is undecided. Telling the
+  finding's platform from the vendor's other platforms is `NEED(cvss-platform)`; an
+  elimination over several matching products is the caller's rule (D35 Q3: every one must
+  clear). A fixed RPM compares by rpm's own EVR order (`Evr`,
+  `rpmvercmp`; the epoch from the version or the package URL's `epoch` qualifier), never by
+  `version_key`'s leading numbers, which still order ranges. A missing epoch or release that
+  could decide it, a deb or apk fix (no comparator), differing PEP 440 epochs or local
+  versions (compared as PEP 440 normalizes them), or a version
+  `version_key` can't tell apart from the fix is undecided (`None`), never a clearance.
 - **A stored build from before `vendor`.** The `advisory-cvss` build reads a statement's old
   `red-hat` source as `vendor`, named by the publisher its document source declares; with none
   declared it is left out and the build reads stale (`unreadable`) until the next rebuild. Data
@@ -527,9 +553,9 @@ again (no backfill). Recording checks the purl; reading a recorded report back n
 - **Older reports.** A row its own identity names no finding for falls back to its key as a
   Core before package identity keyed it (no distribution, no fork marker), only onto a finding
   no row of the report names by its own identity: a row held for review beside its sibling
-  then binds nothing. Two findings there bind none, as on any read naming two; D31's exact
-  read replaces this. The doors (`intake_bindings`, a finding's page row) read rows through the
-  stored advisories, as recording filed them.
+  then binds nothing. Two findings there bind none, as on any read naming two. The doors
+  (`intake_bindings`, a finding's page row) read rows through the stored advisories as the
+  store held them at the audit (D31's row read, below).
 - **The rebaseline ladder** never proposes a fork as an import's move, nor one distribution's
   package as another's, nor a distribution's package as a row stating none (a finding with no
   distribution may take one). A held move names its exact row (`move_key`: label and
@@ -594,6 +620,28 @@ in the object store at `feeds/<source>/documents/<sha256>.json`, one copy per di
   refreshed isn't listed: before the first refresh, a failed run shows only as a degraded order.
   Freshness is per source, not per document: one advisory whose fetch keeps failing while the
   others succeed leaves the row fresh, and shows as each run's degraded `error` count and log.
+
+`exposure.keep_documents(source, identifiers)` adds documents to the source's latest manifest
+for advisories no finding names yet (the CVSS plan's step 3 pre-scan, Q1), so they can be read
+back with `stored_document` the same day:
+
+- **Additive.** It fetches only the identifiers the manifest doesn't hold (or whose bytes the
+  store lost) and writes the held entries plus the new ones; it never drops or replaces a held
+  document, and never withdraws one (a 404 is a failure); a held document fetched again
+  unchanged keeps its first fetch time. Nothing fetched writes nothing, and each failure is
+  named in `DocumentRefresh.failed`. A source with no manifest yet is refused (`NotFoundError`):
+  a first manifest would read fresh before the daily refresh ever ran.
+- **Never shrinks the daily build.** Calling `refresh_documents` with a subset would write a
+  manifest of only that subset, and the `advisory-cvss` build would score nothing else until the
+  next daily refresh. The daily refresh still keeps exactly the linked identifiers, so a kept
+  document no finding names by then drops out.
+- **Merged onto the latest.** The new manifest is recorded only while the snapshot it was merged
+  onto is still the latest (checked after the artifact insert, which serializes writers); when a
+  refresh landed in between, it merges onto that one instead, up to three times, then raises.
+- **No false freshness.** Its snapshot is stamped just after the one it merged onto, so a keep
+  never makes `<source>-documents` look refreshed: a daily refresh that stopped working still
+  goes stale. It is recorded under that snapshot's run order, so a retry of the refresh still
+  recognises the latest snapshot as its own.
 
 `exposure.stored_document(source, identifier)` reads the latest manifest's document back,
 checked against its digest (`IntegrityError` on a mismatch); `None` when the manifest doesn't
@@ -1198,8 +1246,8 @@ admitted. An occurrence that no report row identifies is an integrity error.
 `from_fingerprint`, `to_fingerprint_algo`, `to_fingerprint` and `move_assessment_id`, the held
 audit the step is settled from), beside the person's decision and proved in the ledger in the
 move's transaction; its `statement_key` covers the five and its time. A move's audit is an
-assessment of the finding's own repository; another repository's is refused. Each identity a
-row is tried by, under every URL the repository has had, is looked up exactly among the
+assessment of the finding's own repository; another repository's is refused. A row's child,
+then its base (below), under every URL the repository has had, is looked up exactly among the
 identities the findings its assessment admitted held when it was admitted, and retained
 claims'. A move applies to its own audit's report and to a report that admitted the finding
 after the move's decision, its settlement (the occurrence's time); any other report reads the
@@ -1211,17 +1259,52 @@ new finding. Settling goes audit by audit, oldest first: the finding takes each 
 identity (one step per audit, onto its last held move; a step repeating one its review and audit
 recorded is refused), then that audit's held rows are admitted, so it ends on the newest; an exposure
 identity links its own advisory, and leaving one for a path identity takes back the link the
-finding had on its path. Intake takes no lock of its own on the findings it admits; until PR-C's
-transaction lock serialises recordings and settlements (traust-core#592), a settlement committing
-a move between a recording's lookup and its admission on PostgreSQL leaves that report's row
-binding none (an interim gap; SQLite has one writer). Admitting a recorded finding, and each settlement step (before it
+finding had on its path. Admitting a recorded finding, and each settlement step (before it
 locks the finding), sleeps until the database clock has passed that finding's newest recorded
 move (SQLite's is millisecond-grained, and either may be set back); a move further ahead than
 the bound is refused at once, to retry. A replay admits nothing new and never waits, and another
 finding's move never holds a recording. A recording whose finding would be dated at or before a
 move settled for it, a move dated before a report that already admitted its finding, and a step
 dated before the finding's earlier move, are refused, to retry. A row two admitted findings name
-still binds none: which one recording bound is computed from stored rows later (D31).
+still binds none.
+
+**The recording lock (PR-C's C1).** Report intake's recordings, settlements and feed link writes
+take one transaction lock (`RecordingLock`, `SqlUnitOfWork.write(lock=...)`) as the first statement
+of their transaction: PostgreSQL's `pg_advisory_xact_lock`, and SQLite's write intent. Recordings
+(`AssessmentService` for the kinds whose findings it takes in, `LOCKED_KINDS`) share it, so they
+still overlap one another; a settlement (`FindingService.settle_move`, and the answer to a
+rebaseline review before it locks the finding) and a feed's write of advisories and package links
+(`ExposureService`'s advisory keeping and provenance link) hold it alone, so neither runs during
+any recording. A feed lookup whose advisory, aliases and links are all kept writes nothing and
+takes no lock. A leased recording takes it before its order's lock. A transaction sharing it
+can't take it alone, and on PostgreSQL a caller's open transaction that already wrote or locked a
+row can't take it at all (it could wait on a recording waiting on that row). Its clock
+invariant: a recording whose rows read stored links reads the newest advisory and package link,
+waits until the database clock has passed it, and is refused, to retry, if its audit is then
+dated at or before it; a feed's write waits until the clock has passed the newest audit recorded
+under the lock, and is refused if one is dated at or after a row it wrote. So every link a
+recording read is dated before its audit, and every link written since after it. A replay
+writes no audit and waits for no link. Each link table's newest row is one probe of its
+`created_at` index (contracts 0016). Two recordings of one document schema still queue on that
+schema's artifact stream lock (`lock_imported`) from publication to commit.
+
+**A row's finding (D31, PR-C's C2).** Which finding a recorded report or vuln-scan row names is
+computed from the stored document, never from today's feed (`FindingIntake.row_candidates`, the
+one reader: the intake doors, a finding's page row, triage's stated evidence, validation and a
+replay all call it). A row's child is the exposure its stated dependency was filed under, read
+as the store held it at the audit (`with_exposures(as_of=...)`, `StoredAdvisories.kept`): the
+advisory name and each package link dated strictly before the audit's `created_at`. Advisories
+and links are append-only (contracts `0012`), and the recording lock's clock invariant dates
+every link a recording read before its audit and every later one after it, so that read is the
+recording's own. Its base is its own path identity, plus the older-report key above. The child,
+else the base: the first that names an admitted finding binds, so a row filed as its exposure
+never also names the path finding a sibling at its path and weakness was filed as. An exact
+retry of a report or vuln scan is told apart before any feed is read and returns its rows as
+bound, admitting and holding nothing again. Validation binds a security-audit row through this
+read alone; a stated stamp was checked at recording, and a settled move since leaves it the
+finding's `from`. Audits recorded before this read get no fallback. Until held rows are derived
+(C3), a row held for its rebaseline review whose sibling sits at its path and weakness can bind
+that sibling through its base, as before.
 
 For triage assessments, `AssessmentService` delegates to
 `FindingDecisions.intake_bindings`. That owner verifies the original triage artifact

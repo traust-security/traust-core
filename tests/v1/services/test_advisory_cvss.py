@@ -605,3 +605,60 @@ def test_a_feed_provider_that_fails_to_start_never_blocks_a_score_read(
     )
     scores = service.advisory_cvss([canonical.id]).scores[canonical.id]
     assert CvssSource.VENDOR in {s.source for s in scores}
+
+
+def nvd_record(cve: str, vector: str, score: float) -> bytes:
+    """A fictional NVD API 2.0 reply: NIST's primary 3.1 statement for one CVE."""
+    data = {"version": "3.1", "vectorString": vector, "baseScore": score}
+    metric = {"source": "nvd@nist.gov", "type": "Primary", "cvssData": data}
+    cve_record = {"id": cve, "metrics": {"cvssMetricV31": [metric]}}
+    return json.dumps({"vulnerabilities": [{"cve": cve_record}]}).encode()
+
+
+def test_the_daily_build_still_scores_every_linked_advisory_after_a_pre_scan_keep(
+    engine: Engine,  # noqa: F811
+) -> None:
+    world = World(engine, sources=("nvd",))
+    base = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/"
+    statements = {
+        "CVE-2099-0101": (base + "C:H/I:H/A:H", 9.8),
+        "CVE-2099-0102": (base + "C:H/I:N/A:N", 7.5),
+        "CVE-2099-0103": (base + "C:L/I:N/A:N", 5.3),  # matched by a pre-scan, no finding yet
+    }
+    for cve, (vector, score) in statements.items():
+        world.http.answers[f"https://nvd.test/cves?cveId={cve}"] = nvd_record(cve, vector, score)
+    ids = [advisory(world.engine, cve).id for cve in ("CVE-2099-0101", "CVE-2099-0102")]
+    for advisory_id in ids:
+        finding(world.engine, advisory_id)
+    world.service().refresh_advisory_documents()
+    kept = world.service().keep_documents("nvd", ["CVE-2099-0103"])
+    assert kept.fetched == ("CVE-2099-0103",)
+    assert world.service().stored_document("nvd", "CVE-2099-0103") is not None
+    for rebuild in ("refresh_advisory_cvss", "refresh_advisory_documents"):
+        getattr(world.service(), rebuild)()
+        read = world.service().advisory_cvss([i for i in ids if i is not None])
+        assert {i: [s.score for s in found] for i, found in read.scores.items()} == {
+            ids[0]: [Decimal("9.8")],
+            ids[1]: [Decimal("7.5")],
+        }, rebuild
+
+
+def test_a_retry_of_the_build_that_kept_the_same_scores_restores_its_lost_bytes(
+    world: World,
+) -> None:
+    canonical = advisory(world.engine, LOG4SHELL_GHSA, LOG4SHELL)
+    finding(world.engine, canonical.id)
+    world.serve_log4shell()
+    world.service().refresh_advisory_documents()
+    with SqlTraustUnitOfWork(world.engine) as uow:
+        order = Seed(uow).run_order(asset="feeds_cache", lane=None)
+        uow.commit()
+    world.service().refresh_advisory_cvss(order.id)
+    builds = world.builds()
+    with SqlTraustUnitOfWork(world.engine) as uow:
+        uri = uow.artifacts.get(builds[-1]).uri
+    world.objects._blobs.pop(ObjectKey.parse(uri))
+    world.service().refresh_advisory_cvss(order.id)  # the same scores: no new build
+    assert world.builds() == builds
+    assert canonical.id is not None
+    assert world.service().advisory_cvss([canonical.id]).scores[canonical.id]  # reads again

@@ -13,6 +13,7 @@ from perf.queries.test_ledger import fast
 from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
     ASSESSMENT_DEGRADED,
+    LOCKED_KINDS,
     AssessmentKind,
 )
 from traust_core.v1.models.common import RecordBudget
@@ -377,3 +378,19 @@ def test_whole_repo_latest_is_null_stays_indexed_with_component_rows_present(
 
     (stmt,) = explained(read_whole)
     fast(stmt, "idx_assessment_ref_kind_occurred", 5)
+
+
+def test_a_feed_writes_clock_check_reads_the_newest_locked_audit_by_index(
+    explained: Profile,
+) -> None:
+    """A feed's link write waits for the clock to pass the newest audit recorded under the
+    recording lock (`AssessmentLog.recordings_lead`)."""
+    (statement,) = explained(lambda uow: uow.assessments.newest_lead(LOCKED_KINDS))
+    fast(statement, "idx_assessment_created", 20)
+
+
+def test_a_feed_writes_post_check_reads_audits_since_by_index(explained: Profile) -> None:
+    """And refuses rows dated at or before such an audit (`AssessmentLog.recorded_since`)."""
+    at = datetime.now(UTC) - timedelta(minutes=5)
+    (statement,) = explained(lambda uow: uow.assessments.any_since(at, LOCKED_KINDS))
+    fast(statement, "idx_assessment_created", 5)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from datetime import datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
@@ -37,6 +38,10 @@ class AdvisoryRepository(RecordRepository[Advisory], Protocol):
         ...
 
     def get_or_add(self, record: Advisory) -> Advisory: ...
+    def newest_at(self) -> tuple[datetime, timedelta] | None:
+        """When the newest advisory is dated, and how far ahead of the database clock; None when
+        there is none. One probe of `idx_advisory_created` (contracts 0016)."""
+        ...
 
 
 class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
@@ -59,3 +64,6 @@ class SqlAdvisoryRepository(SqlTableRepository[Advisory]):
         return self._get_or_add(
             record, ("identifier",), lambda: self.find_by_identifier(record.identifier)
         )
+
+    def newest_at(self) -> tuple[datetime, timedelta] | None:
+        return self._newest_at("newest advisory")

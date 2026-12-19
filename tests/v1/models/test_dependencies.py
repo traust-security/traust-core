@@ -13,7 +13,7 @@ import pytest
 
 from traust_core.v1 import contracts
 from traust_core.v1.errors import ValidationError
-from traust_core.v1.models.cvss import cvss_base_score
+from traust_core.v1.models.cvss import VexStatus, cvss_base_score
 from traust_core.v1.models.dependencies import (
     AdvisoryFacts,
     AdvisoryIdentifier,
@@ -22,14 +22,18 @@ from traust_core.v1.models.dependencies import (
     AffectedPackage,
     AffectedSpan,
     Dependency,
+    Evr,
     ExposureRollup,
     ExposureSort,
     ExposureWindow,
     ImpactEvidence,
     ImpactInput,
     Version,
+    installed_is_fixed,
     parse_advisory_identifier,
     repo_label,
+    rpmvercmp,
+    vendor_clears,
     version_key,
 )
 from traust_core.v1.models.findings import (
@@ -47,6 +51,7 @@ from traust_core.v1.models.vocabulary import (
     ImpactGovulncheck,
     ImpactManifestScan,
 )
+from traust_core.v1.models.vocabulary import Ecosystem as Eco
 
 GO, NPM, PYPI, MAVEN = Ecosystem.GO, Ecosystem.NPM, Ecosystem.PYPI, Ecosystem.MAVEN
 
@@ -756,3 +761,147 @@ def test_advisory_facts_say_how_bad_it_is_and_where_it_is_fixed() -> None:
         ("golang.org/x/crypto", ()),
     ]
     assert facts.exploit is None
+
+
+# rpm's own rpmvercmp cases (rpm `tests/rpmvercmp.at`)
+RPMVERCMP = [
+    ("1.0", "1.0", 0), ("1.0", "2.0", -1), ("2.0", "1.0", 1), ("2.0.1", "2.0.1", 0),
+    ("2.0", "2.0.1", -1), ("2.0.1", "2.0", 1), ("2.0.1a", "2.0.1a", 0), ("2.0.1a", "2.0.1", 1),
+    ("2.0.1", "2.0.1a", -1), ("5.5p1", "5.5p1", 0), ("5.5p1", "5.5p2", -1), ("5.5p2", "5.5p1", 1),
+    ("5.5p10", "5.5p10", 0), ("5.5p1", "5.5p10", -1), ("5.5p10", "5.5p1", 1),
+    ("10xyz", "10.1xyz", -1), ("10.1xyz", "10xyz", 1), ("xyz10", "xyz10", 0),
+    ("xyz10", "xyz10.1", -1), ("xyz10.1", "xyz10", 1), ("xyz.4", "xyz.4", 0), ("xyz.4", "8", -1),
+    ("8", "xyz.4", 1), ("xyz.4", "2", -1), ("2", "xyz.4", 1), ("5.5p2", "5.6p1", -1),
+    ("5.6p1", "5.5p2", 1), ("5.6p1", "6.5p1", -1), ("6.5p1", "5.6p1", 1), ("6.0.rc1", "6.0", 1),
+    ("6.0", "6.0.rc1", -1), ("10b2", "10a1", 1), ("10a2", "10b2", -1), ("1.0aa", "1.0aa", 0),
+    ("1.0a", "1.0aa", -1), ("1.0aa", "1.0a", 1), ("10.0001", "10.0001", 0), ("10.0001", "10.1", 0),
+    ("10.1", "10.0001", 0), ("10.0001", "10.0039", -1), ("10.0039", "10.0001", 1),
+    ("4.999.9", "5.0", -1), ("5.0", "4.999.9", 1), ("20101121", "20101121", 0),
+    ("20101121", "20101122", -1), ("20101122", "20101121", 1), ("2_0", "2_0", 0), ("2.0", "2_0", 0),
+    ("2_0", "2.0", 0), ("a", "a", 0), ("a+", "a+", 0), ("a+", "a_", 0), ("a_", "a+", 0),
+    ("+a", "+a", 0), ("+a", "_a", 0), ("_a", "+a", 0), ("+_", "+_", 0), ("_+", "+_", 0),
+    ("_+", "_", 0), ("+", "_", 0), ("_", "+", 0), ("1.0~rc1", "1.0~rc1", 0), ("1.0~rc1", "1.0", -1),
+    ("1.0", "1.0~rc1", 1), ("1.0~rc1", "1.0~rc2", -1), ("1.0~rc2", "1.0~rc1", 1),
+    ("1.0~rc1~git123", "1.0~rc1~git123", 0), ("1.0~rc1~git123", "1.0~rc1", -1),
+    ("1.0~rc1", "1.0~rc1~git123", 1), ("1.0^", "1.0^", 0), ("1.0^", "1.0", 1), ("1.0", "1.0^", -1),
+    ("1.0^git1", "1.0^git1", 0), ("1.0^git1", "1.0", 1), ("1.0", "1.0^git1", -1),
+    ("1.0^git1", "1.0^git2", -1), ("1.0^git2", "1.0^git1", 1), ("1.0^git1", "1.01", -1),
+    ("1.01", "1.0^git1", 1), ("1.0^20160101", "1.0^20160101", 0), ("1.0^20160101", "1.0.1", -1),
+    ("1.0.1", "1.0^20160101", 1), ("1.0^20160101^git1", "1.0^20160101^git1", 0),
+    ("1.0^20160102", "1.0^20160101^git1", 1), ("1.0^20160101^git1", "1.0^20160102", -1),
+    ("1.0~rc1^git1", "1.0~rc1^git1", 0), ("1.0~rc1^git1", "1.0~rc1", 1),
+    ("1.0~rc1", "1.0~rc1^git1", -1), ("1.0^git1~pre", "1.0^git1~pre", 0),
+    ("1.0^git1", "1.0^git1~pre", 1), ("1.0^git1~pre", "1.0^git1", -1),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("a", "b", "order"), RPMVERCMP)
+def test_rpm_versions_compare_as_rpmvercmp_does(a: str, b: str, order: int) -> None:
+    assert rpmvercmp(a, b) == order
+
+
+@pytest.mark.parametrize(
+    ("text", "epoch", "parsed"),
+    [
+        ("2.4.1-3.ex9", None, Evr(None, "2.4.1", "3.ex9")),
+        ("1:2.4.1-3.ex9", None, Evr(1, "2.4.1", "3.ex9")),
+        ("2.4.1-3.ex9", "1", Evr(1, "2.4.1", "3.ex9")),
+        ("1:2.4.1-3.ex9", "1", Evr(1, "2.4.1", "3.ex9")),
+        ("0:2.4.1", None, Evr(0, "2.4.1", None)),
+        ("2.4.1", None, Evr(None, "2.4.1", None)),
+        (" 2.4.1-3 ", None, Evr(None, "2.4.1", "3")),
+        ("1:2.4.1-3.ex9", "2", None),  # two epochs that disagree
+        ("x:2.4.1", None, None),
+        ("2.4.1", "x", None),
+        ("", None, None),
+        ("2.4.1-", None, None),
+        ("2.4 1-3", None, None),
+        ("2.4.1-3-4", None, None),
+        ("1:", None, None),
+        pytest.param("9" * 5000 + ":1.0-1", None, None, id="epoch-past-int-digit-limit"),
+    ],
+)
+def test_an_evr_is_parsed_with_its_epoch_stated_in_text_or_apart(
+    text: str, epoch: str | None, parsed: Evr | None
+) -> None:
+    assert Evr.parse(text, epoch) == parsed
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "order"),
+    [
+        ("1:2.4.1-3.ex9", "1:2.4.1-3.ex9", 0),
+        ("1:2.4.1-2.ex9", "1:2.4.1-3.ex9", -1),
+        ("1:2.4.10-1.ex9", "1:2.4.9-9.ex9", 1),
+        ("2:1.0-1", "1:9.9-9", 1),  # the epoch decides first
+        ("0:2.4.1-3", "2.4.1-3", 0),  # rpm reads a missing epoch as 0
+        ("2.4.1-3", "1:2.4.1-3", None),  # a nonzero epoch on one side only: never guessed
+        ("1:1.0-1", "2.0-1", None),
+        ("2.4.1", "2.4.1-3", None),  # a missing release could decide it
+        ("2.4.1", "2.4.1", 0),
+        ("2.4.2", "2.4.1-3", 1),  # the versions decide before the releases
+        ("1.0-1.ex9~beta", "1.0-1.ex9", -1),
+    ],
+)
+def test_evrs_compare_epoch_then_version_then_release(a: str, b: str, order: int | None) -> None:
+    have, other = Evr.parse(a), Evr.parse(b)
+    assert have is not None and other is not None
+    assert have.compare(other) == order
+
+
+@pytest.mark.parametrize(
+    ("installed", "fixed", "ecosystem", "is_fixed"),
+    [
+        ("1:2.4.1-3.ex9", "1:2.4.1-3.ex9", Eco.RPM, True),
+        ("1:2.4.1-4.ex9", "1:2.4.1-3.ex9", Eco.RPM, True),
+        ("1:2.4.1-2.ex9", "1:2.4.1-3.ex9", Eco.RPM, False),
+        ("1:2.4.1-2.ex9", "1:2.4.1-10.ex9", Eco.RPM, False),  # leading numbers alone say equal
+        ("2.4.1-5.ex9", "1:2.4.1-3.ex9", Eco.RPM, None),
+        ("not an evr", "1:2.4.1-3.ex9", Eco.RPM, None),
+        ("2.3.1", "2.3.1", Eco.NPM, True),
+        ("2.3.0", "2.3.1", Eco.NPM, False),
+        ("2.3.1-rc.1", "2.3.1", Eco.NPM, False),
+        ("2.0", "2.0.0", Eco.PYPI, True),
+        ("2.0", "1!1.0", Eco.PYPI, None),  # an epoch `version_key` drops
+        ("1!2.0", "01!1.0", Eco.PYPI, True),
+        ("1.0", "1.0+vendor.1", Eco.PYPI, None),  # a local version `version_key` drops
+        ("1.0+vendor.2", "1.0+vendor.1", Eco.PYPI, None),
+        ("1.1", "1.0+vendor.1", Eco.PYPI, True),
+        ("1.0+ABC.01", "1.0+abc.1", Eco.PYPI, True),  # PEP 440 folds case, separators, zeros
+        ("1.0+abc-1", "1.0+abc.1", Eco.PYPI, True),
+        ("1.0+", "1.0", Eco.PYPI, None),  # a `+` naming no local version: malformed
+        ("1.0+abc..1", "1.0", Eco.PYPI, None),
+        ("2.0", "1.0+", Eco.PYPI, None),
+        ("1.0.0+vendor.2", "1.0.0+vendor.1", Eco.NPM, True),  # SemVer build metadata: no order
+        ("1.2.3", "1.2.3", Eco.MAVEN, True),
+        ("1.2.3-SNAPSHOT", "1.2.3", Eco.MAVEN, None),  # only leading numbers are ordered
+        ("1.3.0", "1.2.3", Eco.MAVEN, True),
+        ("1.1.1n-0+deb11u5", "1.1.1n-0+deb11u4", Eco.DEB, None),  # no comparator
+        ("3.0.8-r0", "3.0.8-r0", Eco.APK, None),
+        ("main", "1.0.0", Eco.NPM, None),
+    ],
+)
+def test_a_fixed_version_decides_only_when_it_orders_against_the_installed_one(
+    installed: str, fixed: str, ecosystem: Eco, is_fixed: bool | None
+) -> None:
+    assert installed_is_fixed(installed, fixed, ecosystem) is is_fixed
+
+
+@pytest.mark.parametrize(
+    ("status", "version", "installed", "clears"),
+    [
+        (VexStatus.NOT_AFFECTED, None, "2.3.0", True),
+        (VexStatus.NOT_AFFECTED, "2.3.0", "2.3.0", True),
+        (VexStatus.NOT_AFFECTED, "2.2.0", "2.3.0", None),  # about another version: says nothing
+        (VexStatus.NOT_AFFECTED, "2.4.0", "2.3.0", None),
+        (VexStatus.AFFECTED, None, "2.3.0", False),
+        (VexStatus.UNDER_INVESTIGATION, None, "2.3.0", False),
+        (VexStatus.FIXED, "2.3.1", "2.3.1", True),
+        (VexStatus.FIXED, "2.3.1", "2.3.0", False),
+        (VexStatus.FIXED, None, "2.3.0", None),  # a fix stating no version never clears
+    ],
+)
+def test_a_vendor_status_clears_the_installed_version_only_when_it_says_so(
+    status: VexStatus, version: str | None, installed: str, clears: bool | None
+) -> None:
+    assert vendor_clears(status, version, installed, Eco.NPM) is clears

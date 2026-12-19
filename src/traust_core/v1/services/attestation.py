@@ -35,6 +35,7 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.providers.collaboration import CommentSource
 from traust_core.v1.providers.comments import JIRA
 from traust_core.v1.repositories.traust.findings import FindingsUnitOfWork
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 from traust_core.v1.services.findings.decisions import FindingDecisions
 from traust_core.v1.services.findings.intake import REBASELINE_MAPPING
 from traust_core.v1.services.findings.records import FindingRecords
@@ -294,13 +295,24 @@ class AttestationService:
         )
         # A rebaseline answer and its settlement commit together: a failed settle leaves the
         # review pending, so answering again retries it.
-        with self._uow.write() as uow:
+        with self._uow.write(self._settlement_lock(review_item_id, principal)) as uow:
             item = self._review.resolve(review_item_id, statement, principal, status=status)
             if item.reason == REBASELINE_MAPPING and self._settle_move is not None:
                 assert item.id is not None
                 self._settle_move(item.id)
             uow.commit()
         return item
+
+    def _settlement_lock(self, review_item_id: UUID, principal: Principal) -> RecordingLock | None:
+        """The recording lock a verified answer to a rebaseline review settles under, taken
+        before the answer locks its finding, as a recording takes it before it locks one; an
+        unverified caller reads nothing, so the answer refuses it the same for any review."""
+        verified = Principal.model_validate(dict(principal)).is_verified_human()
+        if self._settle_move is None or not verified:
+            return None
+        if self._review.get(review_item_id).reason != REBASELINE_MAPPING:
+            return None
+        return RecordingLock.EXCLUSIVE
 
     def sources(self, finding_id: UUID) -> list[FindingExternalRef]:
         """Where people spoke about a finding: the comments and tickets imported for it."""

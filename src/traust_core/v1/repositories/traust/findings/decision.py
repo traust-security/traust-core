@@ -284,21 +284,17 @@ class SqlDecisionRepository(SqlAppendOnlyRepository[Decision]):
 
     def newest_move_lead(self, finding_ids: Collection[UUID]) -> timedelta | None:
         c = self.table.c
-        postgres = self._connection.dialect.name == "postgresql"
-        now = sa.literal_column(
-            "clock_timestamp()" if postgres else "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
-        )
-        lead: timedelta | None = None
-        for batch in self._batches(finding_ids):
-            stmt = sa.select(sa.func.max(c.created_at), now).where(
-                c.finding_id.in_(batch), c.from_fingerprint.is_not(None)
+        leads = [
+            lead
+            for batch in self._batches(finding_ids)
+            if (
+                lead := self._newest_lead(
+                    "newest move lead", c.finding_id.in_(batch), c.from_fingerprint.is_not(None)
+                )
             )
-            newest, clock = self._execute("newest move lead", stmt).one()
-            if newest is None:
-                continue
-            at = clock if postgres else datetime.fromisoformat(clock)
-            lead = newest - at if lead is None else max(lead, newest - at)
-        return lead
+            is not None
+        ]
+        return max(leads, default=None)
 
     def list_moves(self, finding_ids: Collection[UUID]) -> list[Decision]:
         c = self.table.c

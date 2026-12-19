@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from datetime import datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
@@ -27,6 +28,10 @@ class AdvisoryPackageRepository(RecordRepository[AdvisoryPackage], Protocol):
     def list_for_package(self, package_id: UUID) -> list[AdvisoryPackage]: ...
     def list_for_packages(self, package_ids: Collection[UUID]) -> list[AdvisoryPackage]: ...
     def get_or_add(self, record: AdvisoryPackage) -> AdvisoryPackage: ...
+    def newest_at(self) -> tuple[datetime, timedelta] | None:
+        """When the newest package link is dated, and how far ahead of the database clock; None when
+        there is none. One probe of `idx_advisory_package_created` (contracts 0016)."""
+        ...
 
 
 class SqlAdvisoryPackageRepository(SqlTableRepository[AdvisoryPackage]):
@@ -63,3 +68,6 @@ class SqlAdvisoryPackageRepository(SqlTableRepository[AdvisoryPackage]):
             ("advisory_id", "package_id"),
             lambda: self.find(record.advisory_id, record.package_id),
         )
+
+    def newest_at(self) -> tuple[datetime, timedelta] | None:
+        return self._newest_at("newest package link")

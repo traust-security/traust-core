@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from uuid import uuid4
 
-from tests.v1.repositories.tables.conftest import Seed, same_rows
+import pytest
+
+from tests.v1.conftest import lift_append_only_guards
+from tests.v1.repositories.tables.conftest import Seed, apart, same_rows
 from traust_core.v1.models.dependencies import (
     Advisory,
     AdvisoryPackage,
@@ -249,3 +253,23 @@ def test_packages_in_sboms_batches_both_clauses(seed: Seed) -> None:
     packages = {d.package_id for d in held}
     found = u.dependencies.list_for_packages_in_sboms(packages, {first.id, second.id})  # type: ignore[arg-type]
     assert same_rows(found, [d for d in held if d is not outside])
+
+
+@pytest.mark.parametrize("table", ["advisories", "advisory_packages"])
+def test_a_link_tables_newest_row_and_how_far_it_is_ahead(seed: Seed, table: str) -> None:
+    """None with no row; the newest row's time, and a negative lead once the database clock has
+    passed it; a positive lead while it is dated ahead (the clock set back since)."""
+    u = seed.uow
+    links = getattr(u, table)
+    assert links.newest_at() is None
+    row = seed.advisory() if table == "advisories" else seed.advisory_package()
+    assert row.created_at is not None
+    apart()
+    found = links.newest_at()
+    assert found is not None and found[0] == row.created_at and found[1] < timedelta(0)
+    lift_append_only_guards(u.connection, links.table.name)
+    ahead = row.created_at + timedelta(days=1)
+    u.connection.execute(links.table.update().values(created_at=ahead))
+    found = links.newest_at()
+    assert found is not None and found[0] == ahead
+    assert timedelta(hours=23) < found[1] <= timedelta(days=1)

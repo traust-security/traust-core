@@ -157,8 +157,12 @@ class _FixtureCheckouts:
 
 
 def _stack(
-    uow: SqlTraustUnitOfWork, repository_id: UUID, repo_url: str, local_path: Path
+    seeded: SqlTraustUnitOfWork, repository_id: UUID, repo_url: str, local_path: Path
 ) -> tuple[AssessmentService, OpsService, Principal]:
+    # the doors open their own transactions, as in a deployment: a leased recording takes the
+    # recording lock before its order's, never inside a transaction that already locked a row
+    seeded.commit()
+    uow = SqlTraustUnitOfWork(seeded.connection.engine)
     objects = InMemoryObjectStore()
     clock = FixedClock(T0)
     runner = Principal(

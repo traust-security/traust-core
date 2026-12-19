@@ -4,7 +4,8 @@ import copy
 import json
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, time
 from pathlib import Path
 from time import monotonic
@@ -33,6 +34,7 @@ from traust_core.v1.models.artifacts import (
     ReportArtifact,
     RepoStateArtifact,
     ThreatModelArtifact,
+    VulnFindingsArtifact,
 )
 from traust_core.v1.models.assessment import (
     ASSESSMENT_COMPLETED,
@@ -110,6 +112,7 @@ from traust_core.v1.providers.clock import Clock, SystemClock
 from traust_core.v1.providers.symbols import SymbolIndex, SymbolReference
 from traust_core.v1.providers.tools import ToolProvider, ToolRequest, ToolRun
 from traust_core.v1.repositories.traust.assessments import AssessmentsUnitOfWork
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 from traust_core.v1.services.artifact_publishing import (
     A,
     ArtifactPublisher,
@@ -119,7 +122,7 @@ from traust_core.v1.services.artifact_publishing import (
 )
 from traust_core.v1.services.cloud_config import CloudConfigCitations
 from traust_core.v1.services.findings.decisions import FindingDecisions
-from traust_core.v1.services.findings.exposures import with_exposures
+from traust_core.v1.services.findings.exposures import hold_links, with_exposures
 from traust_core.v1.services.findings.identity import moved
 from traust_core.v1.services.findings.intake import FindingIntake
 from traust_core.v1.services.findings.rating import RatingPolicy
@@ -674,14 +677,17 @@ class AssessmentService:
         prepared, artifact = self._prepare_record(
             doc, assessment, provenance.artifact, authored_order_id=run_order_id
         )
-        with self._recording.recording(
-            order_id=run_order_id,
-            lease_generation=lease_generation,
-            principal=principal,
-            kind=RecordKind.ASSESSMENT,
-            repository_id=ref.repository_id,
-            provenance=provenance,
-            target=target,
+        with (
+            self._shared(),
+            self._recording.recording(
+                order_id=run_order_id,
+                lease_generation=lease_generation,
+                principal=principal,
+                kind=RecordKind.ASSESSMENT,
+                repository_id=ref.repository_id,
+                provenance=provenance,
+                target=target,
+            ),
         ):
             replay = self._log.recorded_order(run_order_id, assessment.kind, repository_ref_id, doc)
             if replay is not None:
@@ -772,10 +778,11 @@ class AssessmentService:
             target_purl=target.purl if target is not None else None,
         )
         doc, artifact = self._prepare_record(doc, assessment, provenance.artifact)
-        with guard:
-            stated = REPORTED_FINDINGS.get(kind)
-            if stated is None or doc.schema != RECORDED_SCHEMAS[kind]:
+        stated = REPORTED_FINDINGS.get(kind)
+        if stated is None or doc.schema != RECORDED_SCHEMAS[kind]:
+            with guard:
                 return self._record(doc, assessment, artifact)[0]
+        with self._shared(), guard:
             candidates = stated(doc, ref.repository_id)
             if kind != AssessmentKind.FUZZ:
                 return self._record_findings(
@@ -800,7 +807,7 @@ class AssessmentService:
         runs in the transaction that admits the challenge, after intake has bound each crasher
         to its finding in this repository."""
         assert self._decisions is not None
-        with self._uow.write() as uow:
+        with self._uow.write(RecordingLock.SHARED) as uow:
             recorded, report, taken = self._record_findings(doc, assessment, artifact, candidates)
             assert report.id is not None and recorded.id is not None
             on = {c.id: taken.findings[Label(c.id)] for c in doc.crashers}
@@ -822,6 +829,15 @@ class AssessmentService:
             uow.commit()
         return recorded
 
+    @contextmanager
+    def _shared(self) -> Iterator[None]:
+        """A recording's transaction: the recording lock, shared, before any other statement
+        (an order's lock included, so every recording takes the two in one order); it commits
+        what the body wrote once the body's own scopes have closed."""
+        with self._uow.write(RecordingLock.SHARED) as uow:
+            yield
+            uow.commit()
+
     def _record_findings(
         self,
         doc: AssessmentArtifact,
@@ -833,7 +849,11 @@ class AssessmentService:
     ) -> tuple[Assessment, Artifact, IntakeResult]:
         """`_record` and the findings the document states, refused before anything is written.
         With `hold_moves`, a candidate that reports a recorded finding under another identity
-        waits for its rebaseline review (`FindingService.hold_moves`) instead of being admitted."""
+        waits for its rebaseline review (`FindingService.hold_moves`) instead of being admitted.
+        Under the recording lock, shared: no feed writes a link and no settlement moves a finding
+        while it records, and every link it reads is dated before its audit (`hold_links`). A
+        replay of a report or a vuln scan is told apart before any feed is read: its rows bound
+        as recorded (`_replayed`), with nothing admitted or held again."""
         if self._intake is None:
             raise ConfigError(f"recording {assessment.kind} findings needs finding intake")
         if hold_moves and self._findings is None:
@@ -842,9 +862,15 @@ class AssessmentService:
             raise ConfigError(
                 "recording findings needs assessment and intake to share a unit of work"
             )
-        candidates = with_exposures(doc, candidates, self._advisories)
-        with self._uow as uow:
+        with self._uow.write(RecordingLock.SHARED) as uow:
             repository_id = self._inventory.get_ref(assessment.repository_ref_id).repository_id
+            replayed = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
+            if replayed is not None and isinstance(doc, ReportArtifact | VulnFindingsArtifact):
+                recorded, report = replayed
+                return recorded, report, self._replayed(recorded, doc)
+            # a replay writes no audit, so it waits for no link
+            newest_link = None if replayed else hold_links(doc, self._advisories)
+            candidates = with_exposures(doc, candidates, self._advisories)
             self._intake.check(repository_id, candidates)
             if hold_moves:
                 # Before the audit row: its review then predates it, which is how settling
@@ -854,11 +880,33 @@ class AssessmentService:
                 if held:  # the exact rows held: another row sharing a label is still admitted
                     keys = self._intake.identities(candidates)
                     candidates = [c for c, k in zip(candidates, keys, strict=True) if k not in held]
-            recorded, report = self._record(doc, assessment, artifact)
-            assert recorded.id is not None
+            recorded, report = replayed or self._write(doc, assessment, artifact)
+            assert recorded.id is not None and recorded.created_at is not None
+            # the clock went back after the wait: a link this read would be dated at or after
+            # its audit, which a read as of the audit wouldn't see
+            if newest_link is not None and newest_link >= recorded.created_at:
+                raise ConflictError(
+                    f"assessment {recorded.id}: the database clock is behind an advisory link "
+                    "this recording read; retry once it has passed it"
+                )
             taken = self._intake.accept(recorded.id, candidates)
             uow.commit()
         return recorded, report, taken
+
+    def _replayed(
+        self, recorded: Assessment, doc: ReportArtifact | VulnFindingsArtifact
+    ) -> IntakeResult:
+        """What a replayed report or vuln scan admitted, read and never written: its rows bound
+        as recorded (`FindingIntake.row_findings`)."""
+        assert self._intake is not None
+        rows = self._intake.row_findings(recorded, doc, advisories=self._advisories)
+        return IntakeResult(
+            findings={
+                Label(entry.id): finding_id
+                for entry, finding_id in zip(doc.findings, rows, strict=True)
+                if finding_id is not None
+            }
+        )
 
     def _refuse_unchallengeable(self, doc: AssessmentArtifact, assessment: Assessment) -> None:
         """`_record_fuzz`'s challengeability refusal, before a new run's bytes are staged, so a
@@ -1012,11 +1060,23 @@ class AssessmentService:
         assessment: Assessment,
         artifact: ArtifactRef | StagedArtifact[AssessmentArtifact],
     ) -> tuple[Assessment, Artifact]:
-        digest = sha256_hex(doc.payload)
         with self._uow as uow:
-            existing = self._recorded(assessment, doc.schema, (digest,))
+            existing = self._recorded(assessment, doc.schema, (sha256_hex(doc.payload),))
             if existing is not None:
                 return existing
+            written = self._write(doc, assessment, artifact)
+            uow.commit()
+        return written
+
+    def _write(
+        self,
+        doc: AssessmentArtifact,
+        assessment: Assessment,
+        artifact: ArtifactRef | StagedArtifact[AssessmentArtifact],
+    ) -> tuple[Assessment, Artifact]:
+        """`_record` once its lookup found no recording of the document."""
+        digest = sha256_hex(doc.payload)
+        with self._uow as uow:
             if isinstance(artifact, StagedArtifact):
                 if self._publisher is None:
                     raise ConfigError("recording staged bytes needs the original publisher")
@@ -1117,7 +1177,7 @@ class AssessmentService:
         prepared, artifact = self._prepare_record(
             doc, requested, provenance.artifact, authored_order_id=run_order_id
         )
-        with guard, self._uow.write() as uow:
+        with self._shared(), guard, self._uow.write() as uow:
             if run_order_id is not None:
                 replay = self._log.recorded_order(
                     run_order_id, requested.kind, repository_ref_id, doc

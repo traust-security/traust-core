@@ -468,3 +468,83 @@ def test_a_commits_link_reads_walk_both_indexes_in_one_pass(
     )
     assert not by_advisories.seq_scans(), by_advisories.plan
     assert by_advisories.execution_ms < 25, by_advisories.plan
+
+
+@pytest.mark.parametrize(
+    ("table", "index"),
+    [("advisories", "idx_advisory_created"), ("advisory_packages", "idx_advisory_package_created")],
+)
+def test_a_recordings_clock_check_reads_the_newest_link(
+    explained: Profile, table: str, index: str
+) -> None:
+    """A recording whose rows read links reads the newest advisory and package link once each
+    (`StoredAdvisories.newest_link`): it waits only when one is dated ahead of the clock, and
+    compares its audit with it after. Contracts 0016 indexes `created_at` on both tables, so each
+    read is one entry at the end of its index, never a scan of the table."""
+    (statement,) = explained(lambda uow: getattr(uow, table).newest_at())
+    assert statement.uses_index(index), statement.plan
+    assert not statement.seq_scans(), statement.plan
+    assert statement.execution_ms < 5, statement.plan
+
+
+def _named(engine: sa.Engine, named: str) -> tuple[str, str]:
+    """An advisory name a report row states (a CVE, its GHSA alias, or the hot advisory) and
+    the module of one of its linked packages."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        advisories = uow.advisories.table
+        if named == "hot":
+            identifier = HOT_ADVISORY
+        else:
+            aliased = advisories.c.alias_of_id.is_not(None)
+            identifier = uow.connection.scalar(
+                sa.select(advisories.c.identifier)
+                .where(aliased if named == "alias" else ~aliased)
+                .where(advisories.c.identifier != HOT_ADVISORY)
+                .limit(1)
+            )
+        found = uow.advisories.find_by_identifier(identifier)
+        assert found is not None and found.id is not None
+        canonical = found.alias_of_id or found.id
+        link = uow.advisory_packages.list_for_advisory(canonical)[0]
+        return identifier, uow.packages.get(link.package_id).name
+
+
+@pytest.mark.parametrize(
+    ("named", "reads", "budget_ms"),
+    [("canonical", 3, 5), ("alias", 4, 5), ("hot", 3, 25)],
+    ids=["canonical", "alias", "hot"],
+)
+def test_a_rows_kept_advisory_reads_its_name_and_module_links_by_key(
+    engine: sa.Engine, explained: Profile, named: str, reads: int, budget_ms: float
+) -> None:
+    """`StoredAdvisories.kept`, once per advisory and module a report's rows state (D31's row
+    read): the name, its canonical advisory for an alias, the advisory's links and their
+    packages, each by key; the hot advisory's links in one batch."""
+    from traust_core.v1.services.exposure import StoredAdvisories
+
+    identifier, module = _named(engine, named)
+    statements = explained(lambda uow: StoredAdvisories(uow).kept(identifier, module))
+    assert len(statements) == reads, [s.sql[:120] for s in statements]
+    for statement in statements:
+        assert not statement.seq_scans(), statement.plan
+        assert statement.execution_ms < budget_ms, statement.plan
+
+
+@pytest.mark.parametrize(("hot", "budget_ms"), [(False, 5), (True, 25)], ids=["typical", "hot"])
+def test_an_advisorys_links_for_one_module_read_by_key(
+    engine: sa.Engine, explained: Profile, hot: bool, budget_ms: float
+) -> None:
+    """`StoredAdvisories._links`: an advisory's package links and those packages, two reads
+    whatever its link count."""
+    from traust_core.v1.services.exposure import StoredAdvisories
+
+    identifier, module = _named(engine, "hot" if hot else "canonical")
+    with SqlTraustUnitOfWork(engine) as uow:
+        found = uow.advisories.find_by_identifier(identifier)
+        assert found is not None and found.id is not None
+        advisory_id = found.id
+    statements = explained(lambda uow: StoredAdvisories._links(uow, advisory_id, module))
+    assert len(statements) == 2, [s.sql[:120] for s in statements]
+    for statement in statements:
+        assert not statement.seq_scans(), statement.plan
+        assert statement.execution_ms < budget_ms, statement.plan

@@ -30,7 +30,7 @@ from traust_core.v1.repositories.traust.assessments.occurrence import (
     OccurrenceRepository,
     SqlOccurrenceRepository,
 )
-from traust_core.v1.repositories.unit_of_work import UnitOfWork
+from traust_core.v1.repositories.unit_of_work import RecordingLock, UnitOfWork
 
 if TYPE_CHECKING:
     from traust_core.v1.repositories.contract import AssessmentReads, ImpactReads
@@ -39,7 +39,7 @@ TABLES = (ASSESSMENT, ASSESSMENT_IMPACT, ARTIFACT, OCCURRENCE, LOCATION)
 
 
 class AssessmentsUnitOfWork(UnitOfWork, Protocol):
-    def write(self) -> AbstractContextManager[Self]: ...
+    def write(self, lock: RecordingLock | None = None) -> AbstractContextManager[Self]: ...
     def in_memory(self) -> bool: ...
     def store_identity(self) -> str: ...
     def identified(self) -> AbstractContextManager[tuple[Self, str]]: ...

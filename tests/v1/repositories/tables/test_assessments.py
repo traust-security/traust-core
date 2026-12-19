@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import pytest
 import sqlalchemy as sa
 
+from tests.v1.conftest import lift_append_only_guards
 from tests.v1.repositories.tables.conftest import (
     T0,
     Seed,
@@ -704,3 +705,29 @@ def test_occurrences_carry_the_latest_report_and_the_firsts_time(seed: Seed) -> 
         other.id: ("low", None, None, T0),
     }
     assert u.census_reads.occurrences_for_repositories([]) == []
+
+
+def test_an_assessments_newest_lead_and_rows_since_read_only_their_kinds(seed: Seed) -> None:
+    """Only `kinds` count: None with none of them; negative once the clock has passed the newest;
+    positive while one is dated ahead, however far (the clock set back since)."""
+    from traust_core.v1.models.assessment import AssessmentKind
+
+    container, rpm = [AssessmentKind.CONTAINER], [AssessmentKind.RPM]
+    u = seed.uow
+    audit = seed.assessment(kind="container")
+    seed.assessment(kind="threat_model")
+    assert audit.created_at is not None
+    assert u.assessments.newest_lead(rpm) is None
+    apart()
+    passed = u.assessments.newest_lead(container)
+    assert passed is not None and passed < timedelta(0)
+    assert u.assessments.any_since(audit.created_at, container)
+    assert not u.assessments.any_since(audit.created_at, rpm)
+    assert not u.assessments.any_since(audit.created_at + timedelta(seconds=1), container)
+    lift_append_only_guards(u.connection, "assessment")
+    table = u.assessments.table
+    ahead = audit.created_at + timedelta(days=1)
+    u.connection.execute(table.update().where(table.c.id == audit.id).values(created_at=ahead))
+    lead = u.assessments.newest_lead(container)
+    assert lead is not None and timedelta(hours=23) < lead <= timedelta(days=1)
+    assert u.assessments.any_since(ahead, container)

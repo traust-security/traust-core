@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Collection, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -21,7 +21,7 @@ from traust_core.v1.models.purl import package_name, stated_purl
 
 if TYPE_CHECKING:
     from traust_core.v1.repositories.contract import TraustUnitOfWork
-    from traust_core.v1.services.exposure import StoredAdvisories
+    from traust_core.v1.services.exposure import KeptAdvisory, StoredAdvisories
 
 
 def stored_name(ecosystem: str, module: str) -> str:
@@ -90,6 +90,8 @@ def with_exposures(
     doc: AssessmentArtifact,
     candidates: Sequence[FindingCandidate],
     advisories: StoredAdvisories | None,
+    *,
+    as_of: datetime | None = None,
 ) -> list[FindingCandidate]:
     """A report or vuln-scan finding whose `dependency` names a stored advisory and its module
     is identified as the dependency finding an impact analysis files for it. An omitted
@@ -99,30 +101,34 @@ def with_exposures(
     purl states, and a fork's its marker. Recording and the settling of held moves both call
     this, so a candidate has one identity in either. `candidates` are the document's findings,
     in row order: each is identified by its own row's dependency, never by another row sharing
-    its label."""
-    if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
-        # a report's and a vuln-scan's findings state `dependency` (traust-contracts#190)
+    its label. `as_of` reads the store as it held the advisory and its links then (a recorded
+    audit's rows, D31); the store is read once per advisory and module."""
+    if not reads_links(doc, advisories):
         return list(candidates)
-    rows = doc.findings
-    if all(e.dependency is None for e in rows):
-        return list(candidates)
+    assert advisories is not None and isinstance(doc, ReportArtifact | VulnFindingsArtifact)
     out = []
-    for entry, candidate in zip(rows, candidates, strict=True):
+    kept: dict[tuple[str, str], KeptAdvisory | None] = {}
+    for entry, candidate in zip(doc.findings, candidates, strict=True):
         if str(entry.id) != str(candidate.label):
             raise ValueError(f"candidate {candidate.label} is not row {entry.id}'s")
         dependency = entry.dependency
         if dependency is None or candidate.exposure is not None or not dependency.module:
             out.append(candidate)
             continue
-        canonical = advisories.canonical(dependency.advisory)
+        asked = (dependency.advisory, dependency.module)
+        if asked not in kept:
+            kept[asked] = advisories.kept(*asked)
+        advisory = kept[asked]
+        if advisory is None:
+            out.append(candidate)
+            continue
+        canonical = advisory.canonical if as_of is None else advisory.canonical_as_of(as_of)
+        linked = advisory.ecosystem if as_of is None else advisory.ecosystem_as_of(as_of)
         ecosystem = (
             str(dependency.ecosystem)
             if dependency.ecosystem
             # the advisory's ecosystem stands, so intake refuses a purl contradicting it
-            else advisories.ecosystem_of(canonical.id, dependency.module)
-            or purl_ecosystem(candidate)
-            if canonical is not None and canonical.id is not None
-            else None
+            else linked or purl_ecosystem(candidate)
         )
         if canonical is None or ecosystem is None:
             out.append(candidate)
@@ -131,37 +137,31 @@ def with_exposures(
     return out
 
 
-def recorded_identities(
-    doc: AssessmentArtifact,
-    candidates: Sequence[FindingCandidate],
-    advisories: StoredAdvisories | None,
-) -> list[tuple[FindingCandidate, ...]]:
-    """Each row's identities a reader of a recorded document tries, in row order: the one
-    recording gives it today (`with_exposures`); for a dependency that omits its ecosystem,
-    the exposure in each ecosystem the stored advisory names its module in (recording may have
-    resolved one before the advisory named the module in another, so they are tried only when
-    no single ecosystem resolves it now); and the report's own."""
-    exposed = with_exposures(doc, candidates, advisories)
-    if advisories is None or not isinstance(doc, ReportArtifact | VulnFindingsArtifact):
-        return [(c,) for c in exposed]
-    out = []
-    for entry, plain, candidate in zip(doc.findings, candidates, exposed, strict=True):
-        tried = [candidate]
-        dependency = entry.dependency
-        if (
-            dependency is not None
-            and dependency.module
-            and not dependency.ecosystem
-            and candidate.exposure is None  # one ecosystem resolved it: that one only
-            and (canonical := advisories.canonical(dependency.advisory)) is not None
-            and canonical.id is not None
-        ):
-            tried += [
-                _keyed(plain, canonical, ecosystem, dependency.module)
-                for ecosystem in sorted(advisories.ecosystems_of(canonical.id, dependency.module))
-            ]
-        out.append(tuple(dict.fromkeys((*tried, plain))))
-    return out
+def reads_links(doc: AssessmentArtifact, advisories: StoredAdvisories | None) -> bool:
+    """Whether identifying `doc`'s findings reads stored advisory links (`with_exposures`): a
+    report's or vuln scan's row stating a `dependency` (traust-contracts#190)."""
+    return (
+        advisories is not None
+        and isinstance(doc, ReportArtifact | VulnFindingsArtifact)
+        and any(e.dependency is not None for e in doc.findings)
+    )
+
+
+def hold_links(doc: AssessmentArtifact, advisories: StoredAdvisories | None) -> datetime | None:
+    """When the newest stored link is dated, if recording `doc` reads links (`reads_links`):
+    once the database clock has passed it, else refused to retry, so every link the recording
+    reads is dated before its audit. Under the recording lock no link is written meanwhile, so
+    the recording compares its audit with it after (the clock may have gone back)."""
+    if not reads_links(doc, advisories):
+        return None
+    assert advisories is not None
+    newest = advisories.newest_link()
+    if newest is None:
+        return None
+    at, ahead = newest
+    if ahead >= timedelta(0):
+        wait_past(advisories.links_lead, "the newest advisory link")
+    return at
 
 
 # the longest an admission or a move sleeps for the database clock to pass a finding's newest
