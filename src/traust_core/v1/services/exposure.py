@@ -368,6 +368,7 @@ _INVESTIGATE_ASSET_NAMES = frozenset(a for work in _INVESTIGATE_ASSETS.values() 
 REACHED_THROUGH = "reached through a base image or an internal library; not listed itself"
 SURFACE = "{} surface: manifest-level, no reachability"
 UNRESOLVED = "not in the SBOM, but these manifests could not be resolved: {}"
+NOT_KEPT = "symbols from the advisory record prepare read; not kept"
 MAX_KEPT_NAMES = 16  # an advisory and the alias or upstream ids its records state, per read
 UNSEARCHABLE = "no candidate the source scan can search; the advisory's symbols read lists them"
 SHARED_FIX = "fix commits not mined: the advisory names several packages they can't tell apart"
@@ -1296,7 +1297,11 @@ class ExposureService:
             scoped = record.model_copy(update={"affected": (package,)})
             names = (record.identifier, *record.aliases, *record.upstream)
             kept, unkept = self._kept_records(names, keep=True)
-            published = _published_in([_scoped_to(r, package) for r in kept])
+            # Owner decision: with no kept record of its own, the advisory's in-hand record
+            # stands in (development's read), marked as never kept; aliases are never read live.
+            own = any(r.identifier.upper() == record.identifier.upper() for r in kept)
+            records = kept if own else [record, *kept]
+            published = _published_in([_scoped_to(r, package) for r in records])
             found = (
                 published.model_copy(update={"gaps": tuple(unkept)})
                 if published
@@ -1306,12 +1311,15 @@ class ExposureService:
                     else None
                 )
                 if package.ecosystem == Ecosystem.GO
-                else self._mined(kept, unkept)
+                else self._mined(records, unkept)
                 if len(record.affected) == 1
                 else SymbolResolution(
                     status=SymbolStatus.DEGRADED, note=SHARED_FIX, gaps=tuple(unkept)
                 )
             )
+            if found is not None and not own:
+                note = "; ".join(n for n in (NOT_KEPT, found.note) if n)
+                found = found.model_copy(update={"note": note})
             symbols = _with_judged(found, judged)
             installed = in_manifest or in_images
             query = ImpactQuery(

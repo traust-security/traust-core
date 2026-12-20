@@ -74,6 +74,7 @@ from traust_core.v1.services.exposure import (
     FILING_RULE,
     IMPACT_ANALYSIS_VERSION,
     MAX_KEPT_NAMES,
+    NOT_KEPT,
     REACHED_THROUGH,
     SHARED_FIX,
     UNKNOWN_COVERAGE,
@@ -2048,18 +2049,23 @@ def test_the_impact_path_keeps_an_unkept_advisory_then_mines_it_as_the_live_path
     assert prepared.evidence.symbol_usage_scan == "symbols_used"
     assert prepared.document("1").metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
     assert prepared.symbols is not None and prepared.symbols.gaps == ()
+    assert prepared.symbols.note is None  # kept: no fallback mark
     assert exposure.stored_document("ghsa", advisory.identifier) is not None
 
 
-def test_a_failed_keep_is_a_gap_and_prepare_still_returns(engine: Engine, tmp_path: Path) -> None:
+def test_a_failed_keep_mines_the_in_hand_record_marked_never_kept(
+    engine: Engine, tmp_path: Path
+) -> None:
     advisory = maven("GHSA-2236-cccc-cccc", references=(FIX,))
     prepared, _ = prepared_from(engine, tmp_path, advisory, kept=DAILY, served={})
-    assert prepared.symbols is not None and prepared.symbols.symbols == ()
+    # owner decision: the record prepare read stands in, its fix commit mined as development did
+    assert prepared.evidence.symbol_usage_scan == "symbols_used"
+    assert prepared.document("1").metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
+    assert prepared.symbols is not None and prepared.symbols.note == NOT_KEPT
     assert prepared.symbols.gaps == (
         "GHSA-2236-cccc-cccc: not kept in ghsa (HTTP 404)",
         unkept("GHSA-2236-cccc-cccc", "ghsa"),
     )
-    assert prepared.evidence.symbol_usage_scan is None
 
 
 def test_no_manifest_before_the_first_daily_refresh_is_a_gap(
@@ -2068,7 +2074,8 @@ def test_no_manifest_before_the_first_daily_refresh_is_a_gap(
     advisory = maven("GHSA-2237-cccc-cccc", references=(FIX,))
     served = {advisory.identifier: osv_document(advisory)}
     prepared, exposure = prepared_from(engine, tmp_path, advisory, kept={}, served=served)
-    assert prepared.symbols is not None and prepared.symbols.symbols == ()
+    assert prepared.symbols is not None and prepared.symbols.note == NOT_KEPT
+    assert [s.symbol for s in prepared.symbols.symbols] == ["org.lib.Parser#parse"]
     [not_kept, unread] = prepared.symbols.gaps
     assert not_kept.startswith("GHSA-2237-cccc-cccc: not kept (ghsa: no documents kept yet")
     assert unread == unkept("GHSA-2237-cccc-cccc", "ghsa")
@@ -2147,7 +2154,8 @@ def test_a_damaged_manifest_is_a_gap_and_prepare_still_returns(
     record = exposure.find_advisory(advisory.identifier)
     assert record is not None and record.advisory_id is not None
     [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
-    assert prepared.symbols is not None and prepared.symbols.symbols == ()
+    assert prepared.symbols is not None and prepared.symbols.note == NOT_KEPT
+    assert [s.symbol for s in prepared.symbols.symbols] == ["org.lib.Parser#parse"]
     keep_gap, read_gap = prepared.symbols.gaps
     assert keep_gap.startswith("GHSA-2239-cccc-cccc: not kept in ghsa (")
     assert read_gap.startswith("GHSA-2239-cccc-cccc: its kept ghsa document is unreadable (")
@@ -2176,3 +2184,22 @@ def test_a_symbol_published_only_by_a_kept_alias_reaches_the_scan(
     assert prepared.evidence.symbol_usage_scan == "symbols_used"
     assert prepared.document("1").metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
     assert prepared.symbols is not None and prepared.symbols.symbols[0].source == "published"
+
+
+def test_a_failed_keep_for_a_go_advisory_keeps_its_published_symbols_marked_never_kept(
+    engine: Engine, tmp_path: Path
+) -> None:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    exposure = mining(engine, Forge({}), GO_PUBLISHED, kept={})  # no manifest yet
+    exposure.ingest_sbom(sbom(("google.golang.org/grpc", "v1.56.2")), app.id)
+    record = exposure.find_advisory(AdvisoryIdentifier(GHSA))
+    assert record is not None and record.advisory_id is not None
+    [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
+    assert prepared.symbols is not None and prepared.symbols.note == NOT_KEPT
+    assert [(s.symbol, s.source) for s in prepared.symbols.symbols] == [
+        ("grpc.Server.Serve", "published")
+    ]
+    gaps = prepared.symbols.gaps
+    assert gaps[0].startswith(f"{GHSA}: not kept (ghsa: no documents kept yet")
+    assert unkept(GHSA, "ghsa") in gaps  # the record itself was never kept, nor read live
