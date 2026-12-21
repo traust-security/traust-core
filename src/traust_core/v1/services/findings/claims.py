@@ -29,6 +29,7 @@ from traust_core.v1.models.integrity import Fingerprint, sha256_hex
 from traust_core.v1.models.vocabulary import DecisionReason, ReviewItemStatus, ReviewReason
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectStore
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
@@ -529,7 +530,8 @@ class FindingClaims:
         self._authority(ticket, rationale, principal)
         approved_by = self._decisions.authorize_claim(principal, approvers)
         self._decisions.require_signable()
-        with self._uow.write() as uow:
+        # it moves the finding's identity, as a settlement does: the lock, alone
+        with self._uow.write(RecordingLock.EXCLUSIVE) as uow:
             known = uow.review_items.get(review_item_id)
             finding = uow.findings.get_for_update(known.finding_id)
             item = uow.review_items.get_for_update(review_item_id)

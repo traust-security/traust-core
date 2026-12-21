@@ -196,11 +196,12 @@ def test_caught_scanner_failure_marks_the_outer_shared_transaction_rollback_only
     intake = FindingIntake(unit, IdentityPolicy(), TaxonomyPolicy())
     service = AssessmentService(unit, intake)
     with unit:
-        Seed(unit).assessment(unit.repository_refs.get(ref))
+        # the scan takes the recording lock first, so the caller writes its own row after it
         with pytest.raises(ValidationError, match="no usable location"):
             service.record_scan(
                 ref, scanner_batch("no-location"), CandidateFormat.SARIF, provenance()
             )
+        Seed(unit).assessment(unit.repository_refs.get(ref))
         with pytest.raises(RepositoryError, match="rollback-only"):
             unit.commit()
     assert snapshot(engine) == before

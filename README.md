@@ -1271,12 +1271,19 @@ still binds none.
 **The recording lock (PR-C's C1).** Report intake's recordings, settlements and feed link writes
 take one transaction lock (`RecordingLock`, `SqlUnitOfWork.write(lock=...)`) as the first statement
 of their transaction: PostgreSQL's `pg_advisory_xact_lock`, and SQLite's write intent. Recordings
-(`AssessmentService` for the kinds whose findings it takes in, `LOCKED_KINDS`) and the impact
-door's filings (`ExposureService.record` and `record_scope`) share it, so they still overlap one
-another; a settlement (`FindingService.settle_move`, and the answer to a
-rebaseline review before it locks the finding) and a feed's write of advisories and package links
-(`ExposureService`'s advisory keeping and provenance link) hold it alone, so neither runs during
-any recording. A feed lookup whose advisory, aliases and links are all kept writes nothing and
+(`AssessmentService` for the kinds whose findings it takes in, `LOCKED_KINDS`) and the other
+doors that file findings share it, so they still overlap one another: the impact door
+(`ExposureService.record` and `record_scope`), a scanner run (`AssessmentService.record_scan`), a
+below-range review (`BelowRangeService.record`, its filing after its advisory keeping) and a
+verification's regressions (`VerificationService`). A settlement (`FindingService.settle_move`,
+and the answer to a rebaseline review before it locks the finding), a claim correction
+(`FindingService.correct_claim`), which moves a finding as a settlement does, and a feed's write
+of advisories and package links (`ExposureService`'s advisory keeping and provenance link) hold
+it alone, so none runs during any recording. A distribution's claim of a legacy finding (D37,
+`FindingIntake._rekey`) moves it under whichever lock its caller holds (shared in a recording,
+alone in a settlement) and is refused with none held. Two claims of one finding conflict through
+the rekey's compare-and-set; a recording may still admit the legacy finding by its old key while
+another recording rekeys it. A feed lookup whose advisory, aliases and links are all kept writes nothing and
 takes no lock. A leased recording takes it before its order's lock. A transaction sharing it
 can't take it alone, and on PostgreSQL a caller's open transaction that already wrote or locked a
 row can't take it at all (it could wait on a recording waiting on that row). Its clock
@@ -1287,7 +1294,10 @@ under the lock, and is refused if one is dated at or after a row it wrote. So ev
 recording read is dated before its audit, and every link written since after it. A replay
 writes no audit and waits for no link. An impact filing's identity is its kept advisory and the
 package its document names, never a stored link, and no read binds an impact analysis as of its
-audit, so the clock invariant leaves it out (`LOCKED_KINDS` has no `impact`). Each link table's
+audit, so the clock invariant leaves it out (`LOCKED_KINDS` has no `impact`). So does it leave
+out the other filers: a scanner hit, a below-range review and a verification's regression are
+identified by what they state (a kept advisory and package, or a weakness at its paths), never a
+stored link, and none is bound as of its audit. Each link table's
 newest row is one probe of its `created_at` index (contracts 0016). Two recordings of one
 document schema still queue on that schema's artifact stream lock (`lock_imported`) from
 publication to commit.

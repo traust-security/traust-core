@@ -25,6 +25,7 @@ from traust_core.v1.errors import ValidationError
 from traust_core.v1.models.assessment import AssessmentKind
 from traust_core.v1.models.findings import ExposureKey
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 from traust_core.v1.services.findings.identity import IdentityPolicy, canon_repo
 
 engine, context, ref = recording.engine, recording.context, recording.ref
@@ -1321,7 +1322,10 @@ def test_a_claim_and_a_bare_row_at_one_place_are_checked_as_the_two_findings_the
     intake = context.services().findings.intake
     intake.check(repository_id, rows)
     second = record(context, report(finding("ROOT-1", "Dockerfile")), ref, AssessmentKind.CONTAINER)
-    taken = intake.accept(second.id, rows)
+    # a claim rekeys the legacy finding: intake runs under the recording lock, as a door takes it
+    with intake._uow.write(RecordingLock.SHARED) as uow:
+        taken = intake.accept(second.id, rows)
+        uow.commit()
     assert taken.findings[Label("C-1")] == occurrence.finding_id
     assert taken.findings[Label("B-1")] != occurrence.finding_id
 

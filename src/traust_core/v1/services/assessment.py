@@ -558,7 +558,8 @@ class AssessmentService:
             )
         if self._publisher is not None and self._publisher._uow is not self._uow:
             raise ConfigError("record_scan needs assessment and publisher to share a unit of work")
-        with self._uow as uow:
+        # its hits are findings intake takes in, as a recording's are: the lock, shared, first
+        with self._uow.write(RecordingLock.SHARED) as uow:
             name, version = candidate_formats.scanner(format.value, raw)
             ref, repository = self._inventory.resolve(repository_ref_id)
             candidates = FindingCandidate.parse_many(

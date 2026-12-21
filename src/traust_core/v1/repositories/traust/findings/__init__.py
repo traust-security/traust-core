@@ -73,6 +73,8 @@ TABLES = (
 class FindingsUnitOfWork(UnitOfWork, Protocol):
     def write(self, lock: RecordingLock | None = None) -> AbstractContextManager[Self]: ...
 
+    def held_lock(self) -> RecordingLock | None: ...
+
     findings: FindingRepository
     census_reads: CensusReads
     cwes: CweRepository

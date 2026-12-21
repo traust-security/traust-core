@@ -3,8 +3,8 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Collection, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -132,6 +132,7 @@ from traust_core.v1.providers.comments import JIRA
 from traust_core.v1.providers.fleet_fix import FleetFixApplier, GoldenRunner
 from traust_core.v1.rendering.markdown import MarkdownRenderer, Report, Section, Table
 from traust_core.v1.repositories.contract import TraustUnitOfWork
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 from traust_core.v1.services.artifact_publishing import (
     ArtifactPublisher,
     AssessmentLog,
@@ -1826,7 +1827,7 @@ class VerificationService:
         rationales = {
             i: " ".join(f.evidence.explanation.split())[:RATIONALE_CAP] for i, f in verdicts.items()
         }
-        with guard, self._uow.write() as uow:
+        with self._filing(), guard, self._uow.write() as uow:
             # under the write lock: a delivery of the same report may have landed meanwhile
             if found := recorded():
                 assessment, report = found[0]
@@ -1892,6 +1893,15 @@ class VerificationService:
                 )
             )
         return self._recorded_verification(repository_id, assessment.id)
+
+    @contextmanager
+    def _filing(self) -> Iterator[None]:
+        """A verification's transaction: its regressions are findings intake takes in, so the
+        recording lock, shared, comes first (before the order's lock); it commits what the body
+        wrote once the order's guard has closed."""
+        with self._uow.write(RecordingLock.SHARED) as uow:
+            yield
+            uow.commit()
 
     def _recorded_verification(self, repository_id: UUID, assessment_id: UUID) -> Verification:
         for verification in self._verifications(repository_id):

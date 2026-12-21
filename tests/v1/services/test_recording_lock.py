@@ -39,6 +39,7 @@ from tests.v1.services.test_identity_moves import (
     _occurrences,
     _review_of,
     _widget,
+    clock_waits,
 )
 from tests.v1.services.test_operations import LEASE, W1
 from traust_core.v1.context import Context
@@ -494,15 +495,15 @@ def test_an_unverified_caller_answering_an_unknown_review_is_refused_as_unverifi
 
 
 def test_a_clock_behind_the_newest_link_refuses_a_recording_promptly(
-    context: Context, ref: UUID
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A link dated ahead of the database clock (a clock set back since): a recording reading
     links is refused at once, to retry, and stores nothing."""
     _link_ahead(context)
-    started = time.monotonic()
+    leads, sleeps = clock_waits(monkeypatch)
     with pytest.raises(ConflictError, match="behind the newest advisory link"):
         record(context, report(_widget("A-1", "src/package.json")), ref, CONTAINER)
-    assert time.monotonic() - started < 2
+    assert (len(leads), sleeps) == (1, [])
     with SqlTraustUnitOfWork(context.database) as uow:
         assert uow.assessments.list_for_ref(ref) == []
 
@@ -963,7 +964,7 @@ def test_an_impact_scope_and_an_audit_of_another_schema_overlap(
 
 
 def test_an_impact_filing_reads_no_link_so_one_ahead_of_the_clock_never_holds_it(
-    context: Context, ref: UUID
+    context: Context, ref: UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The clock rule's twin for the impact door: a filing's identity is its kept advisory and
     the package the document names, never a stored link (`reads_links`), and no read binds an
@@ -971,8 +972,8 @@ def test_an_impact_filing_reads_no_link_so_one_ahead_of_the_clock_never_holds_it
     refuses it."""
     _link_ahead(context)
     exposure, prepared = _impact_door(context, ref)
-    started = time.monotonic()
+    _, sleeps = clock_waits(monkeypatch)
     filed = _file_scope(exposure, ref, prepared)
-    assert time.monotonic() - started < 2
+    assert sleeps == []
     with SqlTraustUnitOfWork(context.database) as uow:
         assert uow.findings.get(filed).fingerprint_algo == "exposure-v1"

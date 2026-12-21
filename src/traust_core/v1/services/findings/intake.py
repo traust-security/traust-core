@@ -1078,6 +1078,12 @@ class FindingIntake:
         filing moved first is a conflict, so this intake rolls back and retries."""
         if not claimed:
             return
+        # under its caller's lock: a recording may still admit the legacy key as another rekeys it
+        if uow.held_lock() is None:
+            raise ConfigError(
+                f"assessment {assessment_id}: a distribution's claim moves a finding, so its "
+                "intake runs under the recording lock"
+            )
         audit = self._log.get(assessment_id)
         # each claim is dated after the finding's every earlier move, as a settled move is
         wait_past_moves(uow, [c.finding_id for c in claimed.values()])

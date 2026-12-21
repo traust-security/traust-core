@@ -359,7 +359,8 @@ class FindingService:
         principal: Principal,
         approvers: tuple[str, ...] = (),
     ) -> FindingView:
-        with self._uow.write() as uow:
+        # a claim correction moves the finding: the recording lock, alone, before any read
+        with self._uow.write(RecordingLock.EXCLUSIVE) as uow:
             finding_id = self._claims.correct(
                 review_item_id,
                 ticket=ticket,

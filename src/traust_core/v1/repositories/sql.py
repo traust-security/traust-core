@@ -417,6 +417,10 @@ class SqlUnitOfWork:
                 connection.info[_RECORDING_LOCK] = lock
             yield self
 
+    def held_lock(self) -> RecordingLock | None:
+        """The recording lock this scope's transaction holds (`write(lock=...)`), if any."""
+        return self.connection.info.get(_RECORDING_LOCK)
+
     def __exit__(
         self,
         exc_type: type[BaseException] | None,

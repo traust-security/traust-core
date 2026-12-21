@@ -84,6 +84,7 @@ from traust_core.v1.providers.package_source import (
     importers,
     presence,
 )
+from traust_core.v1.repositories.unit_of_work import RecordingLock
 from traust_core.v1.services.artifact_publishing import ArtifactPublisher, AssessmentLog
 from traust_core.v1.services.exposure import SUPPLY_CHAIN, ExposureService
 from traust_core.v1.services.findings.intake import FindingIntake
@@ -271,28 +272,35 @@ class BelowRangeService:
         packets = self._read(held[0][1].id)
         rows = _checked(doc, packets)
         ref_id = reviewed.repository_ref_id
-        assessment, artifact_id, created = self._recorded_or_add(
-            ref_id,
-            doc,
-            Assessment(
-                repository_ref_id=ref_id,
-                run_order_id=run_order_id,
-                kind=AssessmentKind.IMPACT,
-                status=ASSESSMENT_COMPLETED,
-                assessor=REVIEW_ASSESSOR,
-                assessor_version=REVIEW_PROTOCOL,
-                occurred_at=provenance.occurred_at if provenance is not None else self._clock.now(),
-            ),
-        )
-        assert assessment.id is not None
         repository_id = store.inventory.get_ref(ref_id).repository_id
         by_case = {p.case: p for p in packets.packets}
+        # each case's advisory kept first: keeping one is a feed write, which holds the lock alone
         found = {
             case: self._finding(by_case[case], repository_id, row)
             for case, row in rows.items()
             if row.verdict == BelowRangeVerdict.APPLICABLE
         }
-        accepted = store.intake.accept(assessment.id, list(found.values())).findings
+        # then the review and its findings in one transaction, under the lock shared, as a
+        # recording files: the lock is its first statement
+        with store.intake._uow.write(RecordingLock.SHARED) as uow:
+            assessment, artifact_id, created = self._recorded_or_add(
+                ref_id,
+                doc,
+                Assessment(
+                    repository_ref_id=ref_id,
+                    run_order_id=run_order_id,
+                    kind=AssessmentKind.IMPACT,
+                    status=ASSESSMENT_COMPLETED,
+                    assessor=REVIEW_ASSESSOR,
+                    assessor_version=REVIEW_PROTOCOL,
+                    occurred_at=(
+                        provenance.occurred_at if provenance is not None else self._clock.now()
+                    ),
+                ),
+            )
+            assert assessment.id is not None
+            accepted = store.intake.accept(assessment.id, list(found.values())).findings
+            uow.commit()
         if created:
             applicable = len(found)
             store.log.after_commit(
