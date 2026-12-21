@@ -762,3 +762,93 @@ def test_an_impact_assessment_from_before_assessment_impact_gets_its_row_once(
             member.classification,
             member.evidence.evidence_level,
         )
+
+
+SEVERITY_ENTRY = "0008_severity_without_evidence_reviews"
+
+
+@pytest.mark.parametrize("backend", SQL_BACKENDS)
+def test_the_upgrade_opens_one_review_per_pre_d16_level_and_converts_cloud_config(
+    backend: str, tmp_path: Path
+) -> None:
+    """D16: each level a person recorded before levels were refused, in force, gets exactly one
+    `severity_without_evidence` review and keeps applying (basis judgement); a restated one's
+    review is on the row in force. A cloud-config audit's rubric level, recorded as its own
+    decision, is read as its occurrence's reported level (basis scanner) and opens none. A
+    replay adds nothing and stamps the same answers."""
+    from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
+    from traust_core.v1.services.findings.views import FindingViewQuery
+
+    with contract_db(backend, tmp_path) as engine:
+        finding_table = "finding" if engine.dialect.name == "sqlite" else "traust.finding"
+        with SqlTraustUnitOfWork(engine) as uow:
+            seed = Seed(uow)
+            repository = seed.repository(url="https://github.com/example/backfill-severity")
+            ref = seed.repository_ref(repository)
+            typed, restated, audited, plain = (seed.finding(repository) for _ in range(4))
+            seed.occurrence(typed, seed.assessment(ref), severity="low")
+            legacy = seed.decision(typed, actor=HUMAN, validity=None, severity="high")
+            seed.occurrence(restated, seed.assessment(ref), severity="low")
+            original = seed.decision(restated, actor=HUMAN, validity=None, severity="critical")
+            copy = seed.decision(
+                restated,
+                actor=HUMAN,
+                validity="confirmed",
+                severity="critical",
+                restates_id=original.id,
+                ticket="SEC-1",
+                reason="data_error",
+                rationale="the validity was misread",
+            )
+            audit = seed.assessment(ref, kind="cloud-config")
+            seed.occurrence(audited, audit, severity="unrated")
+            seed.decision(
+                audited, assessment_id=audit.id, actor=None, validity="confirmed", severity="medium"
+            )
+            seed.occurrence(plain, seed.assessment(ref), severity="medium")
+            seed.decision(plain, actor=HUMAN, validity="confirmed")
+            uow.commit()
+        with engine.begin() as conn:  # the store before D16: the entry pending
+            conn.exec_driver_sql(f"DELETE FROM core_upgrade WHERE name = '{SEVERITY_ENTRY}'")
+
+        assert [entry.name for entry in data_migrations.pending(engine)] == [SEVERITY_ENTRY]
+        assert [e.name for e in data_migrations.run(engine, cvss=None)] == [SEVERITY_ENTRY]
+
+        def reviews() -> set[tuple[UUID, UUID | None, str]]:
+            with SqlTraustUnitOfWork(engine) as uow:
+                return {
+                    (item.finding_id, item.decision_id, str(item.status))
+                    for found in (typed, restated, audited, plain)
+                    for item in uow.review_items.list_for_finding(found.id)
+                    if item.reason == "severity_without_evidence"
+                }
+
+        def stamped() -> dict[UUID, str | None]:
+            with engine.connect() as conn:
+                rows = conn.exec_driver_sql(f"SELECT id, current_severity FROM {finding_table}")
+                return {UUID(str(row[0])): row[1] for row in rows}
+
+        assert reviews() == {
+            (typed.id, legacy.id, "pending"),
+            (restated.id, copy.id, "pending"),
+        }
+        assert stamped() == {
+            typed.id: "high",
+            restated.id: "critical",
+            audited.id: "medium",
+            plain.id: "medium",
+        }
+        rating = RatingPolicy(RatingConfig())
+        with SqlTraustUnitOfWork(engine) as uow:
+            shown = {
+                v.finding.id: (v.effective_severity, v.cvss.basis if v.cvss else None)
+                for v in FindingViewQuery(rating).views(
+                    uow, [uow.findings.get(f.id) for f in (typed, audited)]
+                )
+            }
+        assert shown == {typed.id: ("high", "judgement"), audited.id: ("medium", "scanner")}
+
+        before = (reviews(), stamped())
+        data_migrations._severity_review_backfill(engine, None)  # replay: exact, nothing new
+        assert (reviews(), stamped()) == before
+        assert data_migrations.pending(engine) == []
