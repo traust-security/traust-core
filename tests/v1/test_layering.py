@@ -39,6 +39,8 @@ THIRD_PARTY = {
         "tree_sitter_rust",
         "tree_sitter_ruby",
         "tree_sitter_go",
+        "tree_sitter_c",
+        "tree_sitter_cpp",
     },
     "repositories": {"sqlalchemy", "psycopg", "pydantic", "boto3", "botocore"},  # boto*: [s3] extra
     "rendering": {"pydantic"},

@@ -414,17 +414,30 @@ class AdvisoryNames(Model):
 
     @property
     def cves(self) -> tuple[str, ...]:
-        """The CVE ids among the names, upper-cased, once each."""
-        return tuple(dict.fromkeys(i.upper() for i in self.identifiers if _CVE_NAME.fullmatch(i)))
+        return cve_names(self.identifiers)
 
     @property
     def ghsas(self) -> tuple[str, ...]:
-        """The GitHub advisory ids among the names, in GitHub's spelling (OSV's key), once each."""
-        return tuple(
-            dict.fromkeys(
-                f"GHSA-{i[5:].lower()}" for i in self.identifiers if _GHSA_NAME.fullmatch(i)
-            )
-        )
+        return ghsa_names(self.identifiers)
+
+    @property
+    def osv_ids(self) -> tuple[str, ...]:
+        return osv_names(self.identifiers)
+
+
+def cve_names(names: Iterable[str]) -> tuple[str, ...]:
+    """The CVE ids among the names, upper-cased, once each."""
+    return tuple(dict.fromkeys(i.upper() for i in names if _CVE_NAME.fullmatch(i)))
+
+
+def ghsa_names(names: Iterable[str]) -> tuple[str, ...]:
+    """The GitHub advisory ids among the names, in GitHub's spelling (OSV's key), once each."""
+    return tuple(dict.fromkeys(f"GHSA-{i[5:].lower()}" for i in names if _GHSA_NAME.fullmatch(i)))
+
+
+def osv_names(names: Iterable[str]) -> tuple[str, ...]:
+    """The ids only OSV keeps a record under (RUSTSEC-, GO-, PYSEC-, MAL-, OSV-), once each."""
+    return tuple(dict.fromkeys(i for i in names if _OSV_NAME.fullmatch(i)))
 
 
 def display_name(canonical: str, aliases: Sequence[str]) -> str:
@@ -434,6 +447,7 @@ def display_name(canonical: str, aliases: Sequence[str]) -> str:
 
 _CVE_NAME = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
 _GHSA_NAME = re.compile(r"GHSA(-[23456789cfghjmpqrvwx]{4}){3}", re.IGNORECASE)
+_OSV_NAME = re.compile(r"(?:MAL|PYSEC|GO|RUSTSEC|OSV)-[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 
 
 class AdvisoryPackage(Entity):
@@ -1148,6 +1162,24 @@ class SymbolSource(StrEnum):
 class SymbolConfidence(StrEnum):
     HIGH = "high"
     MEDIUM = "medium"
+    LOW = "low"  # inferred where no grammar parsed the code (the C/C++ brace fallback)
+
+
+class SourceLanguage(StrEnum):
+    GO = "go"
+    JAVA = "java"
+    JAVASCRIPT = "javascript"
+    TYPESCRIPT = "typescript"
+    PYTHON = "python"
+    RUBY = "ruby"
+    RUST = "rust"
+    C = "c"
+    CPP = "cpp"
+
+
+class DiffSide(StrEnum):
+    OLD = "old"  # the file before the fix: where removed lines sit
+    NEW = "new"  # the file after it: where a pure addition sits
 
 
 class VulnerableSymbol(Model):
@@ -1159,6 +1191,21 @@ class VulnerableSymbol(Model):
     confidence: SymbolConfidence
     reference: str
     file: str | None = None
+    language: SourceLanguage | None = None
+    side: DiffSide | None = None
+    ecosystem: Ecosystem | None = None
+    package: str | None = None
+
+
+class ModuleChange(Model):
+    """Changed code outside any function (a registration, an import, a class body) in `scope`:
+    a fact about the fix, never a function."""
+
+    scope: str
+    language: SourceLanguage
+    file: str
+    side: DiffSide
+    reference: str
 
 
 class SymbolStatus(StrEnum):
@@ -1174,7 +1221,9 @@ class SymbolResolution(Model):
 
     status: SymbolStatus
     symbols: tuple[VulnerableSymbol, ...] = ()
+    module_changes: tuple[ModuleChange, ...] = ()
     fix_commits: tuple[str, ...] = ()
+    gaps: tuple[str, ...] = ()
     note: str | None = None
 
 
@@ -1522,7 +1571,7 @@ class ImpactInput(SkillInput):
                     "ecosystem": self.package.ecosystem.value,
                     "vulnerable_range": self.package.vulnerable_range,
                     "fixed_version": fixed,
-                    "vulnerable_symbols": [s.symbol for s in found.symbols],
+                    "vulnerable_symbols": list(dict.fromkeys(s.symbol for s in found.symbols)),
                     "vulnerable_packages": list(self.package.imports),
                     "feature_description": feature_description,
                     "advisory_sources": [

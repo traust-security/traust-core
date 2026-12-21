@@ -96,6 +96,11 @@ def _github_content(answer: Any) -> str | None:
 # Config.forge_token_values(). No forge CLI on the runner.
 
 
+# GitHub lists a commit's files 300 to a page, at most 3000 in all.
+_GITHUB_COMMIT_FILES = 300
+_GITHUB_COMMIT_PAGES = 10
+
+
 class CommandSourceProvider:
     name = "forge-cli"
 
@@ -515,30 +520,47 @@ class CommandSourceProvider:
             raise SourceError("malformed forge response", ComparisonStatus.ERROR) from exc
 
     def commit(self, repo: HttpsRepoUrl, sha: str) -> Result[Commit]:
-        """One commit's changed files and their patches."""
+        """One commit's changed files and their patches, its full sha and its parents."""
         if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
             raise SourceError("unsafe commit sha", ComparisonStatus.ERROR)
-        if self._kind(repo) == "github":
-            payload = self._object(repo.host, f"repos/{repo.path}/commits/{sha}")
-            files = [(f.get("filename"), f.get("patch")) for f in payload.get("files") or ()]
-        else:
-            endpoint = f"projects/{quote(repo.path, safe='')}/repository/commits/{sha}/diff"
-            try:
-                diffs = self._api.get(repo.host, endpoint)
-            except ServiceError as exc:
-                raise self._refused(exc) from exc
-            try:
-                if not isinstance(diffs, list):
-                    raise TypeError("expected a list of diffs")
-                files = [(d.get("new_path") or d.get("old_path"), d.get("diff")) for d in diffs]
-            except (ValueError, TypeError, AttributeError) as exc:
-                raise SourceError("malformed forge response", ComparisonStatus.ERROR) from exc
-        commit = Commit(
-            sha=sha,
-            files=tuple(
-                CommitFile(filename=name, patch=patch or "") for name, patch in files if name
-            ),
-        )
+        github = self._kind(repo) == "github"
+        try:
+            if github:
+                endpoint = f"repos/{repo.path}/commits/{sha}"
+                payload = self._object(repo.host, endpoint)
+                full, parents = payload.get("sha") or sha, [p["sha"] for p in payload["parents"]]
+                listed = list(payload.get("files") or ())
+                page = 1
+                while len(listed) == _GITHUB_COMMIT_FILES * page and page < _GITHUB_COMMIT_PAGES:
+                    page += 1
+                    listed += self._object(repo.host, f"{endpoint}?page={page}").get("files") or ()
+                files = [
+                    (f.get("filename"), f.get("patch"), f.get("previous_filename")) for f in listed
+                ]
+            else:
+                endpoint = f"projects/{quote(repo.path, safe='')}/repository/commits/{sha}"
+                diffs = self._items(repo.host, f"{endpoint}/diff")
+                files = [
+                    (
+                        d.get("new_path") or d.get("old_path"),
+                        d.get("diff"),
+                        d.get("old_path") if d.get("renamed_file") else None,
+                    )
+                    for d in diffs
+                ]
+                meta = self._object(repo.host, endpoint)
+                full, parents = meta.get("id") or sha, list(meta["parent_ids"])
+            commit = Commit(
+                sha=full,
+                parents=tuple(parents),
+                files=tuple(
+                    CommitFile(filename=name, patch=patch or "", previous_filename=previous)
+                    for name, patch, previous in files
+                    if name
+                ),
+            )
+        except (ValueError, TypeError, AttributeError, KeyError) as exc:
+            raise SourceError("malformed forge response", ComparisonStatus.ERROR) from exc
         return self._result(commit, repo)
 
     def quota(self, repo: HttpsRepoUrl) -> Result[Quota]:

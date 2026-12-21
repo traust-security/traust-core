@@ -123,11 +123,13 @@ class RepoTree(Dto):
 class CommitFile(Dto):
     filename: str
     patch: str = ""
+    previous_filename: str | None = None  # the path before the commit, when it renamed the file
 
 
 class Commit(Dto):
     sha: str
     files: tuple[CommitFile, ...]
+    parents: tuple[str, ...] = ()
 
 
 class Quota(Dto):

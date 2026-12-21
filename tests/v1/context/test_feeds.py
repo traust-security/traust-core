@@ -740,6 +740,8 @@ class _Recorder:
     [
         ("cve-list", "cve-2021-44228", "https://cveawg.mitre.org/api/cve/CVE-2021-44228"),
         ("ghsa", "GHSA-jfh8-c2jp-5v3q", "https://api.osv.dev/v1/vulns/GHSA-jfh8-c2jp-5v3q"),
+        ("osv-record", "RUSTSEC-2021-0003", "https://api.osv.dev/v1/vulns/RUSTSEC-2021-0003"),
+        ("osv-record", "GO-2023-2102", "https://api.osv.dev/v1/vulns/GO-2023-2102"),
         (
             "rh-cve",
             "cve-2021-44228",
@@ -862,3 +864,20 @@ def test_a_malformed_publisher_value_is_never_echoed(tmp_path: Path) -> None:
         _sources(tmp_path, text, {})
     shown = "".join(traceback.format_exception(refused.value))
     assert "PLANTED" not in shown and "namespace" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    ["GHSA-jfh8-c2jp-5v3q", "RHSA-2024:1234", "RUSTSEC-2021-0003/../x", "rustsec 2021", "GO-"],
+)
+def test_an_osv_record_source_takes_only_osvs_own_ids(identifier: str) -> None:
+    http = _Recorder()
+    template = "https://api.osv.dev/v1/vulns/{ident}"
+    source = FeedSource(
+        "osv-record", template, template=template, ident="osv", post=False, probe=None,
+        http=http, probe_http=http,  # type: ignore[arg-type]
+        clock=FixedClock(datetime(2026, 12, 19, tzinfo=UTC)),
+    )  # fmt: skip
+    with pytest.raises(ValidationError, match="not its kind of identifier"):
+        source.document(identifier)
+    assert http.urls == []

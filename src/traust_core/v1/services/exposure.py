@@ -147,8 +147,11 @@ from traust_core.v1.models.dependencies import (
     VexReading,
     VexStatement,
     VulnerableSymbol,
+    cve_names,
     evidence_rank,
+    ghsa_names,
     is_advisory_identifier,
+    osv_names,
     parse_advisory_identifier,
     repo_label,
     vendor_clears,
@@ -171,7 +174,7 @@ from traust_core.v1.models.findings import (
     Label,
     StatedPackage,
 )
-from traust_core.v1.models.fix_commits import changed_functions, fix_commits
+from traust_core.v1.models.fix_commits import fix_commits
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.integrity import sha256_hex
 from traust_core.v1.models.inventory import DEFAULT_FORGE_HOSTS, Repository, RepositoryRef
@@ -207,6 +210,7 @@ from traust_core.v1.models.vocabulary import (
 from traust_core.v1.providers import CONTROL_BYTES
 from traust_core.v1.providers.analysis import AnalysisRequest, Step, analyze
 from traust_core.v1.providers.base import ProviderRegistry
+from traust_core.v1.providers.changed_functions import ChangedFunctions
 from traust_core.v1.providers.clock import Clock, SystemClock
 from traust_core.v1.providers.feeds import (
     AdvisoryLookup,
@@ -220,14 +224,15 @@ from traust_core.v1.providers.feeds import (
     validate_payload,
 )
 from traust_core.v1.providers.impact import STDLIB as GO_STDLIB
-from traust_core.v1.providers.impact import shown_note
+from traust_core.v1.providers.impact import call_name, shown_note
+from traust_core.v1.providers.osv import parse_osv
 from traust_core.v1.providers.package_source import (
     cargo_requires,
     go_direct_requires,
     go_replaced_pins,
     requirements_names,
 )
-from traust_core.v1.providers.sources import CheckoutRequest, SourceError, SourceProvider
+from traust_core.v1.providers.sources import CheckoutRequest
 from traust_core.v1.providers.syft import MANIFESTS, PROTECTED_ECOSYSTEMS, unresolved_manifests
 from traust_core.v1.providers.tools import ToolProvider, ToolRequest
 from traust_core.v1.providers.tools import govulncheck as govulncheck_tool
@@ -264,6 +269,7 @@ _ADVISORY_DOCUMENT_SOURCES = {
     "rh-cve": "cve",
     "vex": "cve",
     "ghsa": "ghsa",
+    "osv-record": "osv",
 }
 _SCORES_OF: dict[str, Callable[..., tuple[CvssScore, ...]]] = {
     "cve-list": cve_list_scores,
@@ -284,7 +290,9 @@ _DOCUMENT_PREFIX = {
     "rh-cve": "rh-cve",
     "vex": "csaf",
     "ghsa": "osv",
+    "osv-record": "osv",
 }
+_SCORED = frozenset({*_SCORES_OF, *_VENDOR_SCORES_OF, *_CSAF_SCORES_OF})
 # a document that may state several records, read for the one asked for (a CSAF document)
 _MANY_RECORDS = frozenset({"csaf"})
 # a source whose 404 means the document was withdrawn, so the last one is never carried
@@ -360,6 +368,9 @@ _INVESTIGATE_ASSET_NAMES = frozenset(a for work in _INVESTIGATE_ASSETS.values() 
 REACHED_THROUGH = "reached through a base image or an internal library; not listed itself"
 SURFACE = "{} surface: manifest-level, no reachability"
 UNRESOLVED = "not in the SBOM, but these manifests could not be resolved: {}"
+NOT_KEPT = "symbols from the advisory record prepare read; not kept"
+MAX_KEPT_NAMES = 16  # an advisory and the alias or upstream ids its records state, per read
+UNSEARCHABLE = "no candidate the source scan can search; the advisory's symbols read lists them"
 SHARED_FIX = "fix commits not mined: the advisory names several packages they can't tell apart"
 UNKNOWN_COVERAGE = "not in the SBOM, whose coverage is unknown for this ecosystem"
 _UNORDERABLE = "a held version can't be ordered against the advisory's spans"
@@ -528,7 +539,7 @@ class ExposureService:
         portfolio: PortfolioService | None = None,
         clock: Clock | None = None,
         analyzers: Sequence[Step] = (),
-        sources: SourceProvider | None = None,
+        changed_functions: ChangedFunctions | None = None,
         hosts: Mapping[str, str] = DEFAULT_FORGE_HOSTS,
         sbom_tool: ToolProvider[bytes] | None = None,
         findings: FindingService | None = None,
@@ -562,7 +573,7 @@ class ExposureService:
                     f"impact analyzer {getattr(analyzer, 'name', analyzer)!r} declares no cost"
                 )
         self._analyzers = tuple(analyzers)
-        self._sources = sources
+        self._changed_functions = changed_functions
         self._hosts = hosts
         self._sbom_tool = sbom_tool
         self._checkout = checkout
@@ -980,66 +991,145 @@ class ExposureService:
         legacy = identity == (doc["tool"]["name"], doc["tool"]["version"])
         return ManifestScanCoverage(gaps if legacy else None, False, _LEGACY_UNCOVERED)
 
-    def resolve_symbols(self, advisory_id: UUID) -> SymbolResolution:
-        """The functions the advisory's fix touched: what its source publishes (Go's OSV
-        imports), else the changed declarations of the fix commits on it and its aliases."""
+    def resolve_symbols(
+        self, advisory_id: UUID, include_fix_commits: bool = False
+    ) -> SymbolResolution:
+        """The advisory's candidate vulnerable functions, each with its source: what its records
+        publish (Go's OSV imports, RUSTSEC's functions), else what the fix commits on it and its
+        aliases change; `include_fix_commits` reads those commits even when it publishes some.
+        Records come from kept documents only (`ghsa`, `osv-record`; CVSS D35 Q1): a name with
+        none kept is a named gap, never fetched. Inputs for analysis tiers and review."""
         advisory = self.get_advisory(advisory_id)
-        record = self.find_advisory(AdvisoryIdentifier(advisory.identifier))
-        if record is None:
-            raise NotFoundError(f"advisory {advisory.identifier}: unknown to its source")
-        return _published(record) or self._mined(record)
+        names = self._names_of([advisory_id]).get(advisory_id)
+        records, gaps = self._kept_records(names.identifiers if names else (advisory.identifier,))
+        published = _published_in(records)
+        if published is None:
+            return self._mined(records, gaps)
+        if not include_fix_commits:
+            return published.model_copy(update={"gaps": tuple(gaps)})
+        mined = self._mined(records, gaps)
+        symbols = tuple(dict.fromkeys((*published.symbols, *mined.symbols)))
+        # the mined note explains an unresolved answer; published symbols resolve this one
+        update = {"status": SymbolStatus.RESOLVED, "symbols": symbols, "note": None}
+        return mined.model_copy(update=update)
 
-    def _mined(self, record: AdvisoryRecord) -> SymbolResolution:
-        assert self._advisories is not None
-        records, unreadable = [record], 0
-        for name in dict.fromkeys((*record.aliases, *record.upstream)):
-            try:
-                alias = self._advisories.record(name).data
-            except ServiceError:
-                unreadable += 1
-                continue
-            records += [alias] if alias else []
+    def _kept_records(
+        self, names: Iterable[str], keep: bool = False
+    ) -> tuple[list[AdvisoryRecord], list[str]]:
+        """The OSV records kept for these names and every alias or upstream id they state, each
+        read from the source that keeps it; a name with no readable kept document is a gap.
+        `keep` first adds each name's document to its source (`keep_documents`, the impact
+        path's pre-scan): a failed keep is a gap, never a live read of the record."""
+        records: list[AdvisoryRecord] = []
+        gaps: list[str] = []
+        pending, seen, over = list(names), set[str](), list[str]()
+        while pending:
+            fresh = [n for n in dict.fromkeys(pending) if n.upper() not in seen]
+            # third-party records name each other: a chain of aliases is followed to a budget
+            room = max(MAX_KEPT_NAMES - len(seen), 0)
+            fresh, over = fresh[:room], over + fresh[room:]
+            routed = (
+                ("ghsa", ghsa_names(fresh)),
+                ("osv-record", (*cve_names(fresh), *osv_names(fresh))),
+            )
+            pending = []
+            for source, ids in routed:
+                if keep and (wanted := [i for i in ids if i.upper() not in seen]):
+                    gaps += self._keep_named(source, wanted)
+                for name in ids:
+                    if name.upper() in seen:
+                        continue
+                    seen.add(name.upper())
+                    record, gap = self._kept_record(source, name)
+                    if gap is not None:
+                        gaps.append(gap)
+                    if record is not None:
+                        records.append(record)
+                        pending += [*record.aliases, *record.upstream]
+        if over:
+            shown = ", ".join(over[:5]) + (", ..." if len(over) > 5 else "")
+            gaps.append(
+                f"{len(over)} alias or upstream id(s) past {MAX_KEPT_NAMES} unread: {shown}"
+            )
+        return records, gaps
+
+    def _keep_named(self, source: str, names: Sequence[str]) -> list[str]:
+        """Add these names' documents to the source's manifest; each one not kept, a gap."""
+        if source not in self._feed_sources.names():
+            return []  # the read names the unregistered source
+        try:
+            kept = self.keep_documents(source, names)
+        except NotFoundError as e:  # no manifest before the source's first daily refresh
+            return [f"{', '.join(names)}: not kept ({_log_safe(str(e))})"]
+        except (IntegrityError, RepositoryError, ServiceError, ValidationError) as e:
+            # a damaged manifest or store: the read that follows names each document a gap too
+            return [f"{', '.join(names)}: not kept in {source} ({_log_safe(str(e))})"]
+        return [f"{f.identifier}: not kept in {source} ({f.error})" for f in kept.failed]
+
+    def _kept_record(self, source: str, name: str) -> tuple[AdvisoryRecord | None, str | None]:
+        if source not in self._feed_sources.names():
+            return None, f"{name}: the {source} document source is not registered"
+        try:
+            stored = self.stored_document(source, name)
+        except (ValidationError, NotFoundError, IntegrityError, RepositoryError) as e:
+            return None, f"{name}: its kept {source} document is unreadable ({_log_safe(str(e))})"
+        if stored is None:
+            return None, f"{name}: no {source} document kept (keep_documents first); never fetched"
+        try:
+            record = parse_osv(stored.data, f"{source}:{stored.identifier}@{stored.digest}")
+        except ValidationError as e:
+            return None, f"{name}: its kept {source} document is not an OSV record ({e})"
+        if record.identifier.upper() != name.upper():  # a source can answer with another record
+            stated = _log_safe(record.identifier)
+            return None, f"{name}: its kept {source} document states {stated}, not {name}"
+        return record, None
+
+    def _mined(self, records: Sequence[AdvisoryRecord], unkept: Sequence[str]) -> SymbolResolution:
+        gaps = list(unkept)
         commits, pulls = fix_commits(url for r in records for url in r.references)
         if not commits:
-            if unreadable:
-                note = f"{unreadable} alias record(s) unreadable; the fix may be on one of them"
-                return SymbolResolution(status=SymbolStatus.DEGRADED, note=note)
             note = f"{len(pulls)} pull request reference(s), not followed" if pulls else None
-            return SymbolResolution(status=SymbolStatus.NO_FIX_COMMIT, note=note)
-        sources = self._require_sources()
-        found: dict[str, VulnerableSymbol] = {}
-        unread: list[str] = []
+            status = SymbolStatus.DEGRADED if gaps else SymbolStatus.NO_FIX_COMMIT
+            return SymbolResolution(status=status, gaps=tuple(gaps), note=note)
+        reader = self._require_changed_functions()
+        if len(commits) > MAX_FIX_COMMITS:
+            unread = len(commits) - MAX_FIX_COMMITS
+            gaps.append(f"{unread} fix commit(s) past the first {MAX_FIX_COMMITS} unread")
+        reads = []
         for commit in commits[:MAX_FIX_COMMITS]:
             try:
                 repo = HttpsRepoUrl.parse(f"https://{commit.host}/{commit.repo}", self._hosts)
-                files = sources.commit(repo, commit.sha).data.files
-            except (ValidationError, SourceError):
-                unread.append(commit.url)
+            except ValidationError as e:
+                gaps.append(f"{commit.url}: not a readable forge repository ({e})")
                 continue
-            for symbol in changed_functions(commit.url, [(f.filename, f.patch) for f in files]):
-                known = found.get(symbol.symbol)
-                if known is None or symbol.confidence == SymbolConfidence.HIGH:
-                    found[symbol.symbol] = symbol
-        symbols = tuple(sorted(found.values(), key=lambda s: s.symbol))
+            reads.append(reader.read(repo, commit))
+        packages = {(p.ecosystem, p.name) for r in records for p in r.affected}
+        only = next(iter(packages)) if len(packages) == 1 else None
+        owner = {"ecosystem": only[0], "package": only[1]} if only else {}
+        symbols = tuple(dict.fromkeys(s.model_copy(update=owner) for r in reads for s in r.symbols))
+        modules = tuple(dict.fromkeys(m for r in reads for m in r.module_changes))
+        gaps += [g for r in reads for g in r.gaps]
         return SymbolResolution(
             status=SymbolStatus.RESOLVED
             if symbols
             else SymbolStatus.DEGRADED
-            if unread
+            if gaps
             else SymbolStatus.NO_SYMBOLS_IN_DIFF,
             symbols=symbols,
+            module_changes=modules,
             fix_commits=tuple(c.url for c in commits[:MAX_FIX_COMMITS]),
-            note=f"unreadable: {', '.join(unread)}"
-            if unread
-            else None
-            if symbols
+            gaps=tuple(dict.fromkeys(gaps)),
+            note=None
+            if symbols or gaps
+            else "module-level changes only"
+            if modules
             else "no changed function: likely a data fix (deny-list, table, version bump)",
         )
 
-    def _require_sources(self) -> SourceProvider:
-        if self._sources is None:
+    def _require_changed_functions(self) -> ChangedFunctions:
+        if self._changed_functions is None:
             raise ConfigError("fix-commit symbols need a source provider (Context wires the forge)")
-        return self._sources
+        return self._changed_functions
 
     def prepare(
         self,
@@ -1203,24 +1293,53 @@ class ExposureService:
             # This package's symbols only; govulncheck carries its own: Go never mines commits.
             # Fix commits are the advisory's, so they speak for a package only when it is the
             # advisory's one package.
+            # Published symbols are this package's, from kept documents like the fix commits.
             scoped = record.model_copy(update={"affected": (package,)})
-            found = _published(scoped) or (
-                None
+            names = (record.identifier, *record.aliases, *record.upstream)
+            kept, unkept = self._kept_records(names, keep=True)
+            # Owner decision: with no kept record of its own, the advisory's in-hand record
+            # stands in (development's read), marked as never kept; aliases are never read live.
+            own = any(r.identifier.upper() == record.identifier.upper() for r in kept)
+            records = kept if own else [record, *kept]
+            published = _published_in([_scoped_to(r, package) for r in records])
+            # fix commits speak for this package only from records naming no other package
+            minable, foreign = _for_package(records, package)
+            found = (
+                published.model_copy(update={"gaps": tuple(unkept)})
+                if published
+                else (
+                    SymbolResolution(status=SymbolStatus.DEGRADED, gaps=tuple(unkept))
+                    if unkept
+                    else None
+                )
                 if package.ecosystem == Ecosystem.GO
-                else self._mined(record)
+                else self._mined(minable, [*unkept, *foreign])
                 if len(record.affected) == 1
-                else SymbolResolution(status=SymbolStatus.DEGRADED, note=SHARED_FIX)
+                else SymbolResolution(
+                    status=SymbolStatus.DEGRADED, note=SHARED_FIX, gaps=tuple(unkept)
+                )
             )
+            # marked only for symbols the in-hand record alone supplied, never a kept alias's
+            fell_back = not own and found is not None and _from_in_hand(found, record, kept)
+            if fell_back and found is not None:
+                note = "; ".join(n for n in (NOT_KEPT, found.note) if n)
+                found = found.model_copy(update={"note": note})
             symbols = _with_judged(found, judged)
             installed = in_manifest or in_images
             query = ImpactQuery(
                 advisory=scoped,
                 package=package,
                 version=Version(installed[0].version) if installed else None,
-                symbols=tuple(s.symbol for s in symbols.symbols) if symbols else (),
+                symbols=tuple(s.symbol for s in _offered(symbols)),
             )
             evidence, ran = self._analyze(query, checkout, evidence, sha)
             tiers += ran
+            if fell_back:
+                # the stored record says so too: the artifact keeps evidence notes, not the note
+                kept_gaps = f"{len(unkept)} keep gap(s), first: {unkept[0]}" if unkept else None
+                fallback = f"{NOT_KEPT} ({kept_gaps})" if kept_gaps else NOT_KEPT
+                joined = "; ".join(n for n in (evidence.notes, fallback) if n)
+                evidence = evidence.model_copy(update={"notes": joined})
         return ImpactInput(
             subject=subject,
             findings=FindingContext(),
@@ -1231,7 +1350,7 @@ class ExposureService:
             evidence=evidence,
             products=tuple(p.slug for p in portfolio.list_products_shipping(repository_ref_id)),
             tiers=tuple(tiers),
-            symbols=symbols,
+            symbols=_searched(symbols),
         )
 
     def _analyze(
@@ -1982,18 +2101,17 @@ class ExposureService:
         self, run_order_id: UUID | None = None
     ) -> list[AdvisoryDocumentsRefresh]:
         """Keep the documents for every advisory a finding names, from each registered source:
-        CVE ids to the CVE List, NVD and the vendor sources, GHSA ids to `ghsa`. A failed source
+        CVE ids to the CVE List, NVD and the vendor sources, GHSA ids to `ghsa`, OSV's own ids
+        (RUSTSEC-, GO-, ...) to `osv-record`. A failed source
         keeps its last manifest and says why (`ok` false); when every source asked fails, it
         raises."""
         linked = self._names_of(self._findings.linked_advisory_ids())
         names = list(linked.values())
-        cves = sorted({c for n in names for c in n.cves})
-        ghsas = sorted({g for n in names for g in n.ghsas})
         outcomes = []
-        for source, kind in _ADVISORY_DOCUMENT_SOURCES.items():
+        for source in _ADVISORY_DOCUMENT_SOURCES:
             if source not in self._feed_sources.names():
                 continue  # not registered, or `access: disabled`
-            identifiers = cves if kind == "cve" else ghsas
+            identifiers = sorted({i for n in names for i in _names_for(source, n)})
             if not identifiers:
                 outcomes.append(AdvisoryDocumentsRefresh(source=source, requested=0))
                 continue
@@ -2072,7 +2190,12 @@ class ExposureService:
             return self._advisory_cvss.read(uow, advisory_ids)
 
     def _document_sources(self) -> list[str]:
-        return [s for s in _ADVISORY_DOCUMENT_SOURCES if s in self._feed_sources.names()]
+        """The registered sources the CVSS build scores (`osv-record` keeps records, no score)."""
+        return [
+            s
+            for s in _ADVISORY_DOCUMENT_SOURCES
+            if s in _SCORED and s in self._feed_sources.names()
+        ]
 
     def _record_advisory_cvss(
         self, linked: Mapping[UUID, AdvisoryNames], run_order_id: UUID | None
@@ -4173,8 +4296,10 @@ class ExposureService:
             for source, snapshot in latest.items()
             if snapshot is not None
         ]
-        if built is not None:
-            statuses.append(self._build_status(built, latest, min(ages.values())))
+        scored = [s for s in sources if s in _SCORED]  # the build ages with what it scores
+        if built is not None and scored:
+            documents = {s: latest[s] for s in scored}
+            statuses.append(self._build_status(built, documents, min(ages[s] for s in scored)))
         return statuses
 
     def _build_status(
@@ -5449,18 +5574,80 @@ def _exposure_candidate(
     )
 
 
-def _published(record: AdvisoryRecord) -> SymbolResolution | None:
-    symbols = tuple(
-        VulnerableSymbol(
-            symbol=symbol,
-            source=SymbolSource.PUBLISHED,
-            confidence=SymbolConfidence.HIGH,
-            reference=package.symbol_sources.get(symbol, record.source),
-        )
-        for package in record.affected
-        for symbol in package.symbols
-    )
-    return SymbolResolution(status=SymbolStatus.RESOLVED, symbols=symbols) if symbols else None
+def _published_in(records: Sequence[AdvisoryRecord]) -> SymbolResolution | None:
+    """What the kept records publish, each symbol once, citing the first record stating it."""
+    symbols: dict[tuple[str, Ecosystem, str], VulnerableSymbol] = {}
+    for record in records:
+        for package in record.affected:
+            for symbol in package.symbols:
+                symbols.setdefault(
+                    (symbol, package.ecosystem, package.name),
+                    VulnerableSymbol(
+                        symbol=symbol,
+                        source=SymbolSource.PUBLISHED,
+                        confidence=SymbolConfidence.HIGH,
+                        reference=record.source,
+                        ecosystem=package.ecosystem,
+                        package=package.name,
+                    ),
+                )
+    if not symbols:
+        return None
+    return SymbolResolution(status=SymbolStatus.RESOLVED, symbols=tuple(symbols.values()))
+
+
+def _for_package(
+    records: Sequence[AdvisoryRecord], package: AffectedPackage
+) -> tuple[list[AdvisoryRecord], list[str]]:
+    """The records whose fix commits may speak for the package (those naming no other package),
+    and a gap for each record with fix commits that names another."""
+    key = (package.ecosystem, package.name)
+    minable, gaps = [], []
+    for record in records:
+        others = sorted({f"{p.ecosystem}/{p.name}" for p in record.affected} - {"/".join(key)})
+        if not others:
+            minable.append(record)
+        elif fix_commits(record.references)[0]:
+            named = ", ".join(others)
+            gaps.append(f"{record.identifier}: fix commits not mined; it names {named}")
+    return minable, gaps
+
+
+def _from_in_hand(
+    found: SymbolResolution, record: AdvisoryRecord, kept: Sequence[AdvisoryRecord]
+) -> bool:
+    """Whether a symbol came from the in-hand record alone: one it publishes, or one mined from
+    a fix commit only it references."""
+    kept_commits = {c.url for c in fix_commits(u for r in kept for u in r.references)[0]}
+    own_commits = {c.url for c in fix_commits(record.references)[0]} - kept_commits
+    return any(s.reference == record.source or s.reference in own_commits for s in found.symbols)
+
+
+def _scoped_to(record: AdvisoryRecord, package: AffectedPackage) -> AdvisoryRecord:
+    """The record as it speaks for one package: that package's entry only."""
+    key = (package.ecosystem, package.name)
+    affected = tuple(p for p in record.affected if (p.ecosystem, p.name) == key)
+    return record.model_copy(update={"affected": affected})
+
+
+def _offered(found: SymbolResolution | None) -> tuple[VulnerableSymbol, ...]:
+    """What the source scan is given: every candidate but a brace-fallback guess (low)."""
+    symbols = found.symbols if found else ()
+    return tuple(s for s in symbols if s.confidence is not SymbolConfidence.LOW)
+
+
+def _searched(found: SymbolResolution | None) -> SymbolResolution | None:
+    """The symbols an impact record states: those the source scan searched. Guesses and names
+    with no call syntax stay on the advisory's /symbols read."""
+    if found is None:
+        return None
+    kept = tuple(s for s in _offered(found) if call_name(s.symbol) is not None)
+    if kept == found.symbols:
+        return found
+    if kept:
+        return found.model_copy(update={"symbols": kept})
+    note = "; ".join(n for n in (found.note, UNSEARCHABLE) if n)  # a not-kept mark stays
+    return found.model_copy(update={"status": SymbolStatus.DEGRADED, "symbols": (), "note": note})
 
 
 def _with_judged(found: SymbolResolution | None, judged: Sequence[str]) -> SymbolResolution | None:
@@ -5721,8 +5908,9 @@ class AdvisoryCvssReader:
 
 
 def _names_for(source: str, advisory: AdvisoryNames) -> tuple[str, ...]:
-    """The advisory's names a document source is asked for: its CVEs, or its GHSAs."""
-    return advisory.cves if _ADVISORY_DOCUMENT_SOURCES[source] == "cve" else advisory.ghsas
+    """The advisory's names a document source is asked for: its CVEs, GHSAs or OSV ids."""
+    kind = _ADVISORY_DOCUMENT_SOURCES[source]
+    return {"cve": advisory.cves, "ghsa": advisory.ghsas, "osv": advisory.osv_ids}[kind]
 
 
 def _documents_feed(source: str) -> str:

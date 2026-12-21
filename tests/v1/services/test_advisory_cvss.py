@@ -662,3 +662,20 @@ def test_a_retry_of_the_build_that_kept_the_same_scores_restores_its_lost_bytes(
     assert world.builds() == builds
     assert canonical.id is not None
     assert world.service().advisory_cvss([canonical.id]).scores[canonical.id]  # reads again
+
+
+def test_a_stale_osv_record_manifest_never_ages_the_build_it_doesnt_score(
+    engine: Engine,  # noqa: F811
+) -> None:
+    world = World(engine, sources=("nvd", "ghsa", "osv-record"))
+    rustsec = "https://osv.test/v1/vulns/RUSTSEC-2021-0003"
+    finding(world.engine, advisory(world.engine, LOG4SHELL_GHSA, LOG4SHELL, "RUSTSEC-2021-0003").id)
+    world.serve_log4shell()
+    world.http.answers[rustsec] = json.dumps({"id": "RUSTSEC-2021-0003"}).encode()
+    world.service().refresh_advisory_documents()
+    world.at = AT + timedelta(days=2)
+    world.http.answers[rustsec] = ServiceError("HTTP 503", status=503)  # keeps its day-0 manifest
+    world.service().refresh_advisory_documents()
+    statuses = {s.name: s for s in world.service().feed_statuses()}
+    assert statuses["osv-record-documents"].fetched_at == AT  # still listed, as its own feed
+    assert statuses[ADVISORY_CVSS_FEED].fetched_at == world.at  # aged by nvd and ghsa only

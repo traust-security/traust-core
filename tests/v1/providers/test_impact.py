@@ -24,8 +24,10 @@ from traust_core.v1.providers.analysis import AnalysisRequest
 from traust_core.v1.providers.clock import FixedClock
 from traust_core.v1.providers.impact import (
     GO_LIST_MAX_OUTPUT_BYTES,
+    UNSEARCHED,
     GovulncheckAnalyzer,
     SourceScanAnalyzer,
+    call_name,
     go_packages_for,
     govulncheck_reach,
     source_files,
@@ -497,6 +499,31 @@ def test_symbol_usage_matches_the_bare_callable_name(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("source", "imports", "usage"),
+    [
+        ("use smallvec::SmallVec;\nfn f(v: &mut SmallVec<[u8; 4]>) { v.insert_many(0, it); }\n",
+         "imports_found", "symbols_used"),
+        ("fn f() { smallvec::SmallVec::insert_many(&mut v, 0, it); }\n",
+         "imports_not_found", "symbols_used"),
+        ("use smallvec::SmallVec;\nfn f(v: &mut SmallVec<[u8; 4]>) { v.push(1); }\n",
+         "imports_found", "symbols_not_found"),
+    ],
+)  # fmt: skip
+def test_a_rustsec_path_is_matched_by_its_last_segment_and_the_crate_is_the_import(
+    tmp_path: Path, source: str, imports: str, usage: str
+) -> None:
+    write(tmp_path, {"src/main.rs": source})
+    rust = query(
+        name="smallvec", ecosystem=Ecosystem.CARGO, symbols=("smallvec::SmallVec::insert_many",)
+    )
+    found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(rust, tmp_path), ())
+    assert (found.evidence.source_import_scan, found.evidence.symbol_usage_scan) == (
+        imports,
+        usage,
+    )
+
+
 def test_nuget_has_no_import_scan_only_symbol_usage(tmp_path: Path) -> None:
     write(tmp_path, {"src/A.cs": "JsonConvert.DeserializeObject(x);\n"})
     found = SourceScanAnalyzer(FixedClock(AT)).run(
@@ -517,3 +544,75 @@ def test_nuget_has_no_import_scan_only_symbol_usage(tmp_path: Path) -> None:
 def test_source_files_skip_vendored_trees(tmp_path: Path) -> None:
     write(tmp_path, {"a.go": "", "vendor/b.go": "", "x/.git/c.go": "", "x/node_modules/d.go": ""})
     assert [p.name for p in source_files(tmp_path, (".go",))] == ["a.go"]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "name"),
+    [
+        ("org.lib.Parser#parse", "parse"),
+        ("org.lib.Parser#<init>", "Parser"),
+        ("org.lib.Outer$Inner#<init>", "Inner"),
+        ("org.lib.Parser#<clinit>", None),
+        ("Rack::Utils#[]", None),
+        ("Rack::Utils#==", None),
+        ("Rack::Utils.escape", "escape"),
+        ("Hash#empty?", "empty?"),
+        ("Exiv2::Reader::operator()", None),
+        ("Exiv2::Reader::~Reader", None),
+        ("smallvec::SmallVec::insert_many", "insert_many"),
+        ("lib.jquery.$", "$"),
+        ("lib.util.$get", "$get"),
+        ("Model#save!", "save!"),
+        ("Model#valid?", "valid?"),
+        ("pkg.mod.λ", "λ"),
+        ("pkg.mod.naïve_parse", "naïve_parse"),
+        ("Rack::Utils#?", None),
+        ("Model#name=", None),
+        ("pkg.mod.", None),
+    ],
+)
+def test_call_name_is_how_a_call_to_the_symbol_is_written(symbol: str, name: str | None) -> None:
+    assert call_name(symbol) == name
+
+
+def test_symbols_with_no_call_syntax_are_noted_and_never_searched(tmp_path: Path) -> None:
+    write(tmp_path, {"lib/a.rb": "require 'rack'\nx = params[:id]\nputs x == 1\n"})
+    rack = query(
+        name="rack", ecosystem=Ecosystem.RUBY, symbols=("Rack::Utils#[]", "Rack::Utils#==")
+    )
+    found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(rack, tmp_path), ())
+    assert found.evidence.symbol_usage_scan is None
+    assert found.note == f"{UNSEARCHED}: Rack::Utils#[], Rack::Utils#=="
+
+
+@pytest.mark.parametrize(
+    ("source", "usage"),
+    [
+        ("class Parser {\n    public Parser(String s) { }\n}\n", "symbols_not_found"),
+        ("class App { Object f() { return new Parser(x); } }\n", "symbols_used"),
+        ("class App { Object f() { return new org.lib.Parser(x); } }\n", "symbols_used"),
+        ("class App { Object f() { return new Parser<>(x); } }\n", "symbols_used"),
+        ("class App { Object f() { return new Parser<Map<K, V>>(x); } }\n", "symbols_used"),
+        ("class App { Object f() { return xs.map(Parser::new); } }\n", "symbols_used"),
+        ("class App { Object f() { return parser(x); } }\n", "symbols_not_found"),
+    ],
+)
+def test_a_constructor_is_matched_by_its_invocation_never_a_same_named_declaration(
+    tmp_path: Path, source: str, usage: str
+) -> None:
+    write(tmp_path, {"src/App.java": source})
+    java = query(name="org.lib:lib", ecosystem=Ecosystem.MAVEN, symbols=("org.lib.Parser#<init>",))
+    found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(java, tmp_path), ())
+    assert found.evidence.symbol_usage_scan == usage
+
+
+@pytest.mark.parametrize(
+    ("symbol", "source"),
+    [("pkg.mod.λ", "from lib import λ\nλ(1)\n"), ("lib.$get", "$get(1)\n")],
+)
+def test_unicode_and_dollar_names_are_searched(tmp_path: Path, symbol: str, source: str) -> None:
+    write(tmp_path, {"app/a.py": source, "web/a.js": source})
+    for name, ecosystem in (("lib", Ecosystem.PYPI), ("lib", Ecosystem.NPM)):
+        scan = query(name=name, ecosystem=ecosystem, symbols=(symbol,))
+        found = SourceScanAnalyzer(FixedClock(AT)).run(AnalysisRequest(scan, tmp_path), ())
+        assert found.evidence.symbol_usage_scan == "symbols_used", (symbol, ecosystem)
