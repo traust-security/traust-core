@@ -229,7 +229,11 @@ def test_a_decision_body_naming_a_severity_level_is_refused(
 def test_a_restatement_body_naming_a_severity_level_is_refused(
     context: Context, client: TestClient
 ) -> None:
-    decision = seed_decision(context)
+    with SqlTraustUnitOfWork(context.database) as uow:  # a pre-D16 level it would change
+        decision = Seed(uow).decision(
+            actor="human:analyst@example.com", validity="confirmed", severity="high"
+        )
+        uow.commit()
     refused = client.post(
         f"/v1/decisions/{decision.id}/restatement",
         json={**RESTATE, "severity": "low"},

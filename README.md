@@ -716,9 +716,25 @@ scanner's) by `effective`'s order.
   report stated a score its vector computes) and `conflict` (two different authorities' scored
   statements of one 3.x version in different bands).
 - **The effective severity.** When an authority's statement is selected, the finding counts at
-  its band (`basis: authority`), unless a severity decision stands (`judgement`, D20); otherwise
-  the order is as before: the computed band of the report's vector, a judgement, the scanner's
-  word, unrated. Evidence-only admission of decisions is the CVSS remediation plan's step 7.
+  its band (`basis: authority`), unless a pre-D16 level stands (`judgement`, D20); otherwise
+  the order is as before: the computed band of the report's vector, a pre-D16 level, the
+  scanner's word, unrated. An applied challenged vector comes first (D13, D17).
+- **No severity without evidence (D16).** No decision records a severity level: the decide door
+  (`RecordDecision`, REST `DecisionBody`) and a restatement take none (a body naming one is a
+  422), and every decision write (`state_history.record`) refuses one. A cloud-config audit's
+  rubric level is its occurrence's reported level (`scanner`); an older audit's level, recorded
+  as its own decision, is read the same way. A validation's level-only `severity_validation.proposal`
+  changes nothing and opens no review. A level a person recorded before D16 keeps applying as
+  `judgement` and has one `severity_without_evidence` review (data channel `0008` opens them and
+  restamps every finding). It holds until its replacement applies, and the review settles then:
+  - an administrator's restatement carrying `challenged_cvss_vector` (an override, shaped as a
+    challenge of the published Base and scored by the calculator) or `clear_severity` (only that
+    level goes; validity and resolution stay). A raise applies at once; a lowering waits for one
+    of the restatement's approvers to countersign, and the restatement must name one. An override
+    is countersigned with its vector (the decide door); a clear that lowers keeps the level until
+    a countersign door for clears exists.
+    A restatement for another field carries the level, and the review, to the new row;
+  - a machine lane's challenged vector, when it applies.
 - **The score.** `FindingView.cvss_score` is the selected statement's score, else the report's;
   `cvss_source` says who stated it, null exactly when the score is. `sla_due` (with its CVSS
   floor), sorting, the risk index (today's scores in every bucket), the rollup's top findings
@@ -1639,8 +1655,9 @@ and `id` descending; consumers need not fetch or walk assessment history.
 Direct human judgements use `services.findings.decisions.decide(RecordDecision(...), principal)`.
 Authenticate with `services.identity.authenticate(Credential(token=...))`; the service requires a
 verified human, derives the actor from that principal and supplies the clock time when omitted.
-`RecordDecision` requires `finding_id`, a meaningful rationale and at least one selected validity,
-resolution or severity. Evidence grade, source channel, repository refs, artifact and judgement
+`RecordDecision` requires `finding_id`, a meaningful rationale and at least one selected validity
+or resolution, or the pending challenged vector it countersigns; it carries no severity level
+(D16). Evidence grade, source channel, repository refs, artifact and judgement
 time are optional. New writes accept only canonical contract enums, including
 `SourceChannel.INTERACTIVE` for a local direct statement.
 
@@ -1652,7 +1669,8 @@ Weaker or ungraded claims cannot override stronger proof. Verified-human risk ac
 governance closure, not proof of a fix: it can close an earlier technical disposition without
 changing its validity or inventing an evidence grade. An administrator's correction uses
 `restate(Restatement(...), principal)`, retaining authority, ticket, rationale and independent
-approver gates; a retried correction is authorized before deduplication.
+approver gates; a retried correction is authorized before deduplication. A restatement changes a
+severity only through the calculator: `challenged_cvss_vector` or `clear_severity` (D16).
 
 `services.findings.list(FindingFilter(...), PageRequest(...))` pages the same folded
 state as `get` and `baseline`, including locations, CWE identifiers and taxonomy labels.
