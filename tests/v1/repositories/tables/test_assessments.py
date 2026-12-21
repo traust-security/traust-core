@@ -650,6 +650,27 @@ def test_an_assessments_newest_occurrence_lead(seed: Seed) -> None:
     assert seed.uow.occurrences.newest_lead(seed.assessment().id) is None
 
 
+def test_a_findings_newest_occurrence_lead(seed: Seed) -> None:
+    finding = seed.finding()
+    assert seed.uow.occurrences.newest_lead_for_finding(finding.id) is None
+    seed.occurrence(finding, seed.assessment())
+    lead = seed.uow.occurrences.newest_lead_for_finding(finding.id)
+    assert lead is not None and lead <= timedelta(0)
+    assert seed.uow.occurrences.newest_lead_for_finding(seed.finding().id) is None
+
+
+def test_occurrences_located_before_an_instant(seed: Seed) -> None:
+    """`located(before=...)` counts only places written before that instant."""
+    placed, bare = seed.occurrence(), seed.occurrence()
+    location = seed.location(placed)
+    assert location.created_at is not None
+    ids = [placed.id, bare.id]
+    assert seed.uow.locations.located(ids) == {placed.id}
+    assert seed.uow.locations.located(ids, before=location.created_at) == set()
+    later = location.created_at + timedelta(milliseconds=1)  # SQLite keeps milliseconds
+    assert seed.uow.locations.located(ids, before=later) == {placed.id}
+
+
 def test_census_by_ids_carries_the_line_columns(seed: Seed) -> None:
     """(id, repository_ref_id, baseline_assessment_id) in bounded batches: the census
     folds decision lines without a model per assessment."""

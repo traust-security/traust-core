@@ -403,19 +403,8 @@ class FindingIntake:
         *,
         advisories: StoredAdvisories | None = None,
     ) -> list[frozenset[UUID]]:
-        """Each report or scan row's admitted findings, in row order: empty for a row that
-        identifies none, one for a bound row. Computed from the stored document, never from
-        today's feed (D31): a row's child is the exposure its stated dependency was filed
-        under, read as the store held it at the audit (`with_exposures(as_of=...)`); its base,
-        its own path identity. The child, else the base: the first that names an admitted
-        finding binds. Each, under every URL the repository has had, is looked up exactly
-        among the identities the findings this assessment admitted held when it was admitted
-        (`identities_at`: a recorded move's `from` for a report admitted before it) and
-        retained claims'. A distro row naming none falls back to its key with no distribution
-        (`_variants`), as a report admitted before distributions were keyed names its finding.
-        An identity the current rules can't compute is no candidate (recording couldn't have
-        used it either); a row with none raises `UnboundRowError`. Identities are read once
-        for the whole document, not per row."""
+        """Each report or scan row's admitted findings, in row order (README "A row's finding"):
+        its child as of its audit, else its base; empty for a row held for review (C3)."""
         assert assessment.id is not None and assessment.created_at is not None
         admitted_at = self._admitted_at(assessment)
         admitted = set(admitted_at)
@@ -461,9 +450,9 @@ class FindingIntake:
                     except ValidationError as error:
                         refused = error
                         continue
+                    # a child naming nothing is held for review: never its base (a sibling's)
                     found, legacy = bound, legacy | older
-                    if bound:
-                        break
+                    break
                 if found is None:
                     raise UnboundRowError(
                         f"assessment {assessment.id}: row {len(named)} has no identity"

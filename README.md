@@ -1246,8 +1246,8 @@ admitted. An occurrence that no report row identifies is an integrity error.
 `from_fingerprint`, `to_fingerprint_algo`, `to_fingerprint` and `move_assessment_id`, the held
 audit the step is settled from), beside the person's decision and proved in the ledger in the
 move's transaction; its `statement_key` covers the five and its time. A move's audit is an
-assessment of the finding's own repository; another repository's is refused. A row's child,
-then its base (below), under every URL the repository has had, is looked up exactly among the
+assessment of the finding's own repository; another repository's is refused. A row's own
+identity (below), under every URL the repository has had, is looked up exactly among the
 identities the findings its assessment admitted held when it was admitted, and retained
 claims'. A move applies to its own audit's report and to a report that admitted the finding
 after the move's decision, its settlement (the occurrence's time); any other report reads the
@@ -1310,15 +1310,30 @@ as the store held it at the audit (`with_exposures(as_of=...)`, `StoredAdvisorie
 advisory name and each package link dated strictly before the audit's `created_at`. Advisories
 and links are append-only (contracts `0012`), and the recording lock's clock invariant dates
 every link a recording read before its audit and every later one after it, so that read is the
-recording's own. Its base is its own path identity, plus the older-report key above. The child,
-else the base: the first that names an admitted finding binds, so a row filed as its exposure
-never also names the path finding a sibling at its path and weakness was filed as. An exact
+recording's own. Its base is its own path identity, plus the older-report key above. A row binds
+through its own identity, the child when it has one, else the base; a row whose identity names
+no admitted finding is held for review and binds nothing, never its base (the path finding a
+sibling at its path and weakness was filed as). An exact
 retry of a report or vuln scan is told apart before any feed is read and returns its rows as
 bound, admitting and holding nothing again. Validation binds a security-audit row through this
 read alone; a stated stamp was checked at recording, and a settled move since leaves it the
-finding's `from`. Audits recorded before this read get no fallback. Until held rows are derived
-(C3), a row held for its rebaseline review whose sibling sits at its path and weakness can bind
-that sibling through its base, as before.
+finding's `from`. Audits recorded before this read get no fallback.
+
+**Held rows (D49, PR-C's C3).** Which rows a re-audit held for a rebaseline review is derived
+from what is stored, never recorded and never read from today's findings or feed
+(`FindingService._held`). An audit holds under its finding's newest rebaseline review opened by
+its intake (a hold reuses the pending review, else opens the next). Its held rows are the moves
+the ladder proposes for that finding as of the audit's intake: each row's identity as the store
+held its advisory and links before the audit (`with_exposures(as_of=...)`), and the
+repository's findings as they stood just before it (`_previous`: findings, occurrences,
+locations, weaknesses, claims and decisions written before the audit's `created_at`, each
+finding on its identity then, `identities_at`). Only a row that binds no finding its audit
+admitted is held: a row an older flow admitted, or one settled since, binds its finding and is
+never held again. So settling reads exactly the rows held whatever order reviews settle in, a
+feed change after a hold leaves them as they were, and settling again admits nothing. Settling
+first waits until the database clock has passed every report that admitted the finding, else
+is refused, to retry. A review pending since before C2 settles its audits through the same
+derivation; audits recorded before C2 get no fallback.
 
 For triage assessments, `AssessmentService` delegates to
 `FindingDecisions.intake_bindings`. That owner verifies the original triage artifact

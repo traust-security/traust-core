@@ -63,11 +63,25 @@ class ClaimFold:
     claim: FindingClaim | None
 
 
-def claim_fold(claims: Sequence[ApprovedClaim], as_of: datetime | None) -> ClaimFold | None:
-    """None when the finding has no accepted claims at all."""
+def claim_fold(
+    claims: Sequence[ApprovedClaim],
+    as_of: datetime | None,
+    *,
+    recorded_before: datetime | None = None,
+) -> ClaimFold | None:
+    """None when the finding has no accepted claims at all, or (`recorded_before`) none accepted
+    before that instant: its reader restores the pre-claim finding itself."""
     if not claims:
         return None
-    current = [claim for claim in claims if as_of is None or claim.decision.occurred_at <= as_of]
+    cut = recorded_before
+    current = [
+        claim
+        for claim in claims
+        if (as_of is None or claim.decision.occurred_at <= as_of)
+        and (cut is None or (claim.decision.created_at or cut) < cut)
+    ]
+    if not current and cut is not None:
+        return None
     if current:
         newest = current[-1].claim
         return ClaimFold(

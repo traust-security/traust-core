@@ -74,6 +74,8 @@ class FindingFacts:
     dropped: Mapping[UUID, Sequence[DroppedMetric]] = field(default_factory=dict)
     # the package each advisory finding is filed against, which a vendor's scope matches (D2)
     packages: Mapping[UUID, FindingPackage] = field(default_factory=dict)
+    # rows written at or after it are left out, the locations a view reads included
+    recorded_before: datetime | None = None
 
     @classmethod
     def load(
@@ -87,18 +89,29 @@ class FindingFacts:
         objects: ObjectStore | None = None,
         census: bool = False,
         cvss: AdvisoryCvssReader | None = None,
+        recorded_before: datetime | None = None,
     ) -> FindingFacts:
         """Decisions made after `until` are left out; every occurrence is kept. A census
-        load leaves the cwes unread — counting views never read them."""
+        load leaves the cwes unread — counting views never read them. `recorded_before` keeps
+        only the rows written before that instant, as the store held them then."""
+
+        def kept(created_at: datetime | None) -> bool:
+            return recorded_before is None or (created_at or recorded_before) < recorded_before
+
         ids = [f.id for f in findings if f.id is not None]
         decisions: defaultdict[UUID, list[Decision]] = defaultdict(list)
         for d in uow.decisions.list_for_findings(ids, until=until, read_budget=read_budget):
-            decisions[d.finding_id].append(d)
+            if kept(d.created_at):
+                decisions[d.finding_id].append(d)
         # A claim correction rewrote the finding row, so the claim chain is needed even when
         # its acceptance falls after `until` (the view then restores the pre-claim base).
         # The id set is one narrow distinct query, not the unbounded decision history.
         corrected = set(uow.decisions.list_finding_ids_with_claims()) & set(ids)
-        occurrences = uow.occurrences.list_for_findings(ids, read_budget=read_budget)
+        occurrences = [
+            o
+            for o in uow.occurrences.list_for_findings(ids, read_budget=read_budget)
+            if kept(o.created_at)
+        ]
         assessments = AssessmentLog(uow).list_by_ids(
             {o.assessment_id for o in occurrences}
             | {d.assessment_id for ds in decisions.values() for d in ds if d.assessment_id},
@@ -110,7 +123,13 @@ class FindingFacts:
             reported[o.finding_id].append(o)
         cwes: defaultdict[UUID, list[str]] = defaultdict(list)
         if not census:
-            links = uow.finding_cwes.list_for_findings(ids, read_budget=read_budget) if ids else []
+            links = [
+                fc
+                for fc in (
+                    uow.finding_cwes.list_for_findings(ids, read_budget=read_budget) if ids else []
+                )
+                if kept(fc.created_at)
+            ]
             names = {
                 c.id: c.identifier
                 for c in uow.cwes.list_by_ids({fc.cwe_id for fc in links}, read_budget=read_budget)
@@ -177,6 +196,7 @@ class FindingFacts:
             packages=finding_packages(
                 uow, cvss, [f for f in findings if f.advisory_id is not None]
             ),
+            recorded_before=recorded_before,
         )
 
     def dropped_metrics(self, disposition: Disposition | None) -> Sequence[DroppedMetric]:
