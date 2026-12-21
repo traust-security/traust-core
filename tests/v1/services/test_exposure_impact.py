@@ -2203,3 +2203,27 @@ def test_a_failed_keep_for_a_go_advisory_keeps_its_published_symbols_marked_neve
     gaps = prepared.symbols.gaps
     assert gaps[0].startswith(f"{GHSA}: not kept (ghsa: no documents kept yet")
     assert unkept(GHSA, "ghsa") in gaps  # the record itself was never kept, nor read live
+
+
+def test_the_stored_impact_record_says_fallback_symbols_were_not_kept(
+    engine: Engine, tmp_path: Path
+) -> None:
+    advisory = maven("GHSA-223g-cccc-cccc", references=(FIX,))
+    prepared, _ = prepared_from(engine, tmp_path, advisory, kept=DAILY, served={})
+    doc = prepared.document("1")
+    assert doc.metadata.vulnerable_symbols == ("org.lib.Parser#parse",)
+    [repo] = doc.repos
+    assert (
+        f"{NOT_KEPT} (2 keep gap(s), first: GHSA-223g-cccc-cccc: not kept in ghsa (HTTP 404))"
+        in repo.evidence.notes
+    )
+
+
+def test_a_kept_advisorys_stored_impact_record_carries_no_not_kept_note(
+    engine: Engine, tmp_path: Path
+) -> None:
+    advisory = maven("GHSA-223h-cccc-cccc", references=(FIX,))
+    served = {advisory.identifier: osv_document(advisory)}
+    prepared, _ = prepared_from(engine, tmp_path, advisory, kept=DAILY, served=served)
+    [repo] = prepared.document("1").repos
+    assert NOT_KEPT not in (repo.evidence.notes or "")

@@ -1330,6 +1330,12 @@ class ExposureService:
             )
             evidence, ran = self._analyze(query, checkout, evidence, sha)
             tiers += ran
+            if found is not None and not own:
+                # the stored record says so too: the artifact keeps evidence notes, not the note
+                kept_gaps = f"{len(unkept)} keep gap(s), first: {unkept[0]}" if unkept else None
+                fallback = f"{NOT_KEPT} ({kept_gaps})" if kept_gaps else NOT_KEPT
+                joined = "; ".join(n for n in (evidence.notes, fallback) if n)
+                evidence = evidence.model_copy(update={"notes": joined})
         return ImpactInput(
             subject=subject,
             findings=FindingContext(),
