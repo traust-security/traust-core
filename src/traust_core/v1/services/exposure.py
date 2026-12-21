@@ -1317,7 +1317,9 @@ class ExposureService:
                     status=SymbolStatus.DEGRADED, note=SHARED_FIX, gaps=tuple(unkept)
                 )
             )
-            if found is not None and not own:
+            # marked only when the in-hand record did supply symbols
+            fell_back = not own and found is not None and bool(found.symbols)
+            if fell_back and found is not None:
                 note = "; ".join(n for n in (NOT_KEPT, found.note) if n)
                 found = found.model_copy(update={"note": note})
             symbols = _with_judged(found, judged)
@@ -1330,7 +1332,7 @@ class ExposureService:
             )
             evidence, ran = self._analyze(query, checkout, evidence, sha)
             tiers += ran
-            if found is not None and not own:
+            if fell_back:
                 # the stored record says so too: the artifact keeps evidence notes, not the note
                 kept_gaps = f"{len(unkept)} keep gap(s), first: {unkept[0]}" if unkept else None
                 fallback = f"{NOT_KEPT} ({kept_gaps})" if kept_gaps else NOT_KEPT
