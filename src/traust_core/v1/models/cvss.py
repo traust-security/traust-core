@@ -16,7 +16,7 @@ from urllib.parse import SplitResult, unquote, urlsplit
 from uuid import UUID
 
 import pydantic
-from cvss import CVSS3, CVSS4
+from cvss import CVSS2, CVSS3, CVSS4
 from cvss.exceptions import CVSSError
 from pydantic import Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
@@ -873,13 +873,7 @@ def nvd_scores(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[Cvss
         cve = vulnerability.cve
         for block, version in _NVD_BLOCKS:
             for metric in getattr(cve.metrics, block):
-                if metric.type == "Primary" and metric.source == _NIST:
-                    source = CvssSource.NIST
-                elif metric.type == "Secondary" and metric.source not in (None, _NIST):
-                    source = CvssSource.CNA if metric.source == cve.cna else CvssSource.ADP
-                else:
-                    continue
-                if metric.data.version != version:
+                if (source := _nvd_source(metric, cve)) is None or metric.data.version != version:
                     continue
                 found.append(
                     score_of(
@@ -893,6 +887,81 @@ def nvd_scores(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[Cvss
                     )
                 )
     return distinct(found)
+
+
+def _nvd_source(metric: _NvdMetric, cve: _NvdCve) -> CvssSource | None:
+    """NIST's "Primary", the record's CNA's "Secondary", any other "Secondary" an ADP's."""
+    if metric.type == "Primary" and metric.source == _NIST:
+        return CvssSource.NIST
+    if metric.type == "Secondary" and metric.source not in (None, _NIST):
+        return CvssSource.CNA if metric.source == cve.cna else CvssSource.ADP
+    return None
+
+
+class CvssV2Quote(Model):
+    """A CVSS 2 statement NVD publishes, quoted for an advisory with no 3.x or 4.0 score: never
+    ranked, and no 3.x vector is made from it (CVSS plan step 3)."""
+
+    source: CvssSource
+    vector: str
+    score: Decimal
+    document: str
+    scored_by: str | None = None
+    acquired_at: datetime | None = None
+
+    @pydantic.field_serializer("score", when_used="json")
+    def _score(self, value: Decimal) -> str | None:
+        return canonical_decimal(value)
+
+
+class _NvdV2Metrics(Dto):
+    v2: tuple[_NvdMetric, ...] = Field((), alias="cvssMetricV2")
+
+
+class _NvdV2Cve(_NvdCve):
+    """Parsed apart from `_NvdCve`, so a bad CVSS 2 block never costs a record its scores."""
+
+    v2_metrics: _NvdV2Metrics = Field(default_factory=_NvdV2Metrics, alias="metrics")
+
+
+class _NvdV2Vulnerability(Dto):
+    cve: _NvdV2Cve
+
+
+class _NvdV2Record(Dto):
+    vulnerabilities: tuple[_NvdV2Vulnerability, ...]
+
+
+def nvd_v2_quotes(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[CvssV2Quote, ...]:
+    """An NVD CVE record's CVSS 2 statements, attributed as `nvd_scores` attributes; one whose
+    stated score isn't the one its vector computes is left out, as `score_of` refuses one."""
+    record = _parsed(_NvdV2Record, raw, "an NVD API 2.0 CVE record")
+    found: dict[tuple[object, ...], CvssV2Quote] = {}
+    for vulnerability in record.vulnerabilities:
+        cve = vulnerability.cve
+        for metric in cve.v2_metrics.v2:
+            source = _nvd_source(metric, cve)
+            stated = _bounded(metric.data.stated)
+            if source is None or metric.data.version != "2.0" or stated is None:
+                continue
+            try:
+                computed = Decimal(str(CVSS2(metric.data.vector).base_score))
+            except (CVSSError, ValueError):
+                continue
+            if computed != stated:
+                continue
+            quote = CvssV2Quote(
+                source=source,
+                vector=metric.data.vector,
+                score=stated,
+                document=f"nvd:{cve.cve_id}",
+                scored_by=metric.source,
+                acquired_at=acquired_at,
+            )
+            found.setdefault(
+                (quote.document, source, quote.vector, quote.score, metric.source), quote
+            )
+    return tuple(found.values())
 
 
 def osv_scores(raw: bytes, *, acquired_at: datetime | None = None) -> tuple[CvssScore, ...]:

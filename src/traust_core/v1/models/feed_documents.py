@@ -44,6 +44,7 @@ class FeedDocumentManifest(Model):
 class DocumentFailure(Model):
     identifier: str
     error: str
+    status: int | None = None  # the source's HTTP status, when it answered one
 
 
 class DocumentRefresh(Model):

@@ -37,6 +37,7 @@ from traust_core.v1.models.cvss import (
     cvss_computed_score,
     distinct,
     nvd_scores,
+    nvd_v2_quotes,
     osv_scores,
     record_ids,
     rh_cve_scores,
@@ -1464,3 +1465,53 @@ def test_a_status_document_csaf_would_refuse_is_refused(
     change(doc)
     with pytest.raises(ValidationError, match=error):
         csaf_statuses(json.dumps(doc).encode(), "CVE-2099-0202")
+
+
+def test_nvd_cvss_2_statements_are_quoted_attributed_and_checked_never_ranked() -> None:
+    v2 = "AV:N/AC:L/Au:N/C:P/I:P/A:P"  # 7.5
+
+    def metric(source: str, kind: str, score: float) -> dict[str, object]:
+        data = {"version": "2.0", "vectorString": v2, "baseScore": score}
+        return {"source": source, "type": kind, "cvssData": data}
+
+    cve = {
+        "id": "CVE-2099-0404",
+        "sourceIdentifier": "cna@example.test",
+        "metrics": {
+            "cvssMetricV2": [
+                metric("nvd@nist.gov", "Primary", 7.5),
+                metric("cna@example.test", "Secondary", 7.5),
+                metric("adp@example.test", "Secondary", 9.0),  # not what its vector computes
+            ]
+        },
+    }
+    raw = json.dumps({"vulnerabilities": [{"cve": cve}]}).encode()
+    quotes = nvd_v2_quotes(raw)
+    assert [(q.source, q.vector, str(q.score)) for q in quotes] == [
+        (CvssSource.NIST, v2, "7.5"),
+        (CvssSource.CNA, v2, "7.5"),
+    ]
+    assert nvd_scores(raw) == ()  # a CVSS 2 statement ranks nowhere
+
+
+def test_a_malformed_cvss_2_block_never_costs_nvd_its_ranked_scores() -> None:
+    v31 = {"version": "3.1", "vectorString": V31_CRIT, "baseScore": 9.8}
+    metrics = {
+        "cvssMetricV31": [{"source": "nvd@nist.gov", "type": "Primary", "cvssData": v31}],
+        "cvssMetricV2": [{"source": "nvd@nist.gov", "type": "Primary", "cvssData": {}}],
+    }
+    raw = json.dumps({"vulnerabilities": [{"cve": {"id": "CVE-2099-0405", "metrics": metrics}}]})
+    assert [s.source for s in nvd_scores(raw.encode())] == [CvssSource.NIST]
+    with pytest.raises(ValidationError):
+        nvd_v2_quotes(raw.encode())
+
+
+def test_two_cves_in_one_nvd_response_each_keep_their_cvss_2_quote() -> None:
+    data = {"version": "2.0", "vectorString": "AV:N/AC:L/Au:N/C:P/I:P/A:P", "baseScore": 7.5}
+    metric = {"source": "nvd@nist.gov", "type": "Primary", "cvssData": data}
+    vulns = [
+        {"cve": {"id": c, "metrics": {"cvssMetricV2": [metric]}}}
+        for c in ("CVE-2099-0406", "CVE-2099-0407")
+    ]
+    raw = json.dumps({"vulnerabilities": vulns}).encode()
+    assert [q.document for q in nvd_v2_quotes(raw)] == ["nvd:CVE-2099-0406", "nvd:CVE-2099-0407"]

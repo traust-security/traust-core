@@ -22,7 +22,15 @@ from traust_core.v1.models.code_facts import (
     ForkUpstream,
 )
 from traust_core.v1.models.common import RepoPath
-from traust_core.v1.models.dependencies import Version
+from traust_core.v1.models.dependencies import (
+    LeadReason,
+    MatchLead,
+    MatchScanner,
+    ScannerMatch,
+    Version,
+    scanner_candidate,
+    split_candidates,
+)
 from traust_core.v1.models.vocabulary import Ecosystem
 from traust_core.v1.providers.base import Acquisition, Readiness, Result
 from traust_core.v1.providers.clock import Clock
@@ -424,6 +432,41 @@ def _upstreams(
             )
         resolved.append(up)
     return tuple(resolved)
+
+
+def fork_matches(fact: ForkLagFact) -> tuple[list[ScannerMatch], list[MatchLead]]:
+    """Each advisory an upstream's tracked version is in, as a fork's match (`fork: true`, the
+    upstream named) citing the fork's evidence; an upstream tracking no version is one lead."""
+    matches, leads = split_candidates(
+        [
+            scanner_candidate(
+                MatchScanner.FORK_LAG,
+                advisory.identifier,
+                upstream.ecosystem,
+                upstream.package,
+                upstream.tracked_version,
+                fork=True,
+                locations=[f"{e.file}:{e.line}" for e in upstream.evidence],
+            )
+            for upstream in fact.upstreams
+            if upstream.tracked_version is not None
+            for advisory in upstream.advisories
+        ]
+    )
+    leads += [
+        MatchLead(
+            advisory=None,
+            ecosystem=upstream.ecosystem,
+            module=upstream.package,
+            declared_version=None,
+            version_basis=None,
+            reason=LeadReason.NO_INSTALLED_VERSION,
+            scanner=MatchScanner.FORK_LAG,
+        )
+        for upstream in fact.upstreams
+        if upstream.tracked_version is None
+    ]
+    return matches, leads
 
 
 class ForkDetector:
