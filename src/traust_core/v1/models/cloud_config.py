@@ -27,7 +27,6 @@ from traust_core.v1.models.vocabulary import (
     CloudProvider,
     ReviewReason,
     ScannerSeverity,
-    Severity,
     Validity,
 )
 
@@ -369,7 +368,9 @@ _VALIDITY = {
 # the label taxonomy; until then they stay in the report.
 def audit_candidates(doc: CloudConfigAuditArtifact, repository_id: UUID) -> list[FindingCandidate]:
     """Every finding the report states, for intake: a policy check on its resources, with the
-    severity Checkov reported (OSS Checkov rates none: `unrated`)."""
+    audit's rubric level as its reported level (basis `scanner`). A cloud-config finding has no
+    CVSS vector (D13's exception) and OSS Checkov rates nothing, so the rubric level is the
+    only level it has; it is the occurrence's, never a decision (D16)."""
     return [
         FindingCandidate(
             label=Label(f.id),
@@ -388,16 +389,15 @@ def audit_candidates(doc: CloudConfigAuditArtifact, repository_id: UUID) -> list
                 for loc in f.locations
                 if loc.file_path
             ),
-            reported_severity=ScannerSeverity(f.scanner_severity or "unrated"),
+            reported_severity=ScannerSeverity(f.severity),
         )
         for f in doc.findings
     ]
 
 
 def audit_judgments(doc: CloudConfigAuditArtifact) -> list[tuple[Label, AssessedJudgment]]:
-    """The report's disposition on each finding it states (by report id): a confirmed finding
-    carries the audit's rubric severity only when it re-rates Checkov's, a suppression cites its
-    facts, a needs-review asks a person."""
+    """The report's disposition on each finding it states (by report id): a suppression cites
+    its facts, a needs-review asks a person. Its level is the occurrence's (`audit_candidates`)."""
     return [
         (
             Label(f.id),
@@ -412,9 +412,6 @@ def audit_judgments(doc: CloudConfigAuditArtifact) -> list[tuple[Label, Assessed
                     if p
                 )
                 or None,
-                severity=Severity(f.severity)
-                if f.status == "confirmed" and f.severity != (f.scanner_severity or "unrated")
-                else None,
                 review=ReviewReason.UNDETERMINED_FINDING if f.status == "needs_review" else None,
             ),
         )

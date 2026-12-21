@@ -1142,8 +1142,7 @@ class FindingIntake:
             raise ValidationError(
                 f"finding {finding.id}: the move repeats a step its review and audit recorded"
             )
-        draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
-        recorded = uow.decisions.add_statement(draft)
+        recorded = state_history.record(draft, uow, self._rating, cvss=self._cvss)
         # every report that admitted it before is dated at or before the move (a tie reads its
         # `from`), and every earlier move before it: a clock set back since is refused, to retry
         assert recorded.created_at is not None

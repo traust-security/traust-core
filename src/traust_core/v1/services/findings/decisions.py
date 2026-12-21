@@ -61,6 +61,8 @@ from traust_core.v1.models.findings import (
     TriageInput,
     TriageItem,
     TriageRecordResult,
+    _approver_identity,
+    introducer,
     normalize_decision,
     statement_key,
 )
@@ -266,14 +268,14 @@ class FindingDecisions:
                         f"{principal.ref}: a person countersigns the finding's pending "
                         "challenged vector as proposed, never a vector of their own"
                     )
+                self._require_override_approver(uow, pending.decision_id, history, principal)
             if self._ledger is not None:
                 self._ledger.require_intact(finding.repository_id)
             same = self._same(draft, history)
             if same is not None:
                 return normalize_decision(same)
             Disposition.admit(self._admission_history(draft, history), draft, principal, now)
-            draft = state_history.stamp(draft, uow, self._rating, history=history, cvss=self._cvss)
-            saved = uow.decisions.add_statement(draft)
+            saved = state_history.record(draft, uow, self._rating, history=history, cvss=self._cvss)
             if self._ledger is not None:
                 self._ledger.append_decision(saved, finding.repository_id)
             uow.commit()
@@ -283,6 +285,32 @@ class FindingDecisions:
             )
         )
         return normalize_decision(saved)
+
+    @staticmethod
+    def _require_override_approver(
+        uow: TraustUnitOfWork,
+        proposal_id: UUID | None,
+        history: Sequence[Decision],
+        principal: Principal,
+    ) -> None:
+        """An administrator's override is countersigned by one of its restatement's approvers,
+        never its author (D17); a machine's proposal by any person."""
+        proposal = next((d for d in history if d.id == proposal_id), None)
+        if proposal is None:
+            return
+        first = introducer(proposal, history)
+        if first.restates_id is None or not (first.actor or "").startswith("human:"):
+            return
+        named = {
+            _approver_identity(a.approver.removeprefix("human:"))
+            for a in uow.decision_approvers.list_for_decision(first.id)
+        }
+        signer = _approver_identity(principal.identity)
+        if first.actor == principal.ref or signer not in named:
+            raise ForbiddenError(
+                f"{principal.ref}: an administrator's override is countersigned by one of its "
+                "restatement's approvers"
+            )
 
     @staticmethod
     def _validate_classifiers(command: RecordDecision | Restatement | Decision) -> None:
@@ -460,8 +488,7 @@ class FindingDecisions:
                 if same.rationale != draft.rationale:
                     raise ConflictError("this claim decision already has a different rationale")
                 return same
-            draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
-            saved = uow.decisions.add_statement(draft)
+            saved = state_history.record(draft, uow, self._rating, cvss=self._cvss)
             for approver in sorted(approvers):
                 uow.decision_approvers.add(
                     DecisionApprover(decision_id=saved.id, approver=f"human:{approver}")
@@ -526,9 +553,13 @@ class FindingDecisions:
             commit = restated.repository_ref_id
             if restated.assessment_id is not None:
                 commit = self._log.get(restated.assessment_id).repository_ref_id
+            if restatement.challenged_cvss_vector is not None:
+                restatement = restatement.model_copy(
+                    update={"challenged_cvss_vector": self._override(uow, finding, restatement)}
+                )
             draft = restated.model_copy(
                 update={
-                    **restatement.changes(),
+                    **restatement.updates(restated),
                     "id": None,
                     "created_at": None,
                     "assessment_id": None,
@@ -556,10 +587,10 @@ class FindingDecisions:
                 draft.occurred_at,
                 commit,
             )
+            self._admit_override(uow, finding, draft, history, approvers)
             if self._ledger is not None:
                 self._ledger.require_intact(finding.repository_id)
-            draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
-            saved = uow.decisions.add_statement(draft)
+            saved = state_history.record(draft, uow, self._rating, cvss=self._cvss)
             for approver in sorted(approvers):
                 ref = f"{ActorKind.HUMAN}:{approver}"
                 uow.decision_approvers.add(DecisionApprover(decision_id=saved.id, approver=ref))
@@ -572,6 +603,64 @@ class FindingDecisions:
             )
         )
         return normalize_decision(saved)
+
+    def _override(self, uow: TraustUnitOfWork, finding: Finding, restatement: Restatement) -> str:
+        """An administrator's override vector, shaped as a challenge of the finding's published
+        Base vector and scored by the calculator (D13, D16)."""
+        assert restatement.challenged_cvss_vector is not None
+        occurrence, chosen = state_history.published(
+            uow, finding.id, finding.advisory_id, self._cvss
+        )
+        base = challenged.published_base(
+            chosen, occurrence.cvss_vector if occurrence is not None else None
+        )
+        return challenged.override(
+            restatement.challenged_cvss_vector,
+            current=base,
+            advisory=finding.advisory_id is not None,
+        )
+
+    def _admit_override(
+        self,
+        uow: TraustUnitOfWork,
+        finding: Finding,
+        draft: Decision,
+        history: Sequence[Decision],
+        approvers: frozenset[str],
+    ) -> None:
+        """A restatement that replaces or clears a severity: an override becomes the finding's
+        challenged vector, and a lowering names an approver to countersign it (D17)."""
+        replaced = next((d for d in history if d.id == draft.restates_id), None)
+        vector = draft.challenged_cvss_vector  # none, or carried by a restatement of another field
+        if replaced is not None and vector == replaced.challenged_cvss_vector:
+            vector = None
+        clearing = (
+            replaced is not None
+            and replaced.severity is not None
+            and draft.severity is None
+            and (replaced.actor or "").startswith("human:")
+        )
+        if vector is None and not clearing:
+            return
+        folded = state_history.fold(
+            uow, self._rating, finding.id, finding.kind, [*history, draft], self._cvss,
+            finding.advisory_id,
+        )  # fmt: skip
+        if vector is not None and folded.challenge_vector != vector:
+            raise ValidationError(
+                "weaker or ungraded evidence cannot override a challenged vector: the "
+                "restatement's evidence grade must be at least the proposal's"
+            )
+        lowers = (
+            folded.challenge_status == challenged.AWAITING_SIGNOFF
+            if vector is not None
+            else folded.cleared_in_force
+        )
+        if lowers and not approvers:
+            raise ValidationError(
+                "this restatement lowers the severity: it waits for one of its approvers to "
+                "countersign, so it names at least one"
+            )
 
     def prepare(self, assessment_id: UUID) -> TriageInput:
         """What a triage of one assessment judges: its findings as reported, where, precedents."""
@@ -1257,7 +1346,6 @@ class FindingDecisions:
                     artifact_id=artifact_id,
                     statement_key="pending",
                     validity=judgment.validity,
-                    severity=judgment.severity,
                     rationale=judgment.rationale,
                     occurred_at=self._clock.now(),
                 )
@@ -1347,8 +1435,7 @@ class FindingDecisions:
         draft = draft.model_copy(update={"statement_key": self.statement_key(draft)})
         if (same := self._same(draft)) is not None:
             return normalize_decision(same), False
-        draft = state_history.stamp(draft, uow, self._rating, cvss=self._cvss)
-        saved = uow.decisions.add_statement(draft)
+        saved = state_history.record(draft, uow, self._rating, cvss=self._cvss)
         if (reason := self._review.needs_signoff(saved, terms)) is not None:
             request(uow, saved.finding_id, reason, saved.id)
         if self._ledger is not None:
@@ -1750,7 +1837,7 @@ class FindingDecisions:
         if (
             outcome.soundness_flag
             or outcome.verdict not in (ValidationVerdict.CONFIRMED, ValidationVerdict.REFUTED)
-            or any(reason != ReviewReason.SEVERITY_PROPOSAL for reason in outcome.review_reasons)
+            or outcome.review_reasons
         ):
             return None, False
         validity = (
@@ -1801,8 +1888,7 @@ class FindingDecisions:
             history = uow.decisions.list_for_finding(draft.finding_id)
         if (same := self._same(draft, history)) is not None:
             return normalize_decision(same), False
-        draft = state_history.stamp(draft, uow, self._rating, history=history, cvss=self._cvss)
-        saved = uow.decisions.add_statement(draft)
+        saved = state_history.record(draft, uow, self._rating, history=history, cvss=self._cvss)
         if self._ledger is not None:
             self._ledger.append_decision(saved, repository_id, sign=False)
         return saved, True

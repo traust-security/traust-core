@@ -88,6 +88,7 @@ class CensusOccurrence(NamedTuple):
     cvss_vector: str | None
     cvss_score: Decimal | None
     first: datetime
+    assessment_id: UUID | None = None
 
 
 @cache
@@ -185,8 +186,8 @@ class FindingCensus:
         # the fold's (str(id)) one, so the exact key is applied here)
         findings.sort(key=lambda row: newest_first_key(row[4], row[0]))
         latest = {
-            finding_id: CensusOccurrence(severity, vector, cvss, first)
-            for finding_id, severity, vector, cvss, first in (
+            finding_id: CensusOccurrence(severity, vector, cvss, first, assessment_id)
+            for finding_id, severity, vector, cvss, first, assessment_id in (
                 uow.census_reads.occurrences_for_repositories(batch, as_of)
             )
         }

@@ -173,25 +173,7 @@ def admit(
     """The proposal's vector when Core admits it, else `ChallengeRefused` with the reason.
     `current` is the vector it challenges: the selected authority's for an advisory-backed
     finding, else the finding's own Base vector. `verified` checks one evidence entry."""
-    proposed = Vector.parse(challenged.vector)
-    base = Vector.parse(current)
-    if base is None:
-        raise ChallengeRefused("the finding has no CVSS vector to challenge")
-    if proposed is None or score(challenged.vector) is None:
-        raise ChallengeRefused(f"the calculator can't score {challenged.vector!r}")
-    if proposed.prefix != base.prefix:
-        raise ChallengeRefused(f"{proposed.prefix} doesn't challenge a {base.prefix} vector")
-    delta = changed(base, proposed)
-    if not delta:
-        raise ChallengeRefused("the proposed vector changes nothing")
-    allowed = _ENVIRONMENTAL[base.major] if advisory else _BASE[base.major]
-    if wrong := sorted(m for m in delta if m not in allowed):
-        what = (
-            "an advisory's published Base vector stands: only environmental metrics change"
-            if advisory
-            else "a finding with no advisory corrects its Base metrics only"
-        )
-        raise ChallengeRefused(f"{', '.join(wrong)}: {what}")
+    proposed, delta = _shaped(challenged.vector, current=current, advisory=advisory)
     listed = {m.metric: m for m in challenged.metrics}
     if len(listed) != len(challenged.metrics):
         raise ChallengeRefused("a metric is listed twice")
@@ -206,6 +188,38 @@ def admit(
             )
     verify_evidence(challenged, kinds=kinds, verified=verified)
     return str(proposed)
+
+
+def override(vector: str, *, current: str | None, advisory: bool) -> str:
+    """An administrator's override vector (a restatement, D16): the same shape a machine's
+    proposal must have, scored by the calculator; its authority is the restatement's ticket
+    and approvers rather than metric evidence."""
+    return str(_shaped(vector, current=current, advisory=advisory)[0])
+
+
+def _shaped(text: str, *, current: str | None, advisory: bool) -> tuple[Vector, dict[str, str]]:
+    """The proposed vector and the metrics it changes, when it is a challenge of `current` the
+    calculator scores; else `ChallengeRefused`."""
+    proposed = Vector.parse(text)
+    base = Vector.parse(current)
+    if base is None:
+        raise ChallengeRefused("the finding has no CVSS vector to challenge")
+    if proposed is None or score(text) is None:
+        raise ChallengeRefused(f"the calculator can't score {text!r}")
+    if proposed.prefix != base.prefix:
+        raise ChallengeRefused(f"{proposed.prefix} doesn't challenge a {base.prefix} vector")
+    delta = changed(base, proposed)
+    if not delta:
+        raise ChallengeRefused("the proposed vector changes nothing")
+    allowed = _ENVIRONMENTAL[base.major] if advisory else _BASE[base.major]
+    if wrong := sorted(m for m in delta if m not in allowed):
+        what = (
+            "an advisory's published Base vector stands: only environmental metrics change"
+            if advisory
+            else "a finding with no advisory corrects its Base metrics only"
+        )
+        raise ChallengeRefused(f"{', '.join(wrong)}: {what}")
+    return proposed, delta
 
 
 def verify_evidence(
@@ -295,14 +309,15 @@ def without(vector: str, metrics: Iterable[str]) -> str:
 
 
 def admitting(vectors: Sequence[Decision]) -> Decision | None:
-    """The admitted proposal itself (triage, validation or fuzzing), never a re-application or
-    a person's countersign of it: strongest evidence first, latest within it."""
+    """The admitted proposal itself (triage, validation or fuzzing, or an administrator's
+    override), never a re-application or a person's countersign of it: strongest evidence
+    first, latest within it."""
     said = [
         d
         for d in judgement_order(vectors)
         if d.challenged_cvss_vector is not None
         and d.actor != REAPPLIER
-        and not (d.actor or "").startswith("human:")
+        and (not (d.actor or "").startswith("human:") or d.restates_id is not None)
     ]
     if not said:
         return None

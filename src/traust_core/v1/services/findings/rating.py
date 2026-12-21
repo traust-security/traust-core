@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
@@ -300,12 +300,39 @@ class RatingPolicy:
             dropped=dropped,
         )
 
+    def cleared_in_force(
+        self,
+        occurrence: Occurrence | None,
+        disposition: Disposition | None,
+        chosen: CvssScore | None = None,
+    ) -> bool:
+        """Whether a pre-D16 level an administrator cleared still holds: clearing it would lower
+        the finding, so it waits for one of the restatement's approvers to countersign (D17)."""
+        if disposition is None or disposition.severity is None or not disposition.severity_cleared:
+            return False
+        held = self._label(occurrence, disposition.model_copy(update={"severity_cleared": False}))
+        gone = self._label(
+            occurrence, disposition.model_copy(update={"severity": None, "severity_cleared": False})
+        )
+        return _rank(gone(chosen).severity) < _rank(held(chosen).severity)
+
+    def _label(
+        self, occurrence: Occurrence | None, disposition: Disposition
+    ) -> Callable[[CvssScore | None], SeverityLabel]:
+        return lambda chosen: self._published(occurrence, disposition, chosen)
+
     def _published(
         self,
         occurrence: Occurrence | None,
         disposition: Disposition | None,
         chosen: CvssScore | None = None,
     ) -> SeverityLabel:
+        if disposition is not None and disposition.severity_cleared:
+            # a cleared pre-D16 level: gone at once unless that lowers the finding (D17)
+            settled = disposition.model_copy(update={"severity_cleared": False})
+            if not self.cleared_in_force(occurrence, disposition, chosen):
+                settled = settled.model_copy(update={"severity": None})
+            return self._published(occurrence, settled, chosen)
         if chosen is not None and chosen.source is not CvssSource.SCANNER:
             # an authority's selected score sets it unless a severity decision stands (D20)
             if disposition is not None and disposition.severity is not None:
@@ -317,6 +344,8 @@ class RatingPolicy:
             return SeverityLabel(severity=disposition.severity, basis="judgement")
         if occurrence is not None and occurrence.severity != ScannerSeverity.UNRATED:
             return SeverityLabel(severity=Severity(occurrence.severity), basis="scanner")
+        if (assessed := _assessed(occurrence, disposition)) is not None:
+            return SeverityLabel(severity=assessed, basis="scanner")
         return SeverityLabel(severity=None, basis="unrated")
 
     def effective_severity(
@@ -354,6 +383,26 @@ class RatingPolicy:
         return risk_band(
             THREAT_IMPACT_LEVEL[threat.impact], THREAT_LIKELIHOOD_LEVEL[threat.likelihood]
         )
+
+
+_RANK: Mapping[Severity, int] = {
+    s: i
+    for i, s in enumerate(
+        (Severity.INFORMATIONAL, Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL)
+    )
+}
+
+
+def _rank(severity: Severity | None) -> int:
+    return -1 if severity is None else _RANK[severity]
+
+
+def _assessed(occurrence: Occurrence | None, disposition: Disposition | None) -> Severity | None:
+    """An unrated occurrence's level its own assessment recorded as a decision before D16 (a
+    cloud-config audit's rubric level): read as the occurrence's reported level."""
+    if occurrence is None or disposition is None:
+        return None
+    return disposition.assessed.get(occurrence.assessment_id)
 
 
 def _cvss_metrics(vector: str | None) -> dict[str, str]:
