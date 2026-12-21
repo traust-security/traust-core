@@ -63,6 +63,13 @@ class ReviewItemRepository(MutableRecordRepository[ReviewItem], Protocol):
         self, finding_id: UUID, reason: str, decision_id: UUID | EllipsisType | None = ...
     ) -> ReviewItem | None: ...
     def has_pending(self, finding_id: UUID) -> bool: ...
+    def settled_decisions(
+        self, finding_ids: Collection[UUID], reason: str, until: datetime | None = None
+    ) -> list[tuple[UUID, UUID]]:
+        """(finding_id, decision_id) of these findings' closed `reason` items naming a decision,
+        each closed by `until` (its last update) when given: the decisions a settled review
+        took out of the fold (D16)."""
+        ...
 
 
 class SqlReviewItemRepository(SqlMutableRepository[ReviewItem]):
@@ -148,3 +155,21 @@ class SqlReviewItemRepository(SqlMutableRepository[ReviewItem]):
         c = self.table.c
         stmt = sa.select(sa.exists().where(c.finding_id == finding_id, c.status == PENDING))
         return bool(self._execute(f"has pending for {finding_id}", stmt).scalar_one())
+
+    def settled_decisions(
+        self, finding_ids: Collection[UUID], reason: str, until: datetime | None = None
+    ) -> list[tuple[UUID, UUID]]:
+        c = self.table.c
+        found: list[tuple[UUID, UUID]] = []
+        for batch in self._batches(finding_ids):
+            stmt = sa.select(c.finding_id, c.decision_id).where(
+                c.reason == reason,
+                c.status != PENDING,
+                c.decision_id.is_not(None),
+                c.finding_id.in_(batch),
+            )
+            if until is not None:
+                stmt = stmt.where(c.updated_at <= until)
+            rows = self._execute(f"settled {reason} for {len(batch)} findings", stmt)
+            found += [(row[0], row[1]) for row in rows]
+        return found

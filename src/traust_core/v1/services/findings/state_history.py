@@ -25,6 +25,7 @@ from traust_core.v1.models.findings import (
     DroppedMetric,
     Occurrence,
     finding_state,
+    judging,
     kind_of,
     refuse_new_level,
     refuse_scored_twice,
@@ -45,6 +46,7 @@ from traust_core.v1.services.findings.facts import (
     census_packages,
     decision_lines,
     finding_packages,
+    settled_decisions,
 )
 from traust_core.v1.services.findings.rating import RatingPolicy, finding_cvss, rated_occurrence
 from traust_core.v1.services.portfolio import Inventory
@@ -109,14 +111,7 @@ def fold(
 ) -> Folded:
     """The census's derivation, unchanged; severity as the views compute it - the latest
     report under the advisory's selected authority score (CVSS plan D2, D3)."""
-    judged = [
-        d
-        for d in decisions
-        if d.validity is not None
-        or d.severity is not None
-        or d.resolution is not None
-        or d.challenged_cvss_vector is not None
-    ]
+    judged = judging(decisions)
     disposition: Disposition | None = None
     if judged:
         lines: dict[UUID, bool] = {}
@@ -137,7 +132,9 @@ def fold(
                 )
             }
             lines = decision_lines(judged, rows, baselines, refs)
-        disposition = Disposition.fold(finding_id, judged, lines)
+        disposition = Disposition.fold(
+            finding_id, judged, lines, settled=settled_decisions(uow, [finding_id])[finding_id]
+        )
     occurrence = _latest_report(uow, uow.occurrences.list_for_finding(finding_id))
     authority = (
         cvss.read(uow, {advisory_id}).scores.get(advisory_id, ())
@@ -307,7 +304,7 @@ def settle_reviews(
         while held.id in restating:
             held = restating[held.id]
         cleared = held.severity is None and held.challenged_cvss_vector is None
-        settled = folded.challenge_applied or (cleared and not folded.cleared_in_force)
+        settled = not folded.cleared_in_force if cleared else folded.challenge_applied
         update: dict[str, object] = {"decision_id": held.id}
         if settled:
             update |= (

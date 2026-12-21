@@ -19,8 +19,10 @@ from traust_core.v1.models.findings import (
     Finding,
     FindingLabel,
     Occurrence,
+    judging,
 )
 from traust_core.v1.models.inventory import RepositoryRef, default_line, ref_line
+from traust_core.v1.models.vocabulary import ReviewReason
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
@@ -74,6 +76,8 @@ class FindingFacts:
     dropped: Mapping[UUID, Sequence[DroppedMetric]] = field(default_factory=dict)
     # the package each advisory finding is filed against, which a vendor's scope matches (D2)
     packages: Mapping[UUID, FindingPackage] = field(default_factory=dict)
+    # each finding's decisions whose pre-D16 level review settled: no longer counted (D16)
+    settled: Mapping[UUID, Collection[UUID]] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -177,6 +181,7 @@ class FindingFacts:
             packages=finding_packages(
                 uow, cvss, [f for f in findings if f.advisory_id is not None]
             ),
+            settled=settled_decisions(uow, ids, until) if ids else {},
         )
 
     def dropped_metrics(self, disposition: Disposition | None) -> Sequence[DroppedMetric]:
@@ -207,15 +212,21 @@ class FindingFacts:
         ]
 
     def disposition(self, finding_id: UUID, as_of: datetime | None) -> Disposition | None:
-        said = [
-            decision
-            for decision in self.decided_by(finding_id, as_of)
-            if any(
-                getattr(decision, field) is not None
-                for field in ("validity", "severity", "resolution", "challenged_cvss_vector")
-            )
-        ]
-        return Disposition.fold(finding_id, said, self.lines) if said else None
+        said = judging(self.decided_by(finding_id, as_of))
+        settled = self.settled.get(finding_id, ())
+        return Disposition.fold(finding_id, said, self.lines, settled=settled) if said else None
+
+
+def settled_decisions(
+    uow: TraustUnitOfWork, finding_ids: Sequence[UUID], until: datetime | None = None
+) -> defaultdict[UUID, set[UUID]]:
+    """Each finding's decisions whose `severity_without_evidence` review settled (by `until`):
+    their pre-D16 level no longer counts (D16)."""
+    settled: defaultdict[UUID, set[UUID]] = defaultdict(set)
+    reason = ReviewReason.SEVERITY_WITHOUT_EVIDENCE
+    for finding_id, decision_id in uow.review_items.settled_decisions(finding_ids, reason, until):
+        settled[finding_id].add(decision_id)
+    return settled
 
 
 def decision_lines(

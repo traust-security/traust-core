@@ -41,6 +41,7 @@ from traust_core.v1.models.findings import (
     DispositionChallenge,
     DroppedMetric,
     judgement_order,
+    proposes,
 )
 from traust_core.v1.models.vocabulary import DivergenceReason, Severity
 
@@ -312,12 +313,11 @@ def admitting(vectors: Sequence[Decision]) -> Decision | None:
     """The admitted proposal itself (triage, validation or fuzzing, or an administrator's
     override), never a re-application or a person's countersign of it: strongest evidence
     first, latest within it."""
+    by_id = {d.id: d for d in vectors if d.id is not None}
     said = [
         d
         for d in judgement_order(vectors)
-        if d.challenged_cvss_vector is not None
-        and d.actor != REAPPLIER
-        and (not (d.actor or "").startswith("human:") or d.restates_id is not None)
+        if d.challenged_cvss_vector is not None and d.actor != REAPPLIER and proposes(d, by_id)
     ]
     if not said:
         return None

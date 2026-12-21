@@ -342,10 +342,12 @@ class RatingPolicy:
             return SeverityLabel(severity=band, basis="computed")
         if disposition is not None and disposition.severity is not None:
             return SeverityLabel(severity=disposition.severity, basis="judgement")
-        if occurrence is not None and occurrence.severity != ScannerSeverity.UNRATED:
-            return SeverityLabel(severity=Severity(occurrence.severity), basis="scanner")
+        # an older audit's rubric level, recorded as its own decision, is that occurrence's
+        # reported level whatever Checkov said: before D16 one was recorded only on a re-rating
         if (assessed := _assessed(occurrence, disposition)) is not None:
             return SeverityLabel(severity=assessed, basis="scanner")
+        if occurrence is not None and occurrence.severity != ScannerSeverity.UNRATED:
+            return SeverityLabel(severity=Severity(occurrence.severity), basis="scanner")
         return SeverityLabel(severity=None, basis="unrated")
 
     def effective_severity(
@@ -398,7 +400,7 @@ def _rank(severity: Severity | None) -> int:
 
 
 def _assessed(occurrence: Occurrence | None, disposition: Disposition | None) -> Severity | None:
-    """An unrated occurrence's level its own assessment recorded as a decision before D16 (a
+    """The level an occurrence's own assessment recorded as a decision before D16 (a
     cloud-config audit's rubric level): read as the occurrence's reported level."""
     if occurrence is None or disposition is None:
         return None

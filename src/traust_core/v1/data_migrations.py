@@ -235,11 +235,17 @@ def _assessment_impact_backfill(engine: Engine, objects: ObjectStore | None) -> 
 def _severity_review_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -> None:
     """D16: open one `severity_without_evidence` review per decision a person recorded with a
     severity level before levels were refused, in force (not restated); its level keeps applying
-    until the review settles. An assessor's level (a cloud-config audit's rubric level) is read
-    as its occurrence's reported level instead and opens none. Then restamp every finding's
+    until the review settles. An assessor's level (a cloud-config audit's rubric level, even one a
+    restatement carried onto a person's row) is read as its occurrence's reported level instead
+    and opens none. Then restamp every finding's
     current answer under the new fold. Replay is safe: a decision that has such a review, in
     any status, gets no second one, and the restamp is a restamp."""
-    from traust_core.v1.models.findings import ReviewItem, judgement_order, normalize_decision
+    from traust_core.v1.models.findings import (
+        ReviewItem,
+        judgement_order,
+        normalize_decision,
+        persons_level,
+    )
     from traust_core.v1.models.vocabulary import ReviewItemStatus, ReviewReason
     from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
     from traust_core.v1.services.findings import state_history
@@ -261,10 +267,11 @@ def _severity_review_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -
                 for item in u.review_items.list_for_finding(finding_id)
                 if item.reason == reason
             }
-            for decision in judgement_order(u.decisions.list_for_finding(finding_id)):
+            history = u.decisions.list_for_finding(finding_id)
+            for decision in judgement_order(history):  # in force: restated decisions left out
                 if (
-                    decision.assessment_id is None
-                    and normalize_decision(decision).severity is not None
+                    normalize_decision(decision).severity is not None
+                    and persons_level(decision, history)  # never an assessor's, even restated
                     and decision.id not in reviewed
                 ):
                     u.review_items.add(

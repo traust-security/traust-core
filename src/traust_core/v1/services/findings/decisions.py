@@ -295,8 +295,9 @@ class FindingDecisions:
     ) -> None:
         """An administrator's override is countersigned by one of its restatement's approvers,
         never its author (D17); a machine's proposal by any person."""
-        proposal = next((d for d in history if d.id == proposal_id), None)
-        if proposal is None:
+        # a re-application (D18) carries the admitted proposal's vector: the gate is its admitter's
+        proposal = challenged.admitting([d for d in history if d.challenged_cvss_vector])
+        if proposal is None or proposal_id is None:
             return
         first = introducer(proposal, history)
         if first.restates_id is None or not (first.actor or "").startswith("human:"):
