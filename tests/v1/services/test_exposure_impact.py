@@ -78,6 +78,7 @@ from traust_core.v1.services.exposure import (
     REACHED_THROUGH,
     SHARED_FIX,
     UNKNOWN_COVERAGE,
+    UNSEARCHABLE,
     ExposureService,
     StoredPackages,
 )
@@ -2227,3 +2228,72 @@ def test_a_kept_advisorys_stored_impact_record_carries_no_not_kept_note(
     prepared, _ = prepared_from(engine, tmp_path, advisory, kept=DAILY, served=served)
     [repo] = prepared.document("1").repos
     assert NOT_KEPT not in (repo.evidence.notes or "")
+
+
+def prepared_through(
+    engine: Engine,
+    tmp_path: Path,
+    live: AdvisoryRecord,
+    forge: Forge,
+    served: Mapping[str, bytes],
+    source: str = "import org.lib.Parser;\nclass App { void f() { p.parse(x); } }\n",
+) -> ImpactInput:
+    [app] = refs(engine, 1)
+    assert app.id is not None
+    exposure = mining(engine, forge, live, kept=DAILY, served=served)
+    exposure.ingest_sbom(
+        json.dumps(
+            {"bomFormat": "CycloneDX", "components": [{"purl": "pkg:maven/org.lib/lib@1.0.0"}]}
+        ).encode(),
+        app.id,
+    )
+    (tmp_path / "App.java").write_text(source)
+    record = exposure.find_advisory(live.identifier)
+    assert record is not None and record.advisory_id is not None
+    [prepared] = exposure.prepare(record.advisory_id, app.id, tmp_path)
+    return prepared
+
+
+def test_symbols_a_kept_alias_publishes_never_carry_the_not_kept_mark(
+    engine: Engine, tmp_path: Path
+) -> None:
+    cve = "CVE-2026-40001"
+    live = maven("GHSA-223j-cccc-cccc", aliases=(cve,))  # unkept below, and supplies nothing
+    served = {cve: osv_document(lib_record(cve, "org.lib.Parser#parse"))}
+    prepared = prepared_through(engine, tmp_path, live, Forge({}), served)
+    assert prepared.symbols is not None
+    assert [s.symbol for s in prepared.symbols.symbols] == ["org.lib.Parser#parse"]
+    assert prepared.symbols.note is None
+    assert NOT_KEPT not in (prepared.evidence.notes or "")
+    assert prepared.symbols.gaps  # the advisory's own document still wasn't kept
+
+
+def test_an_unkept_fallback_with_only_unsearchable_candidates_still_says_so(
+    engine: Engine, tmp_path: Path
+) -> None:
+    live = maven("GHSA-223m-cccc-cccc", references=(FIX,))  # unkept: OSV serves nothing
+    forge = parser_fix("static { n = 1; }", "static { n = 2; }")
+    prepared = prepared_through(engine, tmp_path, live, forge, served={})
+    assert prepared.symbols is not None and prepared.symbols.symbols == ()
+    assert prepared.symbols.note == f"{NOT_KEPT}; {UNSEARCHABLE}"
+    assert NOT_KEPT in (prepared.evidence.notes or "")
+    assert f"{UNSEARCHED}: org.lib.Parser#<clinit>" in (prepared.evidence.notes or "")
+
+
+def test_a_kept_alias_for_another_package_never_supplies_this_packages_fix_symbols(
+    engine: Engine, tmp_path: Path
+) -> None:
+    cve = "CVE-2026-40002"
+    live = maven("GHSA-223p-cccc-cccc", aliases=(cve,))
+    other = AdvisoryRecord(
+        identifier=AdvisoryIdentifier(cve),
+        affected=(AffectedPackage(ecosystem=Ecosystem.MAVEN, name="org.other:other"),),
+        references=(FIX,),
+        source=f"osv/{cve}",
+    )
+    forge = Forge({"abc1234": LIB_PATCH}, LIB_FILES)
+    prepared = prepared_through(engine, tmp_path, live, forge, {cve: osv_document(other)})
+    assert prepared.symbols is not None and prepared.symbols.symbols == ()
+    assert f"{cve}: fix commits not mined; it names maven/org.other:other" in prepared.symbols.gaps
+    assert prepared.evidence.symbol_usage_scan is None  # `p.parse(x)` is never searched for
+    assert forge.asked == []

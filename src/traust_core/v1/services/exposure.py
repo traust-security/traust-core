@@ -1302,6 +1302,8 @@ class ExposureService:
             own = any(r.identifier.upper() == record.identifier.upper() for r in kept)
             records = kept if own else [record, *kept]
             published = _published_in([_scoped_to(r, package) for r in records])
+            # fix commits speak for this package only from records naming no other package
+            minable, foreign = _for_package(records, package)
             found = (
                 published.model_copy(update={"gaps": tuple(unkept)})
                 if published
@@ -1311,14 +1313,14 @@ class ExposureService:
                     else None
                 )
                 if package.ecosystem == Ecosystem.GO
-                else self._mined(records, unkept)
+                else self._mined(minable, [*unkept, *foreign])
                 if len(record.affected) == 1
                 else SymbolResolution(
                     status=SymbolStatus.DEGRADED, note=SHARED_FIX, gaps=tuple(unkept)
                 )
             )
-            # marked only when the in-hand record did supply symbols
-            fell_back = not own and found is not None and bool(found.symbols)
+            # marked only for symbols the in-hand record alone supplied, never a kept alias's
+            fell_back = not own and found is not None and _from_in_hand(found, record, kept)
             if fell_back and found is not None:
                 note = "; ".join(n for n in (NOT_KEPT, found.note) if n)
                 found = found.model_copy(update={"note": note})
@@ -5589,6 +5591,33 @@ def _published_in(records: Sequence[AdvisoryRecord]) -> SymbolResolution | None:
     return SymbolResolution(status=SymbolStatus.RESOLVED, symbols=tuple(symbols.values()))
 
 
+def _for_package(
+    records: Sequence[AdvisoryRecord], package: AffectedPackage
+) -> tuple[list[AdvisoryRecord], list[str]]:
+    """The records whose fix commits may speak for the package (those naming no other package),
+    and a gap for each record with fix commits that names another."""
+    key = (package.ecosystem, package.name)
+    minable, gaps = [], []
+    for record in records:
+        others = sorted({f"{p.ecosystem}/{p.name}" for p in record.affected} - {"/".join(key)})
+        if not others:
+            minable.append(record)
+        elif fix_commits(record.references)[0]:
+            named = ", ".join(others)
+            gaps.append(f"{record.identifier}: fix commits not mined; it names {named}")
+    return minable, gaps
+
+
+def _from_in_hand(
+    found: SymbolResolution, record: AdvisoryRecord, kept: Sequence[AdvisoryRecord]
+) -> bool:
+    """Whether a symbol came from the in-hand record alone: one it publishes, or one mined from
+    a fix commit only it references."""
+    kept_commits = {c.url for c in fix_commits(u for r in kept for u in r.references)[0]}
+    own_commits = {c.url for c in fix_commits(record.references)[0]} - kept_commits
+    return any(s.reference == record.source or s.reference in own_commits for s in found.symbols)
+
+
 def _scoped_to(record: AdvisoryRecord, package: AffectedPackage) -> AdvisoryRecord:
     """The record as it speaks for one package: that package's entry only."""
     key = (package.ecosystem, package.name)
@@ -5612,9 +5641,8 @@ def _searched(found: SymbolResolution | None) -> SymbolResolution | None:
         return found
     if kept:
         return found.model_copy(update={"symbols": kept})
-    return found.model_copy(
-        update={"status": SymbolStatus.DEGRADED, "symbols": (), "note": UNSEARCHABLE}
-    )
+    note = "; ".join(n for n in (found.note, UNSEARCHABLE) if n)  # a not-kept mark stays
+    return found.model_copy(update={"status": SymbolStatus.DEGRADED, "symbols": (), "note": note})
 
 
 def _with_judged(found: SymbolResolution | None, judged: Sequence[str]) -> SymbolResolution | None:
