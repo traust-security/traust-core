@@ -234,11 +234,11 @@ def test_confirming_records_the_confirmers_decision_and_closes_the_item(engine: 
 
 def test_rejecting_records_the_supplied_judgement_not_an_inferred_opposite(engine: Engine) -> None:
     svc, finding, item = queued_item(engine)
-    statement = RecordDecision(finding_id=saved_id(finding), severity="low", rationale=WHY)
+    statement = RecordDecision(finding_id=saved_id(finding), resolution="open", rationale=WHY)
     closed = svc.attest(item.id, ALICE, AttestationDecision.REJECT, statement)
     (made,) = service(engine).history(saved_id(finding))
     assert (closed.status, closed.resolved_by_decision_id) == ("rejected", made.id)
-    assert (made.validity, made.severity, made.rationale) == (None, "low", WHY)
+    assert (made.validity, made.resolution, made.rationale) == (None, "open", WHY)
 
 
 @pytest.mark.parametrize("outcome", list(AttestationDecision))
@@ -363,7 +363,7 @@ def test_replaying_an_answer_keeps_the_receipt_and_refuses_competing_closures(
 ) -> None:
     _, finding, item = queued_item(engine)
     svc = attestation(engine, Thread(), ledger=True)
-    statement = RecordDecision(finding_id=saved_id(finding), severity="low", rationale=WHY)
+    statement = RecordDecision(finding_id=saved_id(finding), resolution="open", rationale=WHY)
     closed = svc.attest(item.id, ALICE, outcome, statement)
     assert svc.attest(item.id, ALICE, outcome, statement) == closed
     opposite = (
@@ -373,7 +373,7 @@ def test_replaying_an_answer_keeps_the_receipt_and_refuses_competing_closures(
     )
     for result, answer, who in (
         (opposite, statement, ALICE),
-        (outcome, statement.model_copy(update={"severity": "high"}), ALICE),
+        (outcome, statement.model_copy(update={"resolution": "resolved"}), ALICE),
         (
             outcome,
             statement.model_copy(update={"rationale": "A different proposed judgement."}),
@@ -446,7 +446,7 @@ def test_broken_ledger_history_refuses_the_answer_without_closing_its_review(
     statement = (
         judgement
         if replay
-        else RecordDecision(finding_id=saved_id(finding), severity="low", rationale=WHY)
+        else RecordDecision(finding_id=saved_id(finding), resolution="open", rationale=WHY)
     )
     with pytest.raises(IntegrityError):
         svc.attest(item.id, ALICE, outcome, statement)
@@ -560,7 +560,7 @@ def test_distinct_proposals_for_one_finding_keep_distinct_pending_reviews(engine
         RecordDecision(finding_id=saved_id(finding), validity="confirmed", rationale=WHY), ALICE
     )
     rated = svc._decisions.decide(
-        RecordDecision(finding_id=saved_id(finding), severity="low", rationale=WHY), ALICE
+        RecordDecision(finding_id=saved_id(finding), resolution="open", rationale=WHY), ALICE
     )
     first = svc.request(saved_id(finding), saved_id(confirmed), ReviewReason.ANALYST_REVIEW)
     second = svc.request(saved_id(finding), saved_id(rated), ReviewReason.ANALYST_REVIEW)
@@ -599,7 +599,7 @@ def test_a_legacy_layer_is_verified_once_before_its_frontier_is_materialized(
             item.id,
             ALICE,
             AttestationDecision.CONFIRM,
-            RecordDecision(finding_id=saved_id(finding), severity="low", rationale=WHY),
+            RecordDecision(finding_id=saved_id(finding), resolution="open", rationale=WHY),
         )
     finally:
         sa.event.remove(engine, "before_cursor_execute", count_history_reads)

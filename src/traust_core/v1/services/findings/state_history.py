@@ -251,7 +251,6 @@ def stamp(
     in one transaction."""
     refuse_scored_twice(draft)
     history = uow.decisions.list_for_finding(draft.finding_id) if history is None else history
-    refuse_new_level(draft, history)
     finding = uow.findings.get(draft.finding_id)
     folded = fold(
         uow, rating, draft.finding_id, finding.kind, [*history, draft], cvss, finding.advisory_id
@@ -269,7 +268,9 @@ def record(
     cvss: AdvisoryCvssReader | None = None,
 ) -> Decision:
     """Stamp and append one decision, then settle the finding's pre-D16 level reviews it
-    settles: every decision write's one path."""
+    settles: every decision write's one path, so none records a severity level (D16)."""
+    history = uow.decisions.list_for_finding(draft.finding_id) if history is None else history
+    refuse_new_level(draft, history)
     saved = uow.decisions.add_statement(stamp(draft, uow, rating, history=history, cvss=cvss))
     settle_reviews(uow, rating, saved.finding_id, saved.id, cvss)
     return saved

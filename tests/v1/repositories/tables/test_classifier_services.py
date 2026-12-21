@@ -129,11 +129,10 @@ def assert_persisted_validity(
 def test_decide_persists_once_and_returns_original_identity(uow, seed):
     finding = seed.finding()
     service = decisions(uow)
-    first = service.decide(command(saved_id(finding), severity="high"), ANALYST)
+    first = service.decide(command(saved_id(finding)), ANALYST)
     repeated = service.decide(
         command(
             saved_id(finding),
-            severity="high",
             occurred_at=T0 + timedelta(days=1),
             source_channel="interactive",
         ),
@@ -161,6 +160,7 @@ def test_decide_persists_once_and_returns_original_identity(uow, seed):
         ("source_channel", "triage_report", ModelValidationError),
         ("source_channel", "restatement", ModelValidationError),
         ("source_channel", "made_up", ModelValidationError),
+        ("severity", "high", ModelValidationError),  # D16: no severity level at the door
     ],
 )
 def test_decide_rejects_raw_deprecated_or_unknown_values_before_any_write(
@@ -290,13 +290,10 @@ def test_generated_and_transport_metadata_do_not_change_statement_identity(uow, 
 def test_restatement_appends_a_real_correction_and_retry_is_idempotent(uow, seed):
     finding = seed.finding()
     service = decisions(uow)
-    first = service.decide(
-        command(saved_id(finding), severity="high", evidence_grade="E1"), ANALYST
-    )
+    first = service.decide(command(saved_id(finding), evidence_grade="E1"), ANALYST)
     correction = Restatement(
         decision_id=saved_id(first),
         validity="false_positive",
-        severity="low",
         evidence_grade="E0",
         reason="data_error",
         ticket="https://tracker.example/SEC-1",
@@ -565,7 +562,9 @@ def test_administrative_closure_is_not_rejection(uow, seed):
 def test_outer_failure_rolls_back_nested_decision_and_review_writes(engine):
     uow = SqlTraustUnitOfWork(engine)
     with uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     with pytest.raises(RuntimeError, match="later operation"), uow:
         decision = decisions(uow).decide(command(saved_id(finding)), ANALYST)
@@ -583,7 +582,9 @@ def test_outer_failure_rolls_back_nested_decision_and_review_writes(engine):
 def test_top_level_decide_commits_real_rows(engine):
     uow = SqlTraustUnitOfWork(engine)
     with uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     saved = decisions(uow).decide(command(saved_id(finding)), ANALYST)
     with SqlTraustUnitOfWork(engine) as independent:
@@ -652,13 +653,13 @@ def test_assessment_kind_reads_both_spellings_and_preserves_legacy_member(uow, s
 
 @pytest.mark.parametrize(
     "field,value",
-    [("validity", "false_positive"), ("severity", "low"), ("resolution", "resolved")],
+    [("validity", "false_positive"), ("resolution", "resolved")],
 )
 def test_ungraded_claim_cannot_override_an_existing_answer(uow, seed, field, value):
     finding = seed.finding()
     service = decisions(uow)
     first = service.decide(
-        command(saved_id(finding), severity="high", resolution="open", evidence_grade="E0"),
+        command(saved_id(finding), resolution="open", evidence_grade="E0"),
         ANALYST,
     )
     with pytest.raises(ValidationError):
@@ -707,7 +708,9 @@ def test_stronger_execution_proof_can_correct_a_weaker_inference(uow, seed):
 def test_verified_human_can_accept_risk_without_exploit_proof_or_an_admin_role(engine):
     uow = SqlTraustUnitOfWork(engine)
     with uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     service = decisions(uow)
     proof = service.decide(
@@ -793,8 +796,9 @@ def test_canonical_resend_preserves_original_ledger_bytes_and_merkle_metadata(uo
 
 def test_rejected_bare_refutation_cannot_close_the_finding(uow, seed):
     finding = seed.finding()
+    seed.occurrence(finding)  # reported high: the open-high count reads it
     service = decisions(uow)
-    service.decide(command(saved_id(finding), severity="high", evidence_grade="E0"), ANALYST)
+    service.decide(command(saved_id(finding), evidence_grade="E0"), ANALYST)
     assert open_high(uow, finding) == 1
     with pytest.raises(ValidationError):
         service.decide(
@@ -813,12 +817,12 @@ def test_persisted_e0_refutation_needs_two_distinct_humans_and_replay_is_not_a_v
 ) -> None:
     uow = SqlTraustUnitOfWork(engine)
     with uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     service = decisions(uow)
-    proof = service.decide(
-        command(saved_id(finding), severity="high", evidence_grade="E0"), ANALYST
-    )
+    proof = service.decide(command(saved_id(finding), evidence_grade="E0"), ANALYST)
     with uow:
         seed = Seed(uow)
         layer = seed.layer(
@@ -865,12 +869,12 @@ def test_persisted_weaker_second_human_refutation_does_not_close_e0_proof(
 ) -> None:
     uow = SqlTraustUnitOfWork(engine)
     with uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     service = decisions(uow)
-    proof = service.decide(
-        command(saved_id(finding), severity="high", evidence_grade="E0"), ANALYST
-    )
+    proof = service.decide(command(saved_id(finding), evidence_grade="E0"), ANALYST)
     first = service.decide(
         command(
             saved_id(finding),
@@ -896,12 +900,12 @@ def test_persisted_weaker_second_human_refutation_does_not_close_e0_proof(
 def test_persisted_new_e0_confirmation_resets_prior_human_concurrence(engine: Engine) -> None:
     uow = SqlTraustUnitOfWork(engine)
     with uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     service = decisions(uow)
-    proof = service.decide(
-        command(saved_id(finding), severity="high", evidence_grade="E0"), ANALYST
-    )
+    proof = service.decide(command(saved_id(finding), evidence_grade="E0"), ANALYST)
     request = command(saved_id(finding), validity="false_positive", evidence_grade="E0")
     first = service.decide(
         request.model_copy(update={"occurred_at": T0 + timedelta(hours=1)}), REVIEWER
@@ -914,7 +918,6 @@ def test_persisted_new_e0_confirmation_resets_prior_human_concurrence(engine: En
     latest_proof = service.decide(
         command(
             saved_id(finding),
-            severity="high",
             evidence_grade="E0",
             reason="regression",
             occurred_at=T0 + timedelta(hours=3),
@@ -942,12 +945,12 @@ def test_persisted_authorized_restatement_excludes_the_corrected_e0_proof(
 ) -> None:
     uow = SqlTraustUnitOfWork(engine)
     with uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     service = decisions(uow)
-    proof = service.decide(
-        command(saved_id(finding), severity="high", evidence_grade="E0"), ANALYST
-    )
+    proof = service.decide(command(saved_id(finding), evidence_grade="E0"), ANALYST)
     assert_persisted_validity(engine, finding, [proof], "confirmed", 1)
     corrected = service.restate(
         Restatement(
@@ -984,13 +987,13 @@ def test_dropped_validity_resend_matches_the_remaining_real_judgement(uow, seed,
         finding,
         actor=ANALYST.ref,
         validity=validity,
-        severity="high",
+        resolution="open",
         statement_key="preserved-dropped-validity-key",
     )
     service = decisions(uow)
     read = service.get(saved_id(original))
-    assert read.validity is None and read.severity == "high"
-    resent = service.decide(command(saved_id(finding), validity=None, severity="high"), ANALYST)
+    assert read.validity is None and read.resolution == "open"
+    resent = service.decide(command(saved_id(finding), validity=None, resolution="open"), ANALYST)
     assert resent.id == original.id
     assert resent.statement_key == original.statement_key
     assert service.statement_key(original) == service.statement_key(resent)
@@ -1013,20 +1016,18 @@ def test_bulk_closed_import_appears_in_its_own_queue_without_remapping_rejection
 
 def test_concurrent_differing_statements_cannot_admit_weaker_proof(engine):
     with SqlTraustUnitOfWork(engine) as uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         seed_service = decisions(uow)
-        seed_service.decide(
-            command(saved_id(finding), severity="high", evidence_grade="E3"), ANALYST
-        )
+        seed_service.decide(command(saved_id(finding), evidence_grade="E3"), ANALYST)
         uow.commit()
     inserted, release, started, finished = Event(), Event(), Event(), Event()
 
     def stronger():
         uow = SqlTraustUnitOfWork(engine)
         with uow.write():
-            result = decisions(uow).decide(
-                command(saved_id(finding), severity="high", evidence_grade="E0"), ANALYST
-            )
+            result = decisions(uow).decide(command(saved_id(finding), evidence_grade="E0"), ANALYST)
             inserted.set()
             assert release.wait(5)
             uow.commit()
@@ -1041,7 +1042,6 @@ def test_concurrent_differing_statements_cannot_admit_weaker_proof(engine):
                     saved_id(finding),
                     validity="false_positive",
                     evidence_grade="E2",
-                    severity="low",
                 ),
                 REVIEWER,
             )
@@ -1069,7 +1069,9 @@ def test_concurrent_differing_statements_cannot_admit_weaker_proof(engine):
 
 def test_concurrent_canonical_resends_return_one_saved_decision(engine):
     with SqlTraustUnitOfWork(engine) as uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     request = command(saved_id(finding))
 
@@ -1088,7 +1090,9 @@ def test_existing_sqlite_read_snapshot_cannot_silently_promote_to_admission_writ
     if engine.dialect.name != "sqlite":
         pytest.skip("SQLite read-snapshot promotion rule")
     with SqlTraustUnitOfWork(engine) as uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
         uow.connection.exec_driver_sql("BEGIN")
         assert uow.findings.get(saved_id(finding)) == finding
@@ -1100,7 +1104,9 @@ def test_existing_sqlite_read_snapshot_cannot_silently_promote_to_admission_writ
 def test_required_ledger_failure_rolls_back_the_decision_and_proof(engine):
     uow = SqlTraustUnitOfWork(engine)
     with uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     service = decisions(uow, LedgerService(uow, LedgerConfig(required=True)))
 
@@ -1118,11 +1124,13 @@ def test_required_ledger_failure_rolls_back_the_decision_and_proof(engine):
 def test_caught_required_ledger_failure_cannot_be_committed(engine, existing_proof, error):
     uow = SqlTraustUnitOfWork(engine)
     with uow:
-        finding = Seed(uow).finding()
+        seeded = Seed(uow)
+        finding = seeded.finding()
+        seeded.occurrence(finding)  # reported high: the open-high count reads it
         uow.commit()
     if existing_proof:
         decisions(uow, LedgerService(uow, LedgerConfig())).decide(
-            command(saved_id(finding), severity="high", evidence_grade="E1"), ANALYST
+            command(saved_id(finding), evidence_grade="E1"), ANALYST
         )
     with uow:
         before_decisions = uow.decisions.list_for_finding(saved_id(finding))
@@ -1135,9 +1143,7 @@ def test_caught_required_ledger_failure_cannot_be_committed(engine, existing_pro
     with uow:
         uow.findings.update(finding.model_copy(update={"title": "Uncommitted aggregate change"}))
         with pytest.raises(error):
-            service.decide(
-                command(saved_id(finding), severity="critical", evidence_grade="E0"), ANALYST
-            )
+            service.decide(command(saved_id(finding), evidence_grade="E0"), ANALYST)
         with pytest.raises(RepositoryError):
             uow.commit()
 

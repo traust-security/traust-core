@@ -1281,6 +1281,10 @@ def normalize_classifiers(
     )
 
 
+def _human_actor(actor: str | None) -> bool:
+    return (actor or "").startswith(f"{ActorKind.HUMAN}:")
+
+
 @dataclass(frozen=True, slots=True)
 class _Statement:
     decision: Decision
@@ -1300,10 +1304,6 @@ class _Statement:
         return bool(getattr(self.decision, "challenged_cvss_vector", None)) and (
             not self.human or getattr(self.decision, "restates_id", None) is not None
         )
-
-
-def _human_actor(actor: str | None) -> bool:
-    return (actor or "").startswith(f"{ActorKind.HUMAN}:")
 
     @property
     def strength(self) -> int:

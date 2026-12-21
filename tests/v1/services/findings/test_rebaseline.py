@@ -30,7 +30,7 @@ from traust_core.v1.models.findings import (
 )
 from traust_core.v1.models.identity import IdentitySource, Principal, Role
 from traust_core.v1.models.integrity import Fingerprint, sha256_hex
-from traust_core.v1.models.vocabulary import ActorKind, Severity
+from traust_core.v1.models.vocabulary import ActorKind, Severity, Validity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.findings import FindingIntake, IdentityPolicy, TaxonomyPolicy
 
@@ -200,7 +200,7 @@ def attest(services: Any, finding_id: UUID, reason: str = "rebaseline_mapping") 
     statement = RecordDecision(
         finding_id=finding_id,
         rationale="same injection: the handler moved files",
-        severity=Severity.HIGH,
+        validity=Validity.CONFIRMED,
         reason="baseline_rewrite",
         occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
     )
@@ -309,7 +309,7 @@ def test_baseline_mapping_decisions_are_not_retained_claim_corrections(
     proposal = services.findings.decisions.decide(
         RecordDecision(
             finding_id=finding_id,
-            severity=Severity.HIGH,
+            validity=Validity.CONFIRMED,
             reason="baseline_rewrite",
             rationale="The verified human proposes the handler identity mapping.",
         ),
@@ -322,7 +322,7 @@ def test_baseline_mapping_decisions_are_not_retained_claim_corrections(
         item.id,
         RecordDecision(
             finding_id=finding_id,
-            severity=Severity.HIGH,
+            validity=Validity.CONFIRMED,
             reason="baseline_rewrite",
             rationale=proposal.rationale,
         ),
