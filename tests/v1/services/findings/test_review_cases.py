@@ -137,7 +137,7 @@ def test_review_cases_identify_the_selected_proposal_and_its_answer(engine: Engi
     second_proposal = findings.decisions.decide(
         RecordDecision(
             finding_id=saved_id(finding),
-            severity="low",
+            resolution="open",
             rationale="Reviewed impact is confined to one caller.",
             occurred_at=NOW - timedelta(hours=1),
         ),

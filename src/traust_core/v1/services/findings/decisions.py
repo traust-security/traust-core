@@ -638,7 +638,7 @@ class FindingDecisions:
             replaced is not None
             and replaced.severity is not None
             and draft.severity is None
-            and (replaced.actor or "").startswith("human:")
+            and replaced.assessment_id is None
         )
         if vector is None and not clearing:
             return

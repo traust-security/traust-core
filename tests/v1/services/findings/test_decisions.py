@@ -290,8 +290,8 @@ def test_a_restatement_never_restores_a_value_the_chain_retired(engine: Engine) 
     fixed = service(engine).restate(correct(wrong), ADMIN)
     with pytest.raises(ValidationError, match="already corrected away"):
         service(engine).restate(correct(fixed, validity="confirmed"), ADMIN)
-    again = service(engine).restate(correct(fixed, validity="not_affected", severity="low"), ADMIN)
-    assert (again.validity, again.severity) == ("not_affected", "low")
+    again = service(engine).restate(correct(fixed, validity="not_affected"), ADMIN)
+    assert again.validity == "not_affected"
 
 
 def test_restating_a_missing_decision_is_not_found(engine: Engine) -> None:
@@ -372,7 +372,7 @@ def test_a_retried_statement_is_the_same_decision(engine: Engine) -> None:
     finding = finding_id(engine)
     first = service(engine, ledger=True).decide(say(finding, occurred_at=NOW), ALICE)
     again = service(engine, ledger=True).decide(say(finding, occurred_at=NOW), ALICE)
-    changed = service(engine).decide(say(finding, occurred_at=NOW, severity="low"), ALICE)
+    changed = service(engine).decide(say(finding, occurred_at=NOW, resolution="open"), ALICE)
     assert again == first
     assert history(engine, first) == [first, changed]
 

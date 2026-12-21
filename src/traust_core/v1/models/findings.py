@@ -978,7 +978,7 @@ class Restatement(Model):
         if (
             self.challenged_cvss_vector is not None
             or self.clear_severity
-            or not _human_actor(restated.actor)
+            or restated.assessment_id is not None
         ):
             updates["severity"] = None
         if self.challenged_cvss_vector is not None:
@@ -1018,7 +1018,8 @@ class Restatement(Model):
             raise ValidationError(
                 "a restatement replaces a severity level with a vector or clears it, not both"
             )
-        if self.clear_severity and (restated.severity is None or not _human_actor(restated.actor)):
+        recorded = restated.severity is not None and restated.assessment_id is None
+        if self.clear_severity and not recorded:
             raise ValidationError("nothing to clear: the decision records no person's severity")
         if self.challenged_cvss_vector is not None and (
             self.challenged_cvss_vector == restated.challenged_cvss_vector
@@ -1383,7 +1384,7 @@ def refuse_new_level(decision: Decision, history: Sequence[Decision]) -> None:
     )
     if (
         restated is None
-        or not _human_actor(restated.actor)
+        or restated.assessment_id is not None
         or normalize_decision(restated).severity != normalize_decision(decision).severity
     ):
         raise ValidationError(
@@ -1454,12 +1455,12 @@ def _legacy_levels(decisions: Sequence[Any], effective: Sequence[Any]) -> list[t
     by_id = {d.id: d for d in decisions if d.id is not None}
     found = []
     for row in effective:
-        if row.severity is not None or not _human_actor(row.actor):
+        if row.severity is not None or row.restates_id is None:
             continue
         step = row
         while (prior := by_id.get(getattr(step, "restates_id", None))) is not None:
             if prior.severity is not None:
-                if _human_actor(prior.actor) and _human_actor(step.actor):
+                if prior.assessment_id is None:
                     found.append((prior, getattr(row, "challenged_cvss_vector", None) is None))
                 break
             step = prior
@@ -1627,7 +1628,9 @@ class Disposition(Model):
         replaced = [(_Statement(normalize(d)), c) for d, c in _legacy_levels(decisions, effective)]
         cleared = {id(s) for s, c in replaced if c}
         levels = [s for s, _ in replaced] + [
-            s for s in said if s.human and s.decision.severity in _JUDGEMENTS["severity"]
+            s
+            for s in said
+            if s.decision.assessment_id is None and s.decision.severity in _JUDGEMENTS["severity"]
         ]
         rated = _strongest(sorted(levels, key=lambda s: s.at), "severity")
         return cls(

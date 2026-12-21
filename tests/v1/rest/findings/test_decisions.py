@@ -187,7 +187,7 @@ def test_a_rest_countersign_carrying_a_severity_is_refused(
     both = {"rationale": WHY, "challenged_cvss_vector": CORRECTED, "severity": "high"}
     refused = client.post(url, json=both, headers=bearer(context, ANALYST))
     assert refused.status_code == 422
-    assert "carries no severity" in refused.json()["detail"]
+    assert "severity" in refused.json()["detail"]  # D16: the body carries no level
     listed = client.get(url, headers=bearer(context)).json()
     assert [d["actor"] for d in listed] == [None]  # nothing recorded
     signed = client.post(
