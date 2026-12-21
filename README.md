@@ -723,10 +723,12 @@ scanner's) by `effective`'s order.
   (`RecordDecision`, REST `DecisionBody`) and a restatement take none (a body naming one is a
   422), and every decision write (`state_history.record`) refuses one. A cloud-config audit's
   rubric level is its occurrence's reported level (`scanner`); an older audit's level, recorded
-  as its own decision, is read the same way. A validation's level-only `severity_validation.proposal`
+  as its own decision, is read the same way, whatever Checkov said and even when a restatement
+  carried it onto a person's row. A validation's level-only `severity_validation.proposal`
   changes nothing and opens no review. A level a person recorded before D16 keeps applying as
   `judgement` and has one `severity_without_evidence` review (data channel `0008` opens them and
-  restamps every finding). It holds until its replacement applies, and the review settles then:
+  restamps every finding). It holds until its replacement applies; the review settles then, and a
+  settled level no longer counts in any read (the views, the census, the stamp):
   - an administrator's restatement carrying `challenged_cvss_vector` (an override, shaped as a
     challenge of the published Base and scored by the calculator) or `clear_severity` (only that
     level goes; validity and resolution stay). A raise applies at once; a lowering waits for one

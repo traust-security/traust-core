@@ -45,9 +45,8 @@ class DecisionBody(Model):
 
 
 class RestatementBody(Model):
-    """An administrator's correction; the decision is the path, never the body. A severity
-    changes only by a vector the calculator scores or by clearing a pre-D16 level (D16); a
-    body naming a level is refused (422)."""
+    """An administrator's correction; the decision is the path, never the body. A body naming
+    a severity level is refused (422, D16)."""
 
     reason: RestatementReason
     ticket: Annotated[str, Field(max_length=200)]

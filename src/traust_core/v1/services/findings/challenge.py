@@ -192,9 +192,8 @@ def admit(
 
 
 def override(vector: str, *, current: str | None, advisory: bool) -> str:
-    """An administrator's override vector (a restatement, D16): the same shape a machine's
-    proposal must have, scored by the calculator; its authority is the restatement's ticket
-    and approvers rather than metric evidence."""
+    """An administrator's override vector: a machine proposal's shape, scored by the
+    calculator; its authority is the restatement's ticket and approvers (D16)."""
     return str(_shaped(vector, current=current, advisory=advisory)[0])
 
 

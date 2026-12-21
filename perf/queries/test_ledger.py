@@ -150,7 +150,7 @@ def countersign(uow: SqlTraustUnitOfWork, url: str, n: int, outcome: Attestation
         outcome,
         RecordDecision(
             finding_id=original.finding_id,
-            severity="high",
+            resolution="open",
             evidence_grade="E1",
             rationale="An explicit human judgement after reviewing the complete layer.",
         ),

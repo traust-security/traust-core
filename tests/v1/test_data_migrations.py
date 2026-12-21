@@ -785,7 +785,7 @@ def test_the_upgrade_opens_one_review_per_pre_d16_level_and_converts_cloud_confi
             seed = Seed(uow)
             repository = seed.repository(url="https://github.com/example/backfill-severity")
             ref = seed.repository_ref(repository)
-            typed, restated, audited, plain = (seed.finding(repository) for _ in range(4))
+            typed, restated, audited, plain, carried = (seed.finding(repository) for _ in range(5))
             seed.occurrence(typed, seed.assessment(ref), severity="low")
             legacy = seed.decision(typed, actor=HUMAN, validity=None, severity="high")
             seed.occurrence(restated, seed.assessment(ref), severity="low")
@@ -807,6 +807,23 @@ def test_the_upgrade_opens_one_review_per_pre_d16_level_and_converts_cloud_confi
             )
             seed.occurrence(plain, seed.assessment(ref), severity="medium")
             seed.decision(plain, actor=HUMAN, validity="confirmed")
+            # an older audit re-rated Checkov's high as critical; a pre-D16 restatement then
+            # copied that assessor decision onto a person's row for its validity
+            reaudit = seed.assessment(ref, kind="cloud-config")
+            seed.occurrence(carried, reaudit, severity="high")
+            rated = seed.decision(
+                carried, assessment_id=reaudit.id, actor=None, validity=None, severity="critical"
+            )
+            seed.decision(
+                carried,
+                actor=HUMAN,
+                validity="false_positive",
+                severity="critical",
+                restates_id=rated.id,
+                ticket="SEC-2",
+                reason="data_error",
+                rationale="the check was suppressed by policy",
+            )
             uow.commit()
         with engine.begin() as conn:  # the store before D16: the entry pending
             conn.exec_driver_sql(f"DELETE FROM core_upgrade WHERE name = '{SEVERITY_ENTRY}'")
@@ -814,39 +831,46 @@ def test_the_upgrade_opens_one_review_per_pre_d16_level_and_converts_cloud_confi
         assert [entry.name for entry in data_migrations.pending(engine)] == [SEVERITY_ENTRY]
         assert [e.name for e in data_migrations.run(engine, cvss=None)] == [SEVERITY_ENTRY]
 
-        def reviews() -> set[tuple[UUID, UUID | None, str]]:
+        def reviews() -> list[tuple[str, str, str]]:  # a list: a duplicate review fails
             with SqlTraustUnitOfWork(engine) as uow:
-                return {
-                    (item.finding_id, item.decision_id, str(item.status))
-                    for found in (typed, restated, audited, plain)
+                return sorted(
+                    (str(item.finding_id), str(item.decision_id), str(item.status))
+                    for found in (typed, restated, audited, plain, carried)
                     for item in uow.review_items.list_for_finding(found.id)
                     if item.reason == "severity_without_evidence"
-                }
+                )
 
         def stamped() -> dict[UUID, str | None]:
             with engine.connect() as conn:
                 rows = conn.exec_driver_sql(f"SELECT id, current_severity FROM {finding_table}")
                 return {UUID(str(row[0])): row[1] for row in rows}
 
-        assert reviews() == {
-            (typed.id, legacy.id, "pending"),
-            (restated.id, copy.id, "pending"),
-        }
+        assert reviews() == sorted(
+            [
+                (str(typed.id), str(legacy.id), "pending"),
+                (str(restated.id), str(copy.id), "pending"),
+            ]
+        )
         assert stamped() == {
             typed.id: "high",
             restated.id: "critical",
             audited.id: "medium",
             plain.id: "medium",
+            carried.id: "critical",  # the audit's level, as its occurrence's
         }
         rating = RatingPolicy(RatingConfig())
         with SqlTraustUnitOfWork(engine) as uow:
             shown = {
                 v.finding.id: (v.effective_severity, v.cvss.basis if v.cvss else None)
                 for v in FindingViewQuery(rating).views(
-                    uow, [uow.findings.get(f.id) for f in (typed, audited)]
+                    uow, [uow.findings.get(f.id) for f in (typed, audited, carried)]
                 )
             }
-        assert shown == {typed.id: ("high", "judgement"), audited.id: ("medium", "scanner")}
+        assert shown == {
+            typed.id: ("high", "judgement"),
+            audited.id: ("medium", "scanner"),
+            carried.id: ("critical", "scanner"),
+        }
 
         before = (reviews(), stamped())
         data_migrations._severity_review_backfill(engine, None)  # replay: exact, nothing new

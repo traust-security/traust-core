@@ -280,17 +280,15 @@ def settle_reviews(
     by: UUID | None,
     cvss: AdvisoryCvssReader | None = None,
 ) -> None:
-    """Each pending `severity_without_evidence` review follows its decision's restatements (a
-    restatement for another field carries the level, and the review, to the new row) and is
-    settled once the level's replacement applies (D16, third round): an applied challenged
-    vector (a machine lane's or an administrator's override), or a clear that lowers nothing or
-    was countersigned. `by`: the decision whose write settled it (accepted, linked); none for a
-    refold after a report (closed, unreviewed)."""
+    """Move each pending `severity_without_evidence` review onto its decision's restatement and
+    settle it once its replacement applies (D16): `by` the deciding write, else unreviewed."""
     reason = ReviewReason.SEVERITY_WITHOUT_EVIDENCE
     items = [
         item
         for item in uow.review_items.list_for_finding(finding_id)
-        if item.reason == reason and item.status == ReviewItemStatus.PENDING
+        if item.reason == reason
+        and item.status == ReviewItemStatus.PENDING
+        and item.decision_id is not None
     ]
     if not items:
         return

@@ -427,6 +427,28 @@ def test_has_pending_only_counts_the_findings_unresolved_reviews(seed: Seed) -> 
     assert not seed.uow.review_items.has_pending(finding.id)
 
 
+def test_settled_decisions_are_the_closed_items_of_a_reason_naming_a_decision(
+    seed: Seed,
+) -> None:
+    u = seed.uow
+    finding, other = seed.finding(), seed.finding()
+    level, kept = seed.decision(finding), seed.decision(finding)
+    reason = "severity_without_evidence"
+    seed.review_item(finding, reason=reason, decision_id=level.id, status="accepted")
+    seed.review_item(finding, reason=reason, decision_id=kept.id)  # still pending
+    seed.review_item(finding, reason=reason, status="accepted")  # names no decision
+    seed.review_item(finding, reason="analyst_review", decision_id=kept.id, status="accepted")
+    closed = seed.review_item(other, reason=reason, status="closed_unreviewed")
+    elsewhere = seed.decision(other)
+    u.review_items.update(closed.model_copy(update={"decision_id": elsewhere.id}))
+    found = u.review_items.settled_decisions([finding.id, other.id], reason)
+    assert sorted(found, key=str) == sorted(
+        [(finding.id, level.id), (other.id, elsewhere.id)], key=str
+    )
+    assert u.review_items.settled_decisions([finding.id], reason, T0 - timedelta(days=1)) == []
+    assert u.review_items.settled_decisions([], reason) == []
+
+
 def test_add_statement_uses_unique_key_without_mutating_the_original(seed: Seed) -> None:
     finding = seed.finding()
     raw = seed.new_decision(finding, statement_key="canonical-key", validity="confirmed")

@@ -367,10 +367,8 @@ _VALIDITY = {
 # NEED(contracts: label-taxonomy): control_refs become finding_label rows once contracts closes
 # the label taxonomy; until then they stay in the report.
 def audit_candidates(doc: CloudConfigAuditArtifact, repository_id: UUID) -> list[FindingCandidate]:
-    """Every finding the report states, for intake: a policy check on its resources, with the
-    audit's rubric level as its reported level (basis `scanner`). A cloud-config finding has no
-    CVSS vector (D13's exception) and OSS Checkov rates nothing, so the rubric level is the
-    only level it has; it is the occurrence's, never a decision (D16)."""
+    """Every finding the report states, for intake: a policy check on its resources, reported
+    at the audit's rubric level (basis `scanner`; no CVSS vector, D13's exception, D16)."""
     return [
         FindingCandidate(
             label=Label(f.id),

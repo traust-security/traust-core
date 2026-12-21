@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -31,7 +31,14 @@ from tests.v1.services.findings.test_challenged_vector import (
     triaged,
 )
 from traust_core.v1.errors import ForbiddenError, ValidationError
-from traust_core.v1.models.findings import Decision, Finding, RecordDecision, Restatement
+from traust_core.v1.models.findings import (
+    REAPPLIER,
+    Decision,
+    Disposition,
+    Finding,
+    RecordDecision,
+    Restatement,
+)
 from traust_core.v1.models.identity import IdentitySource, Principal, Role
 from traust_core.v1.models.vocabulary import ActorKind, Severity
 from traust_core.v1.providers.clock import FixedClock
@@ -308,3 +315,104 @@ def test_a_machine_lowering_settles_the_review_only_once_countersigned(engine: E
     assert reviews(engine, found) == [(legacy.id, "pending", None)]
     signed = countersign(engine, found, CORRECTED, ALICE)  # any person signs a machine's
     assert reviews(engine, found) == [(legacy.id, "accepted", signed.id)]
+
+
+# --- review regressions -----------------------------------------------------------------
+
+
+def legacy_only(engine: Engine, *, reported: str, level: str) -> tuple[Finding, Decision]:
+    """A finding whose person's pre-D16 decision states only a level (no validity)."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        repository = seed.repository(url=f"https://forge.example/o/{uuid4().hex}")
+        found = seed.finding(repository)
+        audit = seed.assessment(seed.repository_ref(repository))
+        seed.occurrence(found, audit, severity=reported)
+        made = seed.decision(found, actor=ANALYST, validity=None, severity=level)
+        request(uow, found.id, REASON, made.id)  # type: ignore[arg-type]
+        uow.commit()
+    return found, made
+
+
+def test_clearing_a_severity_only_decision_is_folded_by_direction(engine: Engine) -> None:
+    raised, lowering = legacy_only(engine, reported="high", level="low")
+    cleared = decisions(engine).restate(restate(lowering, clear_severity=True), ADMIN)
+    assert view(engine, raised).effective_severity == Severity.HIGH  # gone at once: a raise
+    assert reviews(engine, raised) == [(cleared.id, "accepted", cleared.id)]
+    held, legacy = legacy_only(engine, reported="low", level="high")
+    with pytest.raises(ValidationError, match="names at least one"):
+        decisions(engine).restate(restate(legacy, clear_severity=True), ADMIN)
+    waiting = decisions(engine).restate(restate(legacy, BOB.identity, clear_severity=True), ADMIN)
+    assert view(engine, held).effective_severity == Severity.HIGH  # held until countersigned
+    assert reviews(engine, held) == [(waiting.id, "pending", None)]
+
+
+def test_a_settled_review_takes_its_level_out_of_the_fold() -> None:
+    level = Decision(
+        id=uuid4(),
+        finding_id=uuid4(),
+        actor=ANALYST,
+        severity="high",
+        statement_key="k",
+        occurred_at=NOW,
+    )
+    assert Disposition.fold(level.finding_id, [level]).severity == Severity.HIGH
+    assert Disposition.fold(level.finding_id, [level], settled={level.id}).severity is None
+
+
+def test_restating_a_countersign_for_another_field_keeps_the_sign_off(engine: Engine) -> None:
+    found, _ = finding(engine, reported="critical", vector=NVD, level=None)
+    with SqlTraustUnitOfWork(engine) as uow:
+        (occurrence,) = uow.occurrences.list_for_finding(found.id)
+    triaged(
+        engine, found, occurrence.assessment_id, challenge(CORRECTED, ("PR", "H", "entry.c:47"))
+    )
+    signed = decisions(engine).decide(
+        RecordDecision(
+            finding_id=found.id,
+            rationale="the cited guard holds: an admin session is required",
+            evidence_grade="E2",
+            challenged_cvss_vector=CORRECTED,
+        ),
+        ALICE,
+    )
+    assert view(engine, found).cvss.challenge.status == "applied"
+    copy = decisions(engine).restate(restate(signed, evidence_grade="E1"), ADMIN)
+    assert copy.challenged_cvss_vector == CORRECTED  # carried, never a new proposal
+    shown = view(engine, found)
+    assert (shown.cvss.challenge.status, shown.effective_severity) == ("applied", Severity.HIGH)
+
+
+def test_an_overrides_reapplication_keeps_its_approver_gate(engine: Engine) -> None:
+    found, legacy = finding(engine, reported="critical", vector=NVD, level="critical")
+    override = decisions(engine).restate(
+        restate(legacy, BOB.identity, challenged_cvss_vector=CORRECTED), ADMIN
+    )
+    reapplied = CORRECTED.replace("AC:L", "AC:H")
+    with SqlTraustUnitOfWork(engine) as uow:  # core's own re-application of the override (D18)
+        Seed(uow).decision(
+            found,
+            actor=REAPPLIER,
+            validity=None,
+            challenged_cvss_vector=reapplied,
+            occurred_at=override.occurred_at + timedelta(seconds=1),
+        )
+        uow.commit()
+    for who in (ALICE, ADMIN):
+        with pytest.raises(ForbiddenError, match="approvers"):
+            countersign(engine, found, reapplied, who)
+    countersign(engine, found, reapplied, BOB)
+
+
+def test_an_older_audits_rubric_level_wins_over_checkovs_for_its_occurrence(
+    engine: Engine,
+) -> None:
+    with SqlTraustUnitOfWork(engine) as uow:
+        seed = Seed(uow)
+        found = seed.finding(fingerprint=hashlib.sha256(str(uuid4()).encode()).hexdigest())
+        audit = seed.assessment(kind="cloud-config")
+        seed.occurrence(found, audit, severity="high")  # Checkov's own rating
+        seed.decision(found, assessment_id=audit.id, actor=None, validity=None, severity="critical")
+        uow.commit()
+    shown = view(engine, found)
+    assert (shown.effective_severity, shown.cvss.basis) == (Severity.CRITICAL, "scanner")

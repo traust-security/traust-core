@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from functools import cache
-from typing import Any, Literal, NamedTuple, NewType, Protocol, Self
+from typing import Any, Literal, NamedTuple, NewType, Protocol, Self, TypeVar
 from uuid import UUID
 
 import pydantic
@@ -147,9 +147,8 @@ class AssessedJudgment(Model):
 
 
 class RecordDecision(Model):
-    """A person's direct statement on a finding (a verdict, a countersign): what they judged.
-    It never carries a severity level (D16): a severity changes only through a vector the
-    calculator scores."""
+    """A person's direct statement on a finding (a verdict, a countersign); never a severity
+    level (D16)."""
 
     finding_id: UUID
     rationale: str
@@ -949,10 +948,8 @@ class DroppedMetric(Model):
 
 
 class Restatement(Model):
-    """An administrator's correction of one decision: the values it fixes and its authority.
-    A severity changes only through the calculator (D16): `challenged_cvss_vector` overrides
-    it with a vector, `clear_severity` clears a level a person recorded before D16; a lowering
-    waits for one of the restatement's approvers to countersign (D17)."""
+    """An administrator's correction of one decision; a severity changes only by an override
+    vector or a clear of a pre-D16 level (D16), a lowering countersigned by an approver (D17)."""
 
     decision_id: UUID
     reason: RestatementReason
@@ -970,10 +967,8 @@ class Restatement(Model):
         return {f: v for f in RESTATABLE if (v := getattr(self, f)) is not None}
 
     def updates(self, restated: Decision) -> dict[str, object]:
-        """The restated copy's changed values: the fields it fixes, and its severity level. The
-        copy carries a person's pre-D16 level over unchanged (D16, third round) unless the
-        restatement replaces it with a vector or clears it; an assessor's level is never carried
-        (it is read as its occurrence's reported level)."""
+        """The restated copy's changes: a person's pre-D16 level is carried unless replaced or
+        cleared; an assessor's never (it is its occurrence's reported level)."""
         updates: dict[str, object] = dict(self.changes())
         if (
             self.challenged_cvss_vector is not None
@@ -1298,6 +1293,10 @@ class FoldedDecision(Protocol):
     @property
     def actor(self) -> str | None: ...
     @property
+    def validity(self) -> str | None: ...
+    @property
+    def resolution(self) -> str | None: ...
+    @property
     def severity(self) -> str | None: ...
     @property
     def challenged_cvss_vector(self) -> str | None: ...
@@ -1462,6 +1461,7 @@ def _admit_statement(
 
 
 Decisions = Mapping[UUID | None, FoldedDecision]
+_Folded = TypeVar("_Folded", bound=FoldedDecision)
 
 
 def _by_id(decisions: Sequence[FoldedDecision]) -> dict[UUID | None, FoldedDecision]:
@@ -1483,7 +1483,7 @@ def _persons_level(row: FoldedDecision, by_id: Decisions) -> bool:
     return row.severity is not None and _origin(row, by_id).assessment_id is None
 
 
-def judging(decisions: Sequence[Any]) -> list[Any]:
+def judging(decisions: Sequence[_Folded]) -> list[_Folded]:
     """The decisions a fold reads: those judging validity, severity, resolution or a vector, and
     a restatement that took a level away (a clear of a severity-only decision drops it)."""
     leveled = {d.id for d in decisions if d.id is not None and d.severity is not None}
@@ -1506,10 +1506,8 @@ def persons_level(row: FoldedDecision, decisions: Sequence[FoldedDecision]) -> b
 def _legacy_levels(
     by_id: Decisions, effective: Sequence[FoldedDecision], settled: Collection[UUID]
 ) -> list[tuple[FoldedDecision, bool]]:
-    """The pre-D16 levels a person recorded that an administrator's restatement has since
-    replaced with a vector or cleared, each with whether it was cleared: each still holds until
-    its replacement applies (D16, third round), so the fold keeps the decision that carried it.
-    One whose review settled on the restatement's row no longer counts."""
+    """Pre-D16 levels a restatement replaced or cleared (and whether cleared): each holds until
+    its replacement applies, unless its review settled (D16, third round)."""
     found = []
     for row in effective:
         if row.severity is not None or row.restates_id is None or row.id in settled:
@@ -1553,9 +1551,8 @@ def _introducer(proposal: FoldedDecision, by_id: Decisions) -> FoldedDecision:
 
 
 def proposes(row: FoldedDecision, by_id: Decisions) -> bool:
-    """A challenged vector proposal: a machine's, or an administrator's override (a restatement
-    that introduced its vector), however restated since. A person's other vector statement,
-    a restatement carrying a countersign's vector included, only countersigns."""
+    """A challenged vector proposal: a machine's, or an override (a restatement introducing its
+    vector); any other person's vector statement, restated or not, only countersigns."""
     if row.challenged_cvss_vector is None:
         return False
     first = _introducer(row, by_id)
@@ -1563,9 +1560,8 @@ def proposes(row: FoldedDecision, by_id: Decisions) -> bool:
 
 
 def _proposal(said: Sequence[_Statement], by_id: Decisions) -> _Statement | None:
-    """The challenged vector the statements admitted: a machine's (triage, validation, fuzzing,
-    or core's re-application) or an administrator's override, strongest evidence first, latest
-    within it. A person's other vector statement is only ever a countersign of one."""
+    """The admitted challenged vector (`proposes`): strongest evidence first, latest within
+    it."""
     machine = [s for s in said if proposes(s.decision, by_id)]
     if not machine:
         return None
