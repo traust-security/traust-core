@@ -1230,7 +1230,9 @@ An authored report may omit `metadata.commit`; if supplied it must exactly match
 the selected inventory ref's SHA. Unstamped rows go through native intake. A
 supplied fingerprint must match the native calculation, as must its algorithm
 when named. A mismatch or an algorithm without a fingerprint refuses the report;
-Core neither rewrites the artifact nor guesses another identity epoch. These
+Core neither rewrites the artifact nor guesses another identity epoch. `record`
+refuses the same mismatch on the rows it takes in (a secure-code, container, RPM or
+vuln-scan document; D40: a report carries no fingerprint, Core computes it). These
 checks do not redefine historical imports or third-party scanner intake.
 
 `GET /v1/assessments/{assessment_id}/intake` returns

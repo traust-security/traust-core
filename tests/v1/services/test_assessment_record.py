@@ -72,6 +72,16 @@ def fixture(path: str) -> bytes:
     return (FIXTURES / path).read_bytes()
 
 
+def widget_report() -> dict[str, Any]:
+    """`reporting/widget-report.json` as a report states it now, with no finding fingerprints
+    (D40); the file keeps its synthetic stamps for the SARIF golden."""
+    body: dict[str, Any] = json.loads(fixture("reporting/widget-report.json"))
+    for finding in body["findings"]:
+        finding.pop("fingerprint", None)
+        finding.pop("fingerprint_algo", None)
+    return body
+
+
 REPORT_CHECKS = ReportingService((), None)
 
 
@@ -574,7 +584,7 @@ def stated_repository(context: Context, ref: UUID) -> str:
 def authored_report(
     repository: str = REPOSITORIES[AssessmentKind.SECURE_CODE_CANONICAL],
 ) -> SecurityAuditArtifact:
-    body = json.loads(fixture("reporting/widget-report.json"))
+    body = widget_report()
     body["metadata"]["repository"] = repository
     body["remediation_roadmap"] = [
         {**item, "priority": "p3", "effort": None} for item in body["remediation_roadmap"]

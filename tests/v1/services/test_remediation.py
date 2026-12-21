@@ -66,6 +66,7 @@ from traust_core.v1.models.vocabulary import (
 )
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services import insight as insight_module
+from traust_core.v1.services.assessment import AssessmentService
 from traust_core.v1.services.ledger import LedgerConfig
 from traust_core.v1.services.remediation import (
     ForkPolicy,
@@ -1002,7 +1003,11 @@ AUDIT = json.loads((FIXTURES.parent / "reporting" / "widget-report.json").read_t
 
 
 def test_prepare_carries_the_latest_validation_and_the_audits_remediation_hint(
-    context: Context, service: RemediationService, engine: Engine, workspace: tuple[Path, str]
+    context: Context,
+    service: RemediationService,
+    engine: Engine,
+    workspace: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path, base = workspace
     services = context.services()
@@ -1022,6 +1027,8 @@ def test_prepare_carries_the_latest_validation_and_the_audits_remediation_hint(
     rows = [{k: v for k, v in f.items() if k != "fingerprint"} for f in raw["findings"]]
     rows[2] |= {"fingerprint": stamped.fingerprint, "fingerprint_algo": stamped.fingerprint_algo}
     doc = ReportArtifact.from_document(checked({**raw, "findings": rows}))
+    # a stored legacy row: recorded before the record door refused a stamp Core doesn't compute
+    monkeypatch.setattr(AssessmentService, "_check_stamps", lambda *_: None)
     audit = services.assessment.record(
         doc, ref.id, AssessmentKind.SECURE_CODE_CANONICAL, "skill:audit", "1", provenance()
     )
