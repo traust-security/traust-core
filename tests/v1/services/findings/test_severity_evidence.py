@@ -451,3 +451,29 @@ def test_a_level_settled_by_a_challenge_stays_out_of_the_fold_when_later_cleared
     assert (pending.severity, pending.severity_cleared) == (Severity.CRITICAL, True)
     settled = Disposition.fold(level.finding_id, [level, clear], settled={level.id})
     assert (settled.severity, settled.severity_cleared) == (None, False)
+
+
+def test_an_unscored_finding_sheds_a_lowering_level_by_a_vector_of_its_own(
+    engine: Engine,
+) -> None:
+    """A scanner-only finding has no Base to correct: the administrator's override states the
+    finding's own Base vector, scored by the calculator, and an approver countersigns it."""
+    found, legacy = finding(engine, reported="low", level="high")
+    with pytest.raises(ValidationError, match="restate with a vector"):
+        decisions(engine).restate(restate(legacy, BOB.identity, clear_severity=True), ADMIN)
+    with pytest.raises(ValidationError, match="Base metrics only"):
+        decisions(engine).restate(
+            restate(legacy, BOB.identity, challenged_cvss_vector=HIGHER + "/MAV:L"), ADMIN
+        )
+    override = decisions(engine).restate(
+        restate(legacy, BOB.identity, challenged_cvss_vector=HIGHER), ADMIN
+    )
+    shown = view(engine, found)  # 4.2 medium lowers the pre-D16 high: it waits
+    assert (shown.effective_severity, shown.cvss.challenge.status) == (
+        Severity.HIGH,
+        "awaiting_signoff",
+    )
+    signed = countersign(engine, found, HIGHER, BOB)
+    shown = view(engine, found)
+    assert (shown.effective_severity, shown.cvss.basis) == (Severity.MEDIUM, "corrected_base")
+    assert reviews(engine, found) == [(override.id, "accepted", signed.id)]

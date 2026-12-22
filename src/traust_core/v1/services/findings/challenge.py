@@ -192,8 +192,17 @@ def admit(
 
 
 def override(vector: str, *, current: str | None, advisory: bool) -> str:
-    """An administrator's override vector: a machine proposal's shape, scored by the
-    calculator; its authority is the restatement's ticket and approvers (D16)."""
+    """An administrator's override vector: a machine proposal's shape, scored by the calculator;
+    with no Base to correct (no advisory, no vector), a whole Base vector of its own (D16)."""
+    if current is None and not advisory:
+        stated = Vector.parse(vector)
+        if stated is None or score(vector) is None:
+            raise ChallengeRefused(f"the calculator can't score {vector!r}")
+        if extra := sorted(m for m in stated.metrics if m not in _BASE[stated.major]):
+            raise ChallengeRefused(
+                f"{', '.join(extra)}: a finding's own Base vector states Base metrics only"
+            )
+        return str(stated)
     return str(_shaped(vector, current=current, advisory=advisory)[0])
 
 
