@@ -731,10 +731,11 @@ scanner's) by `effective`'s order.
   settled level no longer counts in any read (the views, the census, the stamp):
   - an administrator's restatement carrying `challenged_cvss_vector` (an override, shaped as a
     challenge of the published Base and scored by the calculator) or `clear_severity` (only that
-    level goes; validity and resolution stay). A raise applies at once; a lowering waits for one
-    of the restatement's approvers to countersign, and the restatement must name one. An override
-    is countersigned with its vector (the decide door); a clear that lowers keeps the level until
-    a countersign door for clears exists.
+    level goes; validity and resolution stay). A clear is allowed only when it raises the band or
+    leaves it unchanged (leaving the finding unrated counts as a lowering); it applies at once. To
+    lower, an administrator restates with a vector: a raise applies at once, a lowering waits for
+    one of the restatement's approvers to countersign that vector at the decide door, and the
+    restatement must name one.
     A restatement for another field carries the level, and the review, to the new row;
   - a machine lane's challenged vector, when it applies.
 - **The score.** `FindingView.cvss_score` is the selected statement's score, else the report's;

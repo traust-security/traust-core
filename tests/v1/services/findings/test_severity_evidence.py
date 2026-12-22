@@ -3,9 +3,9 @@
 No new severity level is recorded on any path. A level a person recorded before D16 keeps
 applying, as basis `judgement`, and its `severity_without_evidence` review is settled when its
 replacement applies: an administrator's restatement that carries a vector the calculator scores
-or clears the level (a raise at once, a lowering once one of the restatement's approvers
-countersigns, D17), or a machine lane's challenged vector. A restatement for another field
-carries the level, and its review, to the new row.
+(a raise at once, a lowering once one of the restatement's approvers countersigns, D17) or
+clears the level (only when that lowers nothing), or a machine lane's challenged vector. A
+restatement for another field carries the level, and its review, to the new row.
 """
 
 from __future__ import annotations
@@ -231,16 +231,25 @@ def test_clearing_a_level_that_lowered_the_finding_applies_at_once(engine: Engin
     assert reviews(engine, found) == [(cleared.id, "accepted", cleared.id)]
 
 
-def test_clearing_a_level_that_raised_the_finding_waits_and_names_an_approver(
-    engine: Engine,
-) -> None:
-    found, legacy = finding(engine, reported="low", level="high")
-    with pytest.raises(ValidationError, match="names at least one"):
-        decisions(engine).restate(restate(legacy, clear_severity=True), ADMIN)
-    cleared = decisions(engine).restate(restate(legacy, BOB.identity, clear_severity=True), ADMIN)
-    shown = view(engine, found)  # nothing is lowered early: the level still holds
+@pytest.mark.parametrize("reported", ["low", "unrated"])  # unrated counts as a lowering
+def test_a_clear_that_would_lower_the_severity_is_refused(engine: Engine, reported: str) -> None:
+    found, legacy = finding(engine, reported=reported, level="high")
+    for approvers in ((), (BOB.identity,)):  # an approver doesn't make it allowed
+        with pytest.raises(ValidationError, match="restate with a vector"):
+            decisions(engine).restate(restate(legacy, *approvers, clear_severity=True), ADMIN)
+    with SqlTraustUnitOfWork(engine) as uow:
+        assert uow.decisions.list_for_finding(found.id) == [legacy]
+    shown = view(engine, found)
     assert (shown.effective_severity, shown.cvss.basis) == (Severity.HIGH, "judgement")
-    assert reviews(engine, found) == [(cleared.id, "pending", None)]
+    assert reviews(engine, found) == [(legacy.id, "pending", None)]
+
+
+def test_a_clear_that_leaves_the_band_unchanged_applies_at_once(engine: Engine) -> None:
+    found, legacy = finding(engine, reported="medium", level="medium")
+    cleared = decisions(engine).restate(restate(legacy, clear_severity=True), ADMIN)
+    shown = view(engine, found)
+    assert (shown.effective_severity, shown.cvss.basis) == (Severity.MEDIUM, "scanner")
+    assert reviews(engine, found) == [(cleared.id, "accepted", cleared.id)]
 
 
 def test_only_a_persons_recorded_level_can_be_cleared(engine: Engine) -> None:
@@ -340,11 +349,10 @@ def test_clearing_a_severity_only_decision_is_folded_by_direction(engine: Engine
     assert view(engine, raised).effective_severity == Severity.HIGH  # gone at once: a raise
     assert reviews(engine, raised) == [(cleared.id, "accepted", cleared.id)]
     held, legacy = legacy_only(engine, reported="low", level="high")
-    with pytest.raises(ValidationError, match="names at least one"):
-        decisions(engine).restate(restate(legacy, clear_severity=True), ADMIN)
-    waiting = decisions(engine).restate(restate(legacy, BOB.identity, clear_severity=True), ADMIN)
-    assert view(engine, held).effective_severity == Severity.HIGH  # held until countersigned
-    assert reviews(engine, held) == [(waiting.id, "pending", None)]
+    with pytest.raises(ValidationError, match="restate with a vector"):
+        decisions(engine).restate(restate(legacy, BOB.identity, clear_severity=True), ADMIN)
+    assert view(engine, held).effective_severity == Severity.HIGH
+    assert reviews(engine, held) == [(legacy.id, "pending", None)]
 
 
 def test_a_settled_review_takes_its_level_out_of_the_fold() -> None:

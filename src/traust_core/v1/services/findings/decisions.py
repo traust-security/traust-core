@@ -629,8 +629,8 @@ class FindingDecisions:
         history: Sequence[Decision],
         approvers: frozenset[str],
     ) -> None:
-        """A restatement that replaces or clears a severity: an override becomes the finding's
-        challenged vector, and a lowering names an approver to countersign it (D17)."""
+        """An override becomes the finding's challenged vector, and a lowering one names an approver
+        to countersign it (D17); a clear that would lower the severity is refused (D16)."""
         replaced = next((d for d in history if d.id == draft.restates_id), None)
         vector = draft.challenged_cvss_vector  # none, or carried by a restatement of another field
         if replaced is not None and vector == replaced.challenged_cvss_vector:
@@ -652,14 +652,15 @@ class FindingDecisions:
                 "weaker or ungraded evidence cannot override a challenged vector: the "
                 "restatement's evidence grade must be at least the proposal's"
             )
-        lowers = (
-            folded.challenge_status == challenged.AWAITING_SIGNOFF
-            if vector is not None
-            else folded.cleared_in_force
-        )
-        if lowers and not approvers:
+        if vector is None and folded.cleared_in_force:
             raise ValidationError(
-                "this restatement lowers the severity: it waits for one of its approvers to "
+                "clearing this level would lower the severity, so it is refused: restate with a "
+                "vector the calculator scores, which one of the restatement's approvers "
+                "countersigns"
+            )
+        if folded.challenge_status == challenged.AWAITING_SIGNOFF and not approvers:
+            raise ValidationError(
+                "this override lowers the severity: it waits for one of its approvers to "
                 "countersign, so it names at least one"
             )
 

@@ -687,3 +687,63 @@ def test_a_stored_census_from_before_the_publisher_folds_only_that_view(
     assert (entry.cvss_source, entry.cvss_publisher) == (CvssSource.VENDOR, EXAMPLE_VENDOR)
     for sibling in set(CENSUS_VIEWS) - {name}:
         assert insight.serve(sibling, ViewFilter()).built_at is not None, sibling
+
+
+def test_an_administrator_lowers_a_pre_d16_level_by_vector_never_by_a_clear(
+    context: Context,
+) -> None:
+    """D16 (owner, 2026-12-21): a clear that would lower the severity is refused; the
+    administrator restates with a vector instead, which applies once an approver countersigns."""
+    from traust_core.v1.errors import ValidationError
+    from traust_core.v1.models.findings import RecordDecision, Restatement
+    from traust_core.v1.models.identity import IdentitySource, Principal, Role
+    from traust_core.v1.models.vocabulary import ActorKind
+
+    def person(name: str, *roles: Role) -> Principal:
+        return Principal(
+            identity=f"{name}@example.com",
+            kind=ActorKind.HUMAN,
+            display=name,
+            verified_by=IdentitySource.OIDC,
+            roles=frozenset(roles),
+        )
+
+    admin, approver = person("admin", Role.RESTATE), person("bob")
+    advisory_id, finding_id = reported(context, severity="critical")
+    publish(context, {advisory_id: (stated(CvssSource.NIST, MEDIUM),)})
+    assert (view(context, finding_id).effective_severity, view(context, finding_id).cvss.basis) == (
+        Severity.CRITICAL,
+        "judgement",
+    )
+    decisions = context.services().findings.decisions
+    (legacy,) = decisions.list_for_finding(finding_id)
+    authority = {"reason": "data_error", "ticket": "SEC-7", "rationale": "typed before D16"}
+    with pytest.raises(ValidationError, match="restate with a vector"):
+        decisions.restate(
+            Restatement(decision_id=legacy.id, clear_severity=True, **authority), admin
+        )
+    lowered = MEDIUM + "/MAV:N"  # the authority's medium Base, an environmental metric stated
+    override = decisions.restate(
+        Restatement(
+            decision_id=legacy.id,
+            challenged_cvss_vector=lowered,
+            approvers=(approver.identity,),
+            **authority,
+        ),
+        admin,
+    )
+    shown = view(context, finding_id)  # the level holds until the approver countersigns
+    assert (shown.effective_severity, shown.cvss.challenge.status) == (
+        Severity.CRITICAL,
+        "awaiting_signoff",
+    )
+    decisions.decide(
+        RecordDecision(
+            finding_id=finding_id,
+            rationale="the restated vector holds, as reviewed",
+            challenged_cvss_vector=override.challenged_cvss_vector,
+        ),
+        approver,
+    )
+    shown = view(context, finding_id)
+    assert (shown.effective_severity, shown.cvss.basis) == (Severity.MEDIUM, "environmental")

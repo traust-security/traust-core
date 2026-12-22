@@ -245,9 +245,7 @@ def test_a_restatement_body_naming_a_severity_level_is_refused(
     assert [d["id"] for d in listed.json()] == [str(decision.id)]
 
 
-def test_a_restatement_clears_a_pre_d16_level_through_rest(
-    context: Context, client: TestClient
-) -> None:
+def test_a_lowering_clear_is_a_422_through_rest(context: Context, client: TestClient) -> None:
     with SqlTraustUnitOfWork(context.database) as uow:
         legacy = Seed(uow).decision(
             actor="human:analyst@example.com", validity="confirmed", severity="high"
@@ -255,15 +253,9 @@ def test_a_restatement_clears_a_pre_d16_level_through_rest(
         uow.commit()
     clear = {k: v for k, v in RESTATE.items() if k != "validity"} | {"clear_severity": True}
     url = f"/v1/decisions/{legacy.id}/restatement"
-    lowering = client.post(url, json=clear, headers=bearer(context, ADMIN))
-    assert lowering.status_code == 422  # a lowering names an approver to countersign it
-    cleared = client.post(
-        url, json={**clear, "approvers": ["bob@example.com"]}, headers=bearer(context, ADMIN)
-    )
-    assert cleared.status_code == 200
-    body = cleared.json()
-    assert (body["restates_id"], body["severity"], body["validity"]) == (
-        str(legacy.id),
-        None,
-        "confirmed",
-    )
+    approved = {**clear, "approvers": ["bob@example.com"]}
+    lowering = client.post(url, json=approved, headers=bearer(context, ADMIN))
+    assert lowering.status_code == 422  # it would leave the finding unrated: a lowering
+    assert "restate with a vector" in lowering.json()["detail"]
+    listed = client.get(f"/v1/findings/{legacy.finding_id}/decisions", headers=bearer(context))
+    assert [d["id"] for d in listed.json()] == [str(legacy.id)]
