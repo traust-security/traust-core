@@ -1515,7 +1515,7 @@ def _legacy_levels(
         step = row
         while (prior := by_id.get(step.restates_id)) is not None:
             if prior.severity is not None:
-                if _persons_level(prior, by_id):
+                if _persons_level(prior, by_id) and prior.id not in settled:
                     found.append((prior, row.challenged_cvss_vector is None))
                 break
             step = prior

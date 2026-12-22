@@ -424,3 +424,30 @@ def test_an_older_audits_rubric_level_wins_over_checkovs_for_its_occurrence(
         uow.commit()
     shown = view(engine, found)
     assert (shown.effective_severity, shown.cvss.basis) == (Severity.CRITICAL, "scanner")
+
+
+def test_a_level_settled_by_a_challenge_stays_out_of_the_fold_when_later_cleared() -> None:
+    """Once a machine challenge settled a level's review, an administrator's clear of that
+    level finds nothing in force to lower: it never reads the settled level back."""
+    level = Decision(
+        id=uuid4(),
+        finding_id=uuid4(),
+        actor=ANALYST,
+        severity="critical",
+        statement_key="k",
+        occurred_at=NOW,
+    )
+    clear = level.model_copy(
+        update={
+            "id": uuid4(),
+            "restates_id": level.id,
+            "actor": ADMIN.ref,
+            "severity": None,
+            "statement_key": "k2",
+            **AUTHORITY,
+        }
+    )
+    pending = Disposition.fold(level.finding_id, [level, clear])
+    assert (pending.severity, pending.severity_cleared) == (Severity.CRITICAL, True)
+    settled = Disposition.fold(level.finding_id, [level, clear], settled={level.id})
+    assert (settled.severity, settled.severity_cleared) == (None, False)

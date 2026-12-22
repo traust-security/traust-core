@@ -166,7 +166,9 @@ def fold(
         if disposition is not None and disposition.challenge is not None
         else None,
         challenge_status=challenge.status if challenge is not None else None,
-        cleared_in_force=rating.cleared_in_force(occurrence, disposition, picked.chosen),
+        # an applied challenge outranks any level: clearing one under it lowers nothing
+        cleared_in_force=not (challenge is not None and challenge.applied)
+        and rating.cleared_in_force(occurrence, disposition, picked.chosen),
     )
 
 
