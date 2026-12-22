@@ -14,7 +14,6 @@ from traust_core.v1.models.vocabulary import (
     DispositionResolution,
     EvidenceGrade,
     RestatementReason,
-    Severity,
     SourceChannel,
     Validity,
 )
@@ -28,13 +27,13 @@ Text = Annotated[str, Field(max_length=20_000)]
 
 
 class DecisionBody(Model):
-    """A countersign or re-rating; the finding is the path, never the body (no id confusion)."""
+    """A verdict or a countersign; the finding is the path, never the body (no id confusion).
+    It carries no severity level (D16): a body naming one is refused (422)."""
 
     rationale: Text
     validity: Validity | None = None
     resolution: DispositionResolution | None = None
     evidence_grade: EvidenceGrade | None = None
-    severity: Severity | None = None
     reason: DecisionReason | None = None
     source_channel: SourceChannel | None = None
     repository_ref_id: UUID | None = None
@@ -46,7 +45,8 @@ class DecisionBody(Model):
 
 
 class RestatementBody(Model):
-    """An administrator's correction; the decision is the path, never the body."""
+    """An administrator's correction; the decision is the path, never the body. A body naming
+    a severity level is refused (422, D16)."""
 
     reason: RestatementReason
     ticket: Annotated[str, Field(max_length=200)]
@@ -55,8 +55,9 @@ class RestatementBody(Model):
     validity: Validity | None = None
     resolution: DispositionResolution | None = None
     evidence_grade: EvidenceGrade | None = None
-    severity: Severity | None = None
     fixed_repository_ref_id: UUID | None = None
+    challenged_cvss_vector: Annotated[str, Field(min_length=1, max_length=512)] | None = None
+    clear_severity: bool = False
 
 
 @router.get("/v1/findings/{finding_id}/decisions", responses=PROBLEMS(401))

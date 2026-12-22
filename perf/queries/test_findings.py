@@ -297,6 +297,19 @@ def test_pending_review_page_filters_by_finding_and_reason(explained: Profile) -
     fast(filtered, "idx_review_item_finding", 5)
 
 
+def test_settled_severity_reviews_are_an_indexed_read(explained: Profile) -> None:
+    """D16: the decisions a settled review took out of the fold, read per finding batch."""
+
+    def settled(uow: SqlTraustUnitOfWork) -> None:
+        (item,) = uow.review_items.page(ReviewFilter(), None, 1, (ReviewItemStatus.PENDING,))
+        uow.review_items.settled_decisions(
+            [item.finding_id], ReviewReason.SEVERITY_WITHOUT_EVIDENCE
+        )
+
+    _, read = explained(settled)
+    fast(read, "idx_review_item_finding", 5)
+
+
 def test_review_presence_is_an_indexed_exists_query(explained: Profile) -> None:
     def presence(uow: SqlTraustUnitOfWork) -> None:
         (item,) = uow.review_items.page(ReviewFilter(), None, 1, (ReviewItemStatus.PENDING,))

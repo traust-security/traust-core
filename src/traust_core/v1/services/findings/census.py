@@ -29,6 +29,7 @@ from traust_core.v1.models.findings import (
     Finding,
     FindingState,
     finding_state,
+    judging,
     kind_of,
     newest_first_key,
     normalize_classifiers,
@@ -39,7 +40,11 @@ from traust_core.v1.repositories.objects import ObjectStore
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings.claims import ApprovedClaim, approved_claims_for, claim_fold
 from traust_core.v1.services.findings.cvss import selection
-from traust_core.v1.services.findings.facts import census_packages, decision_lines
+from traust_core.v1.services.findings.facts import (
+    census_packages,
+    decision_lines,
+    settled_decisions,
+)
 from traust_core.v1.services.findings.rating import RatingPolicy
 from traust_core.v1.services.portfolio import Inventory
 
@@ -88,6 +93,7 @@ class CensusOccurrence(NamedTuple):
     cvss_vector: str | None
     cvss_score: Decimal | None
     first: datetime
+    assessment_id: UUID | None = None
 
 
 @cache
@@ -185,8 +191,8 @@ class FindingCensus:
         # the fold's (str(id)) one, so the exact key is applied here)
         findings.sort(key=lambda row: newest_first_key(row[4], row[0]))
         latest = {
-            finding_id: CensusOccurrence(severity, vector, cvss, first)
-            for finding_id, severity, vector, cvss, first in (
+            finding_id: CensusOccurrence(severity, vector, cvss, first, assessment_id)
+            for finding_id, severity, vector, cvss, first, assessment_id in (
                 uow.census_reads.occurrences_for_repositories(batch, as_of)
             )
         }
@@ -202,6 +208,7 @@ class FindingCensus:
         named = {row[5] for row in findings if row[5] is not None}
         authority = self._cvss.read(uow, named).scores if self._cvss is not None else {}
         packages = census_packages(uow, self._cvss, findings)
+        settled = settled_decisions(uow, [row[0] for row in findings], as_of)
         return [
             row
             for finding in findings
@@ -216,6 +223,7 @@ class FindingCensus:
                     lines,
                     authority,
                     packages,
+                    settled,
                 )
             )
             is not None
@@ -285,6 +293,7 @@ class FindingCensus:
         lines: Mapping[UUID | None, bool],
         authority: Mapping[UUID, Sequence[CvssScore]],
         packages: Mapping[UUID, FindingPackage],
+        settled: Mapping[UUID, Collection[UUID]],
     ) -> FindingCensusRow | None:
         finding_id, repository_id, kind, title, _, advisory_id, *_ = finding
         occurrence = latest.get(finding_id)
@@ -293,16 +302,17 @@ class FindingCensus:
         raw = decisions.get(finding_id, ())
         # the fold's own None rule (facts.disposition): no judgement-bearing decision,
         # no disposition — an unjudged finding counts as open, never as an empty fold
-        judged = [
-            d
-            for d in raw
-            if d.validity is not None
-            or d.severity is not None
-            or d.resolution is not None
-            or d.challenged_cvss_vector is not None
-        ]
+        judged = judging(raw)
         disposition = (
-            Disposition.fold(finding_id, judged, lines, normalize=_normalized) if judged else None
+            Disposition.fold(
+                finding_id,
+                judged,
+                lines,
+                normalize=_normalized,
+                settled=settled.get(finding_id, ()),
+            )
+            if judged
+            else None
         )
         state = finding_state(kind_of(kind, tuple(d.validity for d in raw)), disposition)
         # the views' own selection (FindingViewQuery.view), so both count the same severity

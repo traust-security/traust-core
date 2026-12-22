@@ -20,6 +20,7 @@ from types import SimpleNamespace as NS
 from typing import Any
 from uuid import UUID, uuid4
 
+import pydantic
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -991,7 +992,7 @@ def test_a_countersign_carrying_a_severity_is_refused_and_records_nothing(
     triaged(engine, finding, assessment, challenge(CORRECTED, ("PR", "H", "entry.c:47")))
     with SqlTraustUnitOfWork(engine) as uow:
         before = len(uow.decisions.list_for_finding(finding.id))
-    with pytest.raises(ValidationError, match="carries no severity"):
+    with pytest.raises(pydantic.ValidationError, match="severity"):  # D16: no level at all
         decisions(engine).decide(
             RecordDecision(
                 finding_id=finding.id,

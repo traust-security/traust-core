@@ -729,8 +729,8 @@ class ValidationRecordInput(Model):
                     reasons.append(ReviewReason.UNGRADED_CONFIRMATION)
             elif verdict != ValidationVerdict.REFUTED:
                 reasons.append(ReviewReason.NEEDS_MANUAL_TEST)
-            if row.severity_validation is not None and row.severity_validation.proposal is not None:
-                reasons.append(ReviewReason.SEVERITY_PROPOSAL)
+            # a level-only `severity_validation.proposal` changes nothing and opens no review
+            # (D16): validation changes a severity only through its challenged vector
             outcomes.append(
                 ValidationFindingOutcome(
                     source_report=row.source_report,

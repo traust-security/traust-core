@@ -689,13 +689,13 @@ def test_occurrences_carry_the_latest_report_and_the_firsts_time(seed: Seed) -> 
     also_same_time = seed.assessment(occurred_at=T0 + timedelta(days=2))
     newest = seed.occurrence(finding, also_same_time, severity="high", cvss_score="7.5")
     seed.occurrence(other, early, severity="low")
-    latest = {row[0]: row[1:] for row in u.census_reads.occurrences_for_repositories([repo.id])}
+    latest = {row[0]: row[1:5] for row in u.census_reads.occurrences_for_repositories([repo.id])}
     assert latest == {
         finding.id: ("high", None, newest.cvss_score, T0),
         other.id: ("low", None, None, T0),
     }
     until = {
-        row[0]: row[1:]
+        row[0]: row[1:5]
         for row in u.census_reads.occurrences_for_repositories(
             [repo.id], until=T0 + timedelta(days=1)
         )

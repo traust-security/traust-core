@@ -289,7 +289,7 @@ def test_every_stated_finding_is_a_row_and_two_checks_on_one_bucket_stay_two(
         occurrence = uow.occurrences.find(decided["CCA-myrepo-004"].finding_id, assessment.id)
         assert occurrence is not None
         [location] = uow.locations.list_for_occurrence(occurrence.id)
-    assert (occurrence.severity, occurrence.rule) == ("unrated", "CKV_K8S_16")
+    assert (occurrence.severity, occurrence.rule) == ("high", "CKV_K8S_16")  # the rubric level
     assert (location.path, location.line_start, location.symbol) == (
         "k8s/deploy.yaml",
         1,
@@ -311,14 +311,8 @@ def test_each_disposition_is_the_assessors_decision(context: Context, engine: En
         "(facts: cca-d4266ab73726) R5 hygiene: the namespace is set at deploy time by the "
         "overlay; the manifest declares none by design."
     )
-    assert {i: d.severity for i, d in decided.items()} == {  # the audit's rubric re-rating
-        "CCA-myrepo-001": "critical",
-        "CCA-myrepo-002": "critical",
-        "CCA-myrepo-003": "critical",
-        "CCA-myrepo-004": None,
-        "CCA-myrepo-005": None,
-        "CCA-myrepo-006": "medium",
-    }
+    # D16: the rubric level is the occurrence's, never a decision's
+    assert {d.severity for d in decided.values()} == {None}
     assert not any(d.auto_accept_tier for d in decided.values())
 
 
@@ -336,25 +330,22 @@ def test_a_needs_review_finding_waits_for_a_person(context: Context, engine: Eng
     assert others == [None] * 5
 
 
-def test_a_changed_rated_severity_is_the_decisions_severity(
-    context: Context, engine: Engine
+@pytest.mark.parametrize("scanner", ["low", "medium", "unrated"])
+def test_the_rubric_level_is_the_occurrences_reported_level_with_basis_scanner(
+    context: Context, engine: Engine, scanner: str
 ) -> None:
-    audit = with_finding(5, scanner_severity="low", rationale="R4 audit: raised, logs hold PII.")
-    _, _, decided = recorded(context, engine, audit)
-    assert decided["CCA-myrepo-006"].severity == "medium"
-
-
-def test_a_rubric_severity_equal_to_checkovs_is_no_re_rating(
-    context: Context, engine: Engine
-) -> None:
-    audit = with_finding(5, scanner_severity="medium")
+    """D16, second round: whatever Checkov said, the audit's rubric level is the occurrence's
+    reported level, the finding shows it as basis `scanner`, and no decision carries it."""
+    audit = with_finding(5, scanner_severity=scanner, rationale="R4 audit: raised, logs hold PII.")
     _, assessment, decided = recorded(context, engine, audit)
     confirmed = decided["CCA-myrepo-006"]
     with SqlTraustUnitOfWork(engine) as uow:
         occurrence = uow.occurrences.find(confirmed.finding_id, assessment.id)
     assert occurrence is not None
     assert (confirmed.severity, occurrence.severity) == (None, "medium")
-    assert decided["CCA-myrepo-001"].severity == "critical"
+    view = context.services().findings.get(confirmed.finding_id)
+    assert view.cvss is not None
+    assert (view.effective_severity, view.cvss.basis) == ("medium", "scanner")
 
 
 def test_a_resolved_review_stays_resolved_when_the_report_is_recorded_again(

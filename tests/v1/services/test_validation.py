@@ -600,9 +600,11 @@ def test_record_does_not_backfill_a_legacy_null_grade(harness: ValidationHarness
         assert uow.decisions.get(saved_id(legacy)).evidence_grade is None
 
 
-def test_severity_proposals_queue_review_without_changing_severity(
+def test_a_level_only_severity_proposal_changes_nothing_and_opens_no_review(
     harness: ValidationHarness,
 ) -> None:
+    """D16, third round: a level-only `severity_validation.proposal` (no challenged vector)
+    changes nothing and opens no review; the level stays in the validation document."""
     proposal = {
         "demonstrated": {"privileges_required": "high"},
         "proposal": {
@@ -616,10 +618,16 @@ def test_severity_proposals_queue_review_without_changing_severity(
         harness.bindings(),
     )
     (outcome,) = result.findings
-    assert harness.decisions.get(outcome.decision_id).severity is None
-    assert {harness.review.get(i).reason for i in outcome.review_item_ids} == {"severity_proposal"}
-    (case,) = harness.review.cases(ReviewFilter(), PageRequest()).items
-    assert case.finding.effective_severity == "high"
+    decided = harness.decisions.get(outcome.decision_id)
+    assert (decided.severity, decided.challenged_cvss_vector) == (None, None)
+    assert outcome.review_item_ids == () and outcome.review_reasons == ()
+    assert harness.review.cases(ReviewFilter(), PageRequest()).items == ()
+    with harness.engine.connect() as connection:
+        stamped = connection.execute(
+            sa.text("SELECT current_severity FROM finding WHERE id = :id"),
+            {"id": str(outcome.finding_id)},
+        ).scalar_one()
+    assert stamped == "high"
     assert harness.evidence(result).findings[0].evidence_grade == "E0"
 
 

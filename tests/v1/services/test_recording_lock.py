@@ -57,7 +57,7 @@ from traust_core.v1.models.dependencies import (
 from traust_core.v1.models.findings import FindingCandidate, IntakeResult, RecordDecision
 from traust_core.v1.models.identity import Principal
 from traust_core.v1.models.operations import AssetName, OrderRequest
-from traust_core.v1.models.vocabulary import ActorKind, Ecosystem, Severity
+from traust_core.v1.models.vocabulary import ActorKind, Ecosystem, Validity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.exposure import ExposureService
 from traust_core.v1.services.findings.intake import FindingIntake
@@ -487,7 +487,7 @@ def test_an_unverified_caller_answering_an_unknown_review_is_refused_as_unverifi
             RecordDecision(
                 finding_id=uuid4(),
                 rationale="probing",
-                severity=Severity.HIGH,
+                validity=Validity.CONFIRMED,
                 reason="baseline_rewrite",
                 occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
             ),
@@ -663,7 +663,7 @@ def _answer_with(services: Any, item_id: UUID, finding_id: UUID) -> None:
         RecordDecision(
             finding_id=finding_id,
             rationale="the same dependency finding at another manifest",
-            severity=Severity.HIGH,
+            validity=Validity.CONFIRMED,
             reason="baseline_rewrite",
             occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
         ),

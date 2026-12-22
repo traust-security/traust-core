@@ -425,7 +425,6 @@ def test_correction_keeps_an_existing_disposition_exactly(claims: Claims) -> Non
         RecordDecision(
             finding_id=claims.finding_id,
             validity="confirmed",
-            severity="medium",
             evidence_grade="E1",
             rationale="The verified human confirmed the reachable impact.",
         ),

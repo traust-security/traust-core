@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from functools import cache
-from typing import Any, Literal, NamedTuple, NewType, Self
+from typing import Any, Literal, NamedTuple, NewType, Protocol, Self, TypeVar
 from uuid import UUID
 
 import pydantic
@@ -143,19 +143,18 @@ class AssessedJudgment(Model):
 
     validity: Validity | None
     rationale: str | None = None
-    severity: Severity | None = None
     review: ReviewReason | None = None  # also ask a person, as for an undetermined verdict
 
 
 class RecordDecision(Model):
-    """A person's direct statement on a finding (a countersign, a re-rating): what they judged."""
+    """A person's direct statement on a finding (a verdict, a countersign); never a severity
+    level (D16)."""
 
     finding_id: UUID
     rationale: str
     validity: Validity | None = None
     resolution: DispositionResolution | None = None
     evidence_grade: EvidenceGrade | None = None
-    severity: Severity | None = None
     reason: DecisionReason | None = None
     source_channel: SourceChannel | None = None
     repository_ref_id: UUID | None = None
@@ -949,7 +948,8 @@ class DroppedMetric(Model):
 
 
 class Restatement(Model):
-    """An administrator's correction of one decision: the values it fixes and its authority."""
+    """An administrator's correction of one decision; a severity changes only by an override
+    vector or a clear of a pre-D16 level (D16), a lowering countersigned by an approver (D17)."""
 
     decision_id: UUID
     reason: RestatementReason
@@ -959,11 +959,26 @@ class Restatement(Model):
     validity: Validity | None = None
     resolution: DispositionResolution | None = None
     evidence_grade: EvidenceGrade | None = None
-    severity: Severity | None = None
     fixed_repository_ref_id: UUID | None = None
+    challenged_cvss_vector: str | None = Field(default=None, min_length=1, max_length=512)
+    clear_severity: bool = False
 
     def changes(self) -> dict[str, object]:
         return {f: v for f in RESTATABLE if (v := getattr(self, f)) is not None}
+
+    def updates(self, restated: Decision) -> dict[str, object]:
+        """The restated copy's changes: a person's pre-D16 level is carried unless replaced or
+        cleared; an assessor's never (it is its occurrence's reported level)."""
+        updates: dict[str, object] = dict(self.changes())
+        if (
+            self.challenged_cvss_vector is not None
+            or self.clear_severity
+            or restated.assessment_id is not None
+        ):
+            updates["severity"] = None
+        if self.challenged_cvss_vector is not None:
+            updates["challenged_cvss_vector"] = self.challenged_cvss_vector
+        return updates
 
     def independent_approvers(self, author: Principal) -> frozenset[str]:
         """The approvers it names, normalised to one spelling, without its author."""
@@ -994,8 +1009,22 @@ class Restatement(Model):
                 f"decision {restated.id} was already restated: restate the correction"
             )
         changes = self.changes()
-        if not changes:
-            raise ValidationError("a restatement corrects at least one of " + ", ".join(RESTATABLE))
+        if self.challenged_cvss_vector is not None and self.clear_severity:
+            raise ValidationError(
+                "a restatement replaces a severity level with a vector or clears it, not both"
+            )
+        recorded = restated.severity is not None and restated.assessment_id is None
+        if self.clear_severity and not recorded:
+            raise ValidationError("nothing to clear: the decision records no person's severity")
+        if self.challenged_cvss_vector is not None and (
+            self.challenged_cvss_vector == restated.challenged_cvss_vector
+        ):
+            raise ValidationError("the restatement changes nothing: the vector is already that")
+        if not changes and self.challenged_cvss_vector is None and not self.clear_severity:
+            raise ValidationError(
+                "a restatement corrects at least one of "
+                + ", ".join((*RESTATABLE, "challenged_cvss_vector", "clear_severity"))
+            )
         by_id = {d.id: d for d in history}
         earlier, step = [], restated
         while step.restates_id is not None and (step := by_id.get(step.restates_id)) is not None:
@@ -1016,7 +1045,7 @@ class Restatement(Model):
                 )
         draft = restated.model_copy(
             update={
-                **changes,
+                **self.updates(restated),
                 "id": None,
                 "created_at": None,
                 "assessment_id": None,
@@ -1033,7 +1062,7 @@ class Restatement(Model):
         return draft.model_copy(update={"statement_key": statement_key(draft)})
 
 
-RESTATABLE = ("validity", "resolution", "evidence_grade", "severity", "fixed_repository_ref_id")
+RESTATABLE = ("validity", "resolution", "evidence_grade", "fixed_repository_ref_id")
 # core's own actor for a D18 re-application of an admitted challenged vector
 REAPPLIER = "machine:traust-core-rating"
 # core's own actor for a settled rebaseline's move (its `baseline_rewrite` from -> to)
@@ -1248,6 +1277,35 @@ def normalize_classifiers(
     )
 
 
+def _human_actor(actor: str | None) -> bool:
+    return (actor or "").startswith(f"{ActorKind.HUMAN}:")
+
+
+class FoldedDecision(Protocol):
+    """The decision columns the D16 and challenge folds read: a `Decision`, or a census row."""
+
+    @property
+    def id(self) -> UUID | None: ...
+    @property
+    def restates_id(self) -> UUID | None: ...
+    @property
+    def assessment_id(self) -> UUID | None: ...
+    @property
+    def actor(self) -> str | None: ...
+    @property
+    def validity(self) -> str | None: ...
+    @property
+    def resolution(self) -> str | None: ...
+    @property
+    def severity(self) -> str | None: ...
+    @property
+    def challenged_cvss_vector(self) -> str | None: ...
+    @property
+    def occurred_at(self) -> datetime: ...
+    @property
+    def created_at(self) -> datetime | None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _Statement:
     decision: Decision
@@ -1258,7 +1316,7 @@ class _Statement:
 
     @property
     def human(self) -> bool:
-        return (self.decision.actor or "").startswith(f"{ActorKind.HUMAN}:")
+        return _human_actor(self.decision.actor)
 
     @property
     def strength(self) -> int:
@@ -1327,6 +1385,26 @@ def _on_line(said: Sequence[_Statement], lines: Mapping[UUID | None, bool]) -> l
     return default or [s for s in resolving if s.decision.id not in lines]
 
 
+def refuse_new_level(decision: Decision, history: Sequence[Decision]) -> None:
+    """D16: nobody sets a severity level. The only new row carrying one is a restatement of a
+    person's pre-D16 decision for another field, which carries its level over unchanged."""
+    if decision.severity is None:
+        return
+    restated = next(
+        (d for d in history if decision.restates_id is not None and d.id == decision.restates_id),
+        None,
+    )
+    if (
+        restated is None
+        or restated.assessment_id is not None
+        or normalize_decision(restated).severity != normalize_decision(decision).severity
+    ):
+        raise ValidationError(
+            f"decision on finding {decision.finding_id}: a severity level is never recorded; "
+            "a severity changes only through a vector the calculator scores"
+        )
+
+
 def refuse_scored_twice(decision: Decision) -> None:
     """The score contract: a challenged vector is scored by the calculator, so the decision
     holding it never also carries a severity."""
@@ -1349,7 +1427,9 @@ def _admit_statement(
     if decision.challenged_cvss_vector is None and all(
         getattr(decision, field) is None for field in _JUDGEMENTS
     ):
-        raise ValidationError("a direct statement selects validity, resolution or severity")
+        raise ValidationError(
+            "a direct statement selects validity or resolution, or countersigns a vector"
+        )
     if decision.occurred_at.tzinfo is None or decision.occurred_at.utcoffset() is None:
         raise ValidationError("a decision occurred_at must include a timezone")
     if decision.occurred_at > now + FUTURE_LIMIT:
@@ -1359,7 +1439,7 @@ def _admit_statement(
         # D16, D17: a person confirms an evidenced proposal; never types or edits a vector
         # (with no history this is the shape check; the decision service checks it again
         # against the finding's history, where an empty one has nothing to countersign)
-        proposal = _proposal(said)
+        proposal = _proposal(said, _by_id(history))
         if (
             proposal is None
             or proposal.decision.challenged_cvss_vector != decision.challenged_cvss_vector
@@ -1380,13 +1460,109 @@ def _admit_statement(
             )
 
 
-def _proposal(said: Sequence[_Statement]) -> _Statement | None:
-    """The challenged vector the statements admitted: a machine's (triage, validation, fuzzing,
-    or core's re-application), strongest evidence first, latest within it. A person's vector
-    statement is only ever a countersign of one."""
-    machine = [
-        s for s in said if getattr(s.decision, "challenged_cvss_vector", None) and not s.human
+Decisions = Mapping[UUID | None, FoldedDecision]
+_Folded = TypeVar("_Folded", bound=FoldedDecision)
+
+
+def _by_id(decisions: Sequence[FoldedDecision]) -> dict[UUID | None, FoldedDecision]:
+    return {d.id: d for d in decisions if d.id is not None}
+
+
+def _origin(row: FoldedDecision, by_id: Decisions) -> FoldedDecision:
+    """The decision that first recorded `row`'s level: back along restatements carrying it (a
+    restatement for another field copied it, before D16 an assessor's too)."""
+    first = row
+    while (prior := by_id.get(first.restates_id)) is not None and prior.severity == row.severity:
+        first = prior
+    return first
+
+
+def _persons_level(row: FoldedDecision, by_id: Decisions) -> bool:
+    """A level a person recorded before D16, never an assessor's (a cloud-config rubric level,
+    read as its occurrence's reported level), even carried onto a restatement's row."""
+    return row.severity is not None and _origin(row, by_id).assessment_id is None
+
+
+def judging(decisions: Sequence[_Folded]) -> list[_Folded]:
+    """The decisions a fold reads: those judging validity, severity, resolution or a vector, and
+    a restatement that took a level away (a clear of a severity-only decision drops it)."""
+    leveled = {d.id for d in decisions if d.id is not None and d.severity is not None}
+    return [
+        d
+        for d in decisions
+        if d.validity is not None
+        or d.severity is not None
+        or d.resolution is not None
+        or d.challenged_cvss_vector is not None
+        or (d.restates_id is not None and d.restates_id in leveled)
     ]
+
+
+def persons_level(row: FoldedDecision, decisions: Sequence[FoldedDecision]) -> bool:
+    """Whether `row` carries a level a person recorded before D16 (`_persons_level`)."""
+    return _persons_level(row, _by_id(decisions))
+
+
+def _legacy_levels(
+    by_id: Decisions, effective: Sequence[FoldedDecision], settled: Collection[UUID]
+) -> list[tuple[FoldedDecision, bool]]:
+    """Pre-D16 levels a restatement replaced or cleared (and whether cleared): each holds until
+    its replacement applies, unless its review settled (D16, third round)."""
+    found = []
+    for row in effective:
+        if row.severity is not None or row.restates_id is None or row.id in settled:
+            continue
+        step = row
+        while (prior := by_id.get(step.restates_id)) is not None:
+            if prior.severity is not None:
+                if _persons_level(prior, by_id) and prior.id not in settled:
+                    found.append((prior, row.challenged_cvss_vector is None))
+                break
+            step = prior
+    return found
+
+
+def _assessed_levels(
+    decisions: Sequence[FoldedDecision], by_id: Decisions, normalize: Callable[[Any], Any]
+) -> dict[UUID, Severity]:
+    levels: dict[UUID, Severity] = {}
+    held = [d for d in decisions if d.severity is not None]
+    for d in sorted(held, key=lambda d: (d.occurred_at, d.created_at or d.occurred_at)):
+        assessment = _origin(d, by_id).assessment_id
+        severity = normalize(d).severity
+        if assessment is not None and severity in _JUDGEMENTS["severity"]:
+            levels[assessment] = Severity(severity)
+    return levels
+
+
+def introducer(proposal: FoldedDecision, decisions: Sequence[FoldedDecision]) -> FoldedDecision:
+    """The decision that first proposed `proposal`'s vector: back along its restatements while
+    the restated one carries the same vector (a restatement for another field carries it)."""
+    return _introducer(proposal, _by_id(decisions))
+
+
+def _introducer(proposal: FoldedDecision, by_id: Decisions) -> FoldedDecision:
+    first = proposal
+    while (
+        restated := by_id.get(first.restates_id)
+    ) is not None and restated.challenged_cvss_vector == proposal.challenged_cvss_vector:
+        first = restated
+    return first
+
+
+def proposes(row: FoldedDecision, by_id: Decisions) -> bool:
+    """A challenged vector proposal: a machine's, or an override (a restatement introducing its
+    vector); any other person's vector statement, restated or not, only countersigns."""
+    if row.challenged_cvss_vector is None:
+        return False
+    first = _introducer(row, by_id)
+    return not _human_actor(first.actor) or first.restates_id is not None
+
+
+def _proposal(said: Sequence[_Statement], by_id: Decisions) -> _Statement | None:
+    """The admitted challenged vector (`proposes`): strongest evidence first, latest within
+    it."""
+    machine = [s for s in said if proposes(s.decision, by_id)]
     if not machine:
         return None
     strength = min(s.strength for s in machine)
@@ -1403,16 +1579,21 @@ class DispositionChallenge(Model):
     countersigned: tuple[str, ...] = ()
 
     @classmethod
-    def of(cls, said: Sequence[_Statement]) -> DispositionChallenge | None:
-        proposal = _proposal(said)
+    def of(
+        cls, said: Sequence[_Statement], by_id: Decisions | None = None
+    ) -> DispositionChallenge | None:
+        by_id = by_id if by_id is not None else _by_id([s.decision for s in said])
+        proposal = _proposal(said, by_id)
         if proposal is None:
             return None
+        since = _introducer(proposal.decision, by_id).occurred_at
         signed = {
             s.decision.challenged_cvss_vector
             for s in said
             if s.human
-            and getattr(s.decision, "challenged_cvss_vector", None)
-            and s.at >= proposal.at
+            and not proposes(s.decision, by_id)
+            and s.decision.challenged_cvss_vector
+            and s.at >= since
         }
         return cls(
             vector=proposal.decision.challenged_cvss_vector,
@@ -1437,6 +1618,12 @@ class Disposition(Model):
     last_decision_at: datetime | None = None
     # the fold's admitted challenged vector: rating input, served as the view's cvss.challenge
     challenge: DispositionChallenge | None = Field(default=None, exclude=True)
+    # `severity` is a pre-D16 level an administrator's restatement cleared: it holds only while
+    # the clear would lower the finding without a countersign (D17); `RatingPolicy` decides
+    severity_cleared: bool = Field(default=False, exclude=True)
+    # each assessment's own level (a cloud-config audit's rubric level, recorded before D16 as
+    # a decision): its occurrence's reported level, never a judgement (D16, second round)
+    assessed: Mapping[UUID, Severity] = Field(default_factory=dict, exclude=True)
 
     @classmethod
     def fold(
@@ -1446,13 +1633,17 @@ class Disposition(Model):
         on_default_line: Mapping[UUID | None, bool] | None = None,
         *,
         normalize: Callable[[Any], Any] = normalize_decision,
+        settled: Collection[UUID] = (),
     ) -> Disposition:
         """`on_default_line`: decision id -> judged on the default line (True) or another named
         line (False); absent decisions are tied to no line. Resolution reads the default line's
         answers first, then the line-free ones; validity and severity hold on every line.
         `normalize`: how a decision's classifiers canonicalize — models by default, a
-        census's narrow rows through the same crosswalk (`normalize_classifiers`)."""
+        census's narrow rows through the same crosswalk (`normalize_classifiers`). `settled`:
+        the decisions whose `severity_without_evidence` review settled, whose pre-D16 level no
+        longer counts (D16)."""
         said = _statements(decisions, normalize)
+        effective = effective_decisions(decisions, normalize)
         confirmed = Validity.CONFIRMED
         valid = [s for s in said if s.decision.validity in _JUDGEMENTS["validity"]]
         refuted = REFUTED_VALIDITY
@@ -1505,7 +1696,19 @@ class Disposition(Model):
         ]
         if accepted and (resolved is None or accepted[-1].at >= resolved.at):
             resolved = accepted[-1]
-        rated = _strongest(said, "severity")
+        by_id = _by_id(decisions)
+        replaced = [
+            (_Statement(normalize(d)), c) for d, c in _legacy_levels(by_id, effective, settled)
+        ]
+        cleared = {id(s) for s, c in replaced if c}
+        levels = [s for s, _ in replaced] + [
+            s
+            for s in said
+            if s.decision.severity in _JUDGEMENTS["severity"]
+            and s.decision.id not in settled
+            and _persons_level(by_id.get(s.decision.id, s.decision), by_id)
+        ]
+        rated = _strongest(sorted(levels, key=lambda s: s.at), "severity")
         return cls(
             finding_id=finding_id,
             validity=validity,
@@ -1517,7 +1720,9 @@ class Disposition(Model):
             awaiting_signoff=awaiting,
             severity=rated.decision.severity if rated else None,
             last_decision_at=said[-1].at if said else None,
-            challenge=DispositionChallenge.of(said),
+            challenge=DispositionChallenge.of(said, by_id),
+            severity_cleared=rated is not None and id(rated) in cleared,
+            assessed=_assessed_levels(decisions, by_id, normalize),
         )
 
     @classmethod
@@ -1542,7 +1747,7 @@ class Disposition(Model):
             ):
                 raise ValidationError(f"weaker or ungraded evidence cannot override {field}")
         if draft.decision.challenged_cvss_vector is not None and not draft.human:
-            current = _proposal(said)
+            current = _proposal(said, _by_id(history))
             if (
                 current is not None
                 and draft.decision.challenged_cvss_vector != current.decision.challenged_cvss_vector

@@ -25,11 +25,19 @@ from traust_core.v1.models.findings import (
     DroppedMetric,
     Occurrence,
     finding_state,
+    judging,
     kind_of,
+    refuse_new_level,
     refuse_scored_twice,
     statement_key,
 )
-from traust_core.v1.models.vocabulary import DispositionAssurance, Severity, Validity
+from traust_core.v1.models.vocabulary import (
+    DispositionAssurance,
+    ReviewItemStatus,
+    ReviewReason,
+    Severity,
+    Validity,
+)
 from traust_core.v1.repositories.contract import TraustUnitOfWork
 from traust_core.v1.services.artifact_publishing import AssessmentLog
 from traust_core.v1.services.findings import challenge as challenged
@@ -38,6 +46,7 @@ from traust_core.v1.services.findings.facts import (
     census_packages,
     decision_lines,
     finding_packages,
+    settled_decisions,
 )
 from traust_core.v1.services.findings.rating import RatingPolicy, finding_cvss, rated_occurrence
 from traust_core.v1.services.portfolio import Inventory
@@ -46,7 +55,7 @@ if TYPE_CHECKING:
     from traust_core.v1.services.exposure import AdvisoryCvssReader
 
 # Bumped when the fold policy changes; the rebuild re-stamps.
-POLICY_VERSION = "2026-11-16.1"
+POLICY_VERSION = "2026-12-21.1"
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +69,15 @@ class Folded:
     unverified: bool
     validity: Validity | None
     cvss_score: Decimal | None
+    # D16: the admitted challenged vector (as re-applied) and whether it applies, awaits a
+    # countersign or a Base; whether a pre-D16 level an administrator cleared still holds
+    challenge_vector: str | None = None
+    challenge_status: str | None = None
+    cleared_in_force: bool = False
+
+    @property
+    def challenge_applied(self) -> bool:
+        return self.challenge_status == challenged.APPLIED
 
     def onto_finding(self, uow: TraustUnitOfWork, finding_id: UUID) -> None:
         """The finding's current answer: what dashboards read, stamped from this fold."""
@@ -93,14 +111,7 @@ def fold(
 ) -> Folded:
     """The census's derivation, unchanged; severity as the views compute it - the latest
     report under the advisory's selected authority score (CVSS plan D2, D3)."""
-    judged = [
-        d
-        for d in decisions
-        if d.validity is not None
-        or d.severity is not None
-        or d.resolution is not None
-        or d.challenged_cvss_vector is not None
-    ]
+    judged = judging(decisions)
     disposition: Disposition | None = None
     if judged:
         lines: dict[UUID, bool] = {}
@@ -121,7 +132,9 @@ def fold(
                 )
             }
             lines = decision_lines(judged, rows, baselines, refs)
-        disposition = Disposition.fold(finding_id, judged, lines)
+        disposition = Disposition.fold(
+            finding_id, judged, lines, settled=settled_decisions(uow, [finding_id])[finding_id]
+        )
     occurrence = _latest_report(uow, uow.occurrences.list_for_finding(finding_id))
     authority = (
         cvss.read(uow, {advisory_id}).scores.get(advisory_id, ())
@@ -149,6 +162,13 @@ def fold(
         unverified=disposition is None or disposition.assurance == DispositionAssurance.CLAIMED,
         validity=disposition.validity if disposition is not None else None,
         cvss_score=stated.effective_score if stated is not None else None,
+        challenge_vector=disposition.challenge.vector
+        if disposition is not None and disposition.challenge is not None
+        else None,
+        challenge_status=challenge.status if challenge is not None else None,
+        # an applied challenge outranks any level: clearing one under it lowers nothing
+        cleared_in_force=not (challenge is not None and challenge.applied)
+        and rating.cleared_in_force(occurrence, disposition, picked.chosen),
     )
 
 
@@ -238,6 +258,64 @@ def stamp(
     return folded.onto(draft)
 
 
+def record(
+    draft: Decision,
+    uow: TraustUnitOfWork,
+    rating: RatingPolicy,
+    *,
+    history: Sequence[Decision] | None = None,
+    cvss: AdvisoryCvssReader | None = None,
+) -> Decision:
+    """Stamp and append one decision, then settle the finding's pre-D16 level reviews it
+    settles: every decision write's one path, so none records a severity level (D16)."""
+    history = uow.decisions.list_for_finding(draft.finding_id) if history is None else history
+    refuse_new_level(draft, history)
+    saved = uow.decisions.add_statement(stamp(draft, uow, rating, history=history, cvss=cvss))
+    settle_reviews(uow, rating, saved.finding_id, saved.id, cvss)
+    return saved
+
+
+def settle_reviews(
+    uow: TraustUnitOfWork,
+    rating: RatingPolicy,
+    finding_id: UUID,
+    by: UUID | None,
+    cvss: AdvisoryCvssReader | None = None,
+) -> None:
+    """Move each pending `severity_without_evidence` review onto its decision's restatement and
+    settle it once its replacement applies (D16): `by` the deciding write, else unreviewed."""
+    reason = ReviewReason.SEVERITY_WITHOUT_EVIDENCE
+    items = [
+        item
+        for item in uow.review_items.list_for_finding(finding_id)
+        if item.reason == reason
+        and item.status == ReviewItemStatus.PENDING
+        and item.decision_id is not None
+    ]
+    if not items:
+        return
+    decisions = uow.decisions.list_for_finding(finding_id)
+    restating = {d.restates_id: d for d in decisions if d.restates_id is not None}
+    by_id = {d.id: d for d in decisions}
+    finding = uow.findings.get(finding_id)
+    folded = fold(uow, rating, finding_id, finding.kind, decisions, cvss, finding.advisory_id)
+    for item in items:
+        held = by_id[item.decision_id]
+        while held.id in restating:
+            held = restating[held.id]
+        cleared = held.severity is None and held.challenged_cvss_vector is None
+        settled = not folded.cleared_in_force if cleared else folded.challenge_applied
+        update: dict[str, object] = {"decision_id": held.id}
+        if settled:
+            update |= (
+                {"status": ReviewItemStatus.ACCEPTED, "resolved_by_decision_id": by}
+                if by is not None
+                else {"status": ReviewItemStatus.CLOSED_UNREVIEWED}
+            )
+        if held.id != item.decision_id or settled:
+            uow.review_items.update(item.model_copy(update=update))
+
+
 def restamp(
     uow: TraustUnitOfWork,
     rating: RatingPolicy,
@@ -254,6 +332,7 @@ def restamp(
     decisions = uow.decisions.list_for_finding(finding_id)
     folded = fold(uow, rating, finding_id, finding.kind, decisions, cvss, finding.advisory_id)
     folded.onto_finding(uow, finding_id)
+    settle_reviews(uow, rating, finding_id, None, cvss)
     return None
 
 
@@ -329,8 +408,8 @@ def reapply(
     draft = draft.model_copy(update={"statement_key": statement_key(draft)})
     if any(d.statement_key == draft.statement_key for d in decisions):
         return None
-    draft = stamp(draft, uow, rating, history=decisions, cvss=cvss)
-    saved = uow.decisions.add_statement(draft)  # a concurrent restamp's twin returns its row
+    # a concurrent restamp's twin returns its row
+    saved = record(draft, uow, rating, history=decisions, cvss=cvss)
     assert saved.id is not None
     held = {d.metric for d in uow.decision_divergences.list_for_decisions({saved.id})}
     for dropped in [*structural, *unbound]:

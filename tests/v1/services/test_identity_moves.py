@@ -37,7 +37,7 @@ from traust_core.v1.models.findings import (
     RecordDecision,
 )
 from traust_core.v1.models.inventory import GoneReason, Repository, RepositoryDisposition
-from traust_core.v1.models.vocabulary import Severity
+from traust_core.v1.models.vocabulary import Validity
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.services.findings import exposures
 from traust_core.v1.services.findings import intake as intake_service
@@ -97,7 +97,7 @@ def _answer(context: Any, item_id: UUID, finding_id: UUID, decision: Attestation
         RecordDecision(
             finding_id=finding_id,
             rationale="the same dependency finding at another manifest",
-            severity=Severity.HIGH,
+            validity=Validity.CONFIRMED,
             reason="baseline_rewrite",
             occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
         ),

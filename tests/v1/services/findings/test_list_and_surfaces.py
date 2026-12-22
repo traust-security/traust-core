@@ -351,7 +351,7 @@ def test_list_keeps_an_unreported_finding_open_without_a_rating(repo: Repo) -> N
     assert view.locations == () and view.cwes == () and view.labels == ()
 
 
-def test_list_preserves_unrated_reports_until_a_human_rates_them(repo: Repo) -> None:
+def test_list_preserves_unrated_reports_until_a_pre_d16_level_rates_them(repo: Repo) -> None:
     ids = repo.report(
         "secure_code",
         "report",
@@ -364,7 +364,11 @@ def test_list_preserves_unrated_reports_until_a_human_rates_them(repo: Repo) -> 
     (unrated,) = findings.list(FindingFilter(repository_id=repo.id), PageRequest()).items
     assert unrated.occurrence is not None and unrated.occurrence.severity == "unrated"
     assert unrated.effective_severity is None and unrated.sla_due is None
-    findings.decisions.decide(said_on(ids["APP-1"], severity="high"), ALICE)
+    with SqlTraustUnitOfWork(repo.engine) as uow:  # a level a person recorded before D16
+        Seed(uow).decision(
+            uow.findings.get(ids["APP-1"]), actor=ALICE.ref, validity=None, severity="high"
+        )
+        uow.commit()
     (rated,) = findings.list(FindingFilter(repository_id=repo.id), PageRequest()).items
     assert rated.effective_severity == "high" and rated.sla_due == T0 + timedelta(days=60)
 

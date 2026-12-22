@@ -187,7 +187,7 @@ def test_a_rest_countersign_carrying_a_severity_is_refused(
     both = {"rationale": WHY, "challenged_cvss_vector": CORRECTED, "severity": "high"}
     refused = client.post(url, json=both, headers=bearer(context, ANALYST))
     assert refused.status_code == 422
-    assert "carries no severity" in refused.json()["detail"]
+    assert "severity" in refused.json()["detail"]  # D16: the body carries no level
     listed = client.get(url, headers=bearer(context)).json()
     assert [d["actor"] for d in listed] == [None]  # nothing recorded
     signed = client.post(
@@ -209,3 +209,53 @@ def test_a_rest_vector_of_a_persons_own_is_refused(context: Context, client: Tes
         f"/v1/findings/{finding.id}/decisions", json=typed, headers=bearer(context, ANALYST)
     )
     assert refused.status_code == 403
+
+
+# D16: no severity level through either door ------------------------------------------------------
+
+
+def test_a_decision_body_naming_a_severity_level_is_refused(
+    context: Context, client: TestClient
+) -> None:
+    finding = seed_finding(context)
+    url = f"/v1/findings/{finding.id}/decisions"
+    for body in ({"rationale": WHY, "severity": "high"}, {**DECIDE, "severity": "low"}):
+        refused = client.post(url, json=body, headers=bearer(context, ANALYST))
+        assert refused.status_code == 422
+        assert "severity" in refused.json()["detail"]
+    assert client.get(url, headers=bearer(context)).json() == []
+
+
+def test_a_restatement_body_naming_a_severity_level_is_refused(
+    context: Context, client: TestClient
+) -> None:
+    with SqlTraustUnitOfWork(context.database) as uow:  # a pre-D16 level it would change
+        decision = Seed(uow).decision(
+            actor="human:analyst@example.com", validity="confirmed", severity="high"
+        )
+        uow.commit()
+    refused = client.post(
+        f"/v1/decisions/{decision.id}/restatement",
+        json={**RESTATE, "severity": "low"},
+        headers=bearer(context, ADMIN),
+    )
+    assert refused.status_code == 422
+    assert "severity" in refused.json()["detail"]
+    listed = client.get(f"/v1/findings/{decision.finding_id}/decisions", headers=bearer(context))
+    assert [d["id"] for d in listed.json()] == [str(decision.id)]
+
+
+def test_a_lowering_clear_is_a_422_through_rest(context: Context, client: TestClient) -> None:
+    with SqlTraustUnitOfWork(context.database) as uow:
+        legacy = Seed(uow).decision(
+            actor="human:analyst@example.com", validity="confirmed", severity="high"
+        )
+        uow.commit()
+    clear = {k: v for k, v in RESTATE.items() if k != "validity"} | {"clear_severity": True}
+    url = f"/v1/decisions/{legacy.id}/restatement"
+    approved = {**clear, "approvers": ["bob@example.com"]}
+    lowering = client.post(url, json=approved, headers=bearer(context, ADMIN))
+    assert lowering.status_code == 422  # it would leave the finding unrated: a lowering
+    assert "restate with a vector" in lowering.json()["detail"]
+    listed = client.get(f"/v1/findings/{legacy.finding_id}/decisions", headers=bearer(context))
+    assert [d["id"] for d in listed.json()] == [str(legacy.id)]

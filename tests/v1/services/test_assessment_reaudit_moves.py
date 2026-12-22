@@ -27,7 +27,12 @@ from traust_core.v1.models.attestation import AttestationDecision
 from traust_core.v1.models.common import Provenance
 from traust_core.v1.models.findings import RecordDecision
 from traust_core.v1.models.identity import IdentitySource, Principal, Role
-from traust_core.v1.models.vocabulary import ActorKind, ReviewItemStatus, Severity, SourceType
+from traust_core.v1.models.vocabulary import (
+    ActorKind,
+    ReviewItemStatus,
+    SourceType,
+    Validity,
+)
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
 from traust_core.v1.repositories.objects import ObjectKey
 
@@ -124,7 +129,7 @@ def answer(services: Any, item_id: UUID, finding_id: UUID, decision: Attestation
         RecordDecision(
             finding_id=finding_id,
             rationale="the same injection: the re-audit added a file",
-            severity=Severity.HIGH,
+            validity=Validity.CONFIRMED,
             reason="baseline_rewrite",
             occurred_at=datetime(2026, 10, 23, 9, tzinfo=UTC),
         ),

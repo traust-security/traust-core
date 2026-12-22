@@ -232,6 +232,70 @@ def _assessment_impact_backfill(engine: Engine, objects: ObjectStore | None) -> 
     )
 
 
+def _severity_review_backfill(engine: Engine, cvss: AdvisoryCvssReader | None) -> None:
+    """D16: open one `severity_without_evidence` review per decision a person recorded with a
+    severity level before levels were refused, in force (not restated); its level keeps applying
+    until the review settles. An assessor's level (a cloud-config audit's rubric level, even one a
+    restatement carried onto a person's row) is read as its occurrence's reported level instead
+    and opens none. Then restamp every finding's
+    current answer under the new fold. Replay is safe: a decision that has such a review, in
+    any status, gets no second one, and the restamp is a restamp."""
+    from traust_core.v1.models.findings import (
+        ReviewItem,
+        judgement_order,
+        normalize_decision,
+        persons_level,
+    )
+    from traust_core.v1.models.vocabulary import ReviewItemStatus, ReviewReason
+    from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+    from traust_core.v1.services.findings import state_history
+    from traust_core.v1.services.findings.rating import RatingConfig, RatingPolicy
+
+    reason = ReviewReason.SEVERITY_WITHOUT_EVIDENCE
+    uow = SqlTraustUnitOfWork(engine)
+    opened = 0
+    with uow.write() as u:
+        rows = u.connection.execute(
+            sa.text(
+                "SELECT DISTINCT finding_id FROM decision"
+                " WHERE severity IS NOT NULL AND assessment_id IS NULL"
+            )
+        ).all()
+        for finding_id in sorted((UUID(str(row[0])) for row in rows), key=str):
+            reviewed = {
+                item.decision_id
+                for item in u.review_items.list_for_finding(finding_id)
+                if item.reason == reason
+            }
+            history = u.decisions.list_for_finding(finding_id)
+            for decision in judgement_order(history):  # in force: restated decisions left out
+                if (
+                    normalize_decision(decision).severity is not None
+                    and persons_level(decision, history)  # never an assessor's, even restated
+                    and decision.id not in reviewed
+                ):
+                    u.review_items.add(
+                        ReviewItem(
+                            finding_id=finding_id,
+                            decision_id=decision.id,
+                            reason=reason,
+                            status=ReviewItemStatus.PENDING,
+                        )
+                    )
+                    opened += 1
+        repository_ids = [
+            row[0] for row in u.connection.execute(sa.text("SELECT id FROM repository"))
+        ]
+        stamped = state_history.restamp_all(u, RatingPolicy(RatingConfig()), repository_ids, cvss)
+        u.commit()
+    log.info(
+        "data channel: severity reviews opened=%d, finding current answer stamped=%d",
+        opened,
+        stamped,
+        extra={"operation": "data.apply", "outcome": "stamped", "count": opened},
+    )
+
+
 def run_data_channel(
     engine: Engine,
     *,
@@ -275,6 +339,8 @@ ENTRIES: tuple[DataMigration, ...] = (
     DataMigration(
         "0007_assessment_impact_backfill", _assessment_impact_backfill, reads_objects=True
     ),
+    # D16: a review per pre-D16 severity level; cloud-config levels read as the occurrence's
+    DataMigration("0008_severity_without_evidence_reviews", _severity_review_backfill),
 )
 
 

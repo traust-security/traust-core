@@ -308,7 +308,7 @@ def test_every_finding_is_a_policy_candidate_anchored_on_its_resource() -> None:
         ("CWE-732",),
     )
     assert (first.reported_severity, first.title, first.description) == (
-        "unrated",
+        "critical",
         "S3 bucket ACL allows public READ",
         "",
     )
@@ -318,11 +318,14 @@ def test_every_finding_is_a_policy_candidate_anchored_on_its_resource() -> None:
     assert candidates[4].cwes == ()
 
 
-def test_the_occurrence_keeps_checkovs_severity_not_the_audits() -> None:
+@pytest.mark.parametrize("scanner", ["unrated", "low", "medium"])
+def test_the_occurrence_reports_the_audits_rubric_level(scanner: str) -> None:
+    """D16, second round: a cloud-config finding has no CVSS vector and OSS Checkov rates
+    nothing, so the audit's rubric level is the occurrence's reported level (basis scanner)."""
     raw = json.loads((FIXTURES / "myrepo-cloud-config-audit.json").read_text())
-    raw["findings"][5].update(scanner_severity="low", severity="medium")
+    raw["findings"][5].update(scanner_severity=scanner, severity="high")
     doc = CloudConfigAuditArtifact.parse(json.dumps(raw).encode())
-    assert audit_candidates(doc, uuid4())[5].reported_severity == "low"
+    assert audit_candidates(doc, uuid4())[5].reported_severity == "high"
 
 
 def test_every_named_resource_is_identity_even_one_with_no_file() -> None:
@@ -355,23 +358,15 @@ def test_each_status_maps_to_a_validity_and_only_needs_review_asks_a_person() ->
     )
 
 
-@pytest.mark.parametrize(
-    ("status", "scanner", "severity"),
-    [
-        ("confirmed", "low", "medium"),
-        ("confirmed", "medium", None),
-        ("confirmed", "unrated", "medium"),
-        ("needs_review", "low", None),
-        ("suppressed", "low", None),
-    ],
-)
-def test_a_confirmed_finding_states_only_a_re_rating(
-    status: str, scanner: str, severity: str | None
-) -> None:
+@pytest.mark.parametrize("status", ["confirmed", "needs_review", "suppressed"])
+def test_no_judgment_carries_a_level(status: str) -> None:
+    """D16: an audit's judgment is its validity alone; its level is the occurrence's."""
     raw = json.loads((FIXTURES / "myrepo-cloud-config-audit.json").read_text())
-    raw["findings"][5].update(status=status, scanner_severity=scanner)
+    raw["findings"][5].update(status=status, scanner_severity="unrated", severity="high")
     doc = CloudConfigAuditArtifact.parse(json.dumps(raw).encode())
-    assert audit_judgments(doc)[5][1].severity == severity
+    judged = audit_judgments(doc)[5][1]
+    assert "severity" not in type(judged).model_fields
+    assert "severity" not in judged.model_dump()
 
 
 def recorded() -> CloudConfigFacts:

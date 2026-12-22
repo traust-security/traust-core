@@ -152,6 +152,19 @@ def said(finding: Finding, day: int, **kw: Any) -> RecordDecision:
     return RecordDecision(**{**values, **kw})
 
 
+def legacy(engine: Engine, finding: Finding, day: int, severity: Severity) -> None:
+    """A severity level a person recorded before D16: stored history, still applying."""
+    with SqlTraustUnitOfWork(engine) as uow:
+        Seed(uow).decision(
+            finding,
+            actor=ALICE.ref,
+            validity=None,
+            severity=severity,
+            occurred_at=T0 + timedelta(days=day),
+        )
+        uow.commit()
+
+
 # get
 def test_get_undecided_finding_is_rated_by_its_report_with_a_deadline(engine: Engine) -> None:
     a = audited(engine, severity="critical")
@@ -171,7 +184,7 @@ def test_a_scored_finding_labels_from_its_band_over_a_judgement(engine: Engine) 
         cvss_score=Decimal("9.8"),
     )
     findings = service(engine)
-    findings.decisions.decide(said(a.finding, 1, severity=Severity.LOW), ALICE)
+    legacy(engine, a.finding, 1, Severity.LOW)
     view = findings.get(a.finding.id)  # type: ignore[arg-type]
     assert view.effective_severity is Severity.CRITICAL
 
@@ -179,7 +192,7 @@ def test_a_scored_finding_labels_from_its_band_over_a_judgement(engine: Engine) 
 def test_an_unscored_finding_keeps_its_judgement_over_its_word(engine: Engine) -> None:
     a = audited(engine, severity="high")
     findings = service(engine)
-    findings.decisions.decide(said(a.finding, 1, severity=Severity.LOW), ALICE)
+    legacy(engine, a.finding, 1, Severity.LOW)
     view = findings.get(a.finding.id)  # type: ignore[arg-type]
     assert view.effective_severity is Severity.LOW
 
@@ -371,7 +384,7 @@ def test_a_scored_finding_carries_its_cvss_block(engine: Engine) -> None:
         cvss_score=Decimal("9.8"),
     )
     findings = service(engine)
-    findings.decisions.decide(said(a.finding, 1, severity=Severity.LOW), ALICE)
+    legacy(engine, a.finding, 1, Severity.LOW)
     view = findings.get(a.finding.id)  # type: ignore[arg-type]
     assert view.effective_severity is Severity.CRITICAL
     assert view.cvss is not None
@@ -392,7 +405,7 @@ def test_an_unscored_finding_labels_from_its_word_and_says_so(engine: Engine) ->
 def test_a_re_rating_changes_severity_and_deadline(engine: Engine) -> None:
     a = audited(engine, severity="high")
     findings = service(engine)
-    findings.decisions.decide(said(a.finding, 3, severity=Severity.CRITICAL), ALICE)
+    legacy(engine, a.finding, 3, Severity.CRITICAL)
     view = findings.get(a.finding.id)  # type: ignore[arg-type]
     assert view.effective_severity is Severity.CRITICAL
     assert view.sla_due == T0 + timedelta(days=30)
@@ -458,7 +471,9 @@ def test_views_charge_the_read_budget_only_for_decisions_made_by_as_of(
     findings = service(engine)
     findings.decisions.decide(said(a.finding, 3, validity="confirmed"), ALICE)
     findings.decisions.decide(said(a.finding, 10, resolution="resolved"), ALICE)
-    findings.decisions.decide(said(a.finding, 20, resolution="resolved", severity="high"), ALICE)
+    findings.decisions.decide(
+        said(a.finding, 20, validity="confirmed", resolution="resolved"), ALICE
+    )
     with SqlTraustUnitOfWork(engine) as uow:
         rows = uow.decisions.list_for_findings([a.finding.id])  # type: ignore[list-item]
         assert len(rows) == 3
