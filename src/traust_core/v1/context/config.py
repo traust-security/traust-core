@@ -26,6 +26,7 @@ from traust_core.v1.models.operations import (
     RecordingStartScope,
     RecordKind,
 )
+from traust_core.v1.services.component_target import ComponentTargetConfig
 from traust_core.v1.services.findings.rating import RatingConfig
 from traust_core.v1.services.findings.review import ReviewConfig
 from traust_core.v1.services.identity import IdentityConfig
@@ -477,6 +478,7 @@ class Config(_Model):
     feeds: FeedsConfig = FeedsConfig()
     execution: ExecutionConfig = ExecutionConfig()
     campaign: CampaignConfig = CampaignConfig()
+    component_target: ComponentTargetConfig = ComponentTargetConfig()
     overrides: OverridesConfig = OverridesConfig()
     # The top-level keys the traust.yaml file set (the file's own keys, never defaults); the
     # zero-config defaults and hand-built configs set none. Private: the contracts schema owns

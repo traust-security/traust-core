@@ -30,6 +30,7 @@ dependencies = [
     "traust-contracts @ git+https://github.com/traust-security/traust-contracts.git@7acc23f1696cb8ba4f681587131975c4bd293a34",
     "traust-ledger @ git+https://github.com/traust-security/traust-ledger.git@95fd75ed9b7f548322f528f1fd99263ed6733960",
     "packageurl-python>=0.16",
+    "regex>=2026.12.19",
 ]
 
 [project.scripts]

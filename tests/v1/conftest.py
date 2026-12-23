@@ -42,6 +42,11 @@ def git(repo: Path, *args: str) -> str:
     """Run git in a test repository; the identity is fixed so commits need no global config."""
     # Under a git hook GIT_DIR points at the repo being pushed: inherited, it would commit there.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # The developer's global config enables commit signing, which a fixture commit has no key
+    # for: ignore global/system config in fixture git, never the caller's config file, and
+    # never the real git commands (the harness and real repos must still sign).
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_SYSTEM"] = "/dev/null"
     done = subprocess.run(
         ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T", *args],
         check=True,

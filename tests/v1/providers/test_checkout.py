@@ -149,3 +149,32 @@ def test_changed_paths_are_every_file_changed_since_any_ref(repo: tuple[Path, st
 def test_changed_paths_refuse_an_option_for_a_ref(repo: tuple[Path, str]) -> None:
     with pytest.raises(ValidationError, match="not a ref"):
         READER.changed_paths(repo[0], "--output=/tmp/x")
+
+
+def _tagged(tmp_path: Path) -> tuple[Path, str]:
+    r = tmp_path / "tagged"
+    r.mkdir()
+    git(r, "init", "-q")
+    (r / "a.txt").write_text("build 1.0.0/\n")
+    sha = commit_all(r, "build 1.0.0/")
+    git(r, "tag", "v9.9.9")
+    return r, sha
+
+
+def test_resolve_tag_resolves_a_literal_tag_and_rejects_revision_expressions(
+    tmp_path: Path,
+) -> None:
+    r, sha = _tagged(tmp_path)
+    assert READER.resolve_tag(r, "v9.9.9") == sha
+
+    for ref in (
+        "v9.9.9^{}",
+        "v9.9.9^{/1.0.0/}",
+        "v9.9.9^{}/",
+        "nonexistent^{/1.0.0/}",
+        "v9.9.9^{/1.0.0",
+    ):
+        assert READER.resolve_tag(r, ref) is None, ref
+
+    with pytest.raises(ValidationError, match="not a tag name"):
+        READER.resolve_tag(r, "")

@@ -518,6 +518,7 @@ class Context:
             PackageManifestScanner(yaml_documents),
             provenance_verifier=self._provenance_verifier,
             trust_policy=self.config.locations.provenance_trust_path(),
+            config=self.config.component_target,
         )
 
     @cached_property

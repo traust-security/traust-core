@@ -692,3 +692,93 @@ def test_a_nan_min_confidence_in_traust_yaml_is_refused(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigError, match="finite number"):
         Config.from_home(home)
+
+
+def test_a_consumer_dialect_rebuild_suffix_loads_through_from_file(tmp_path: Path) -> None:
+    r"""The rebuild-suffix engine is `regex` (consumer's), not stdlib-`re`: a `\p{L}+`-class
+    pattern is legal there."""
+    home = _home(
+        tmp_path,
+        "component_target:\n"
+        "  release_ref_prefixes:\n"
+        "    - prefix: builds\n"
+        "      allow_rebuild_suffix: true\n"
+        '  rebuild_version_suffix: "vendor-\\\\p{L}+"',
+    )
+    config = Config.from_home(home)
+    assert config.component_target.rebuild_version_suffix == r"vendor-\p{L}+"
+
+
+def test_component_target_config_loads_and_wires_through_context(tmp_path: Path) -> None:
+    home = _home(
+        tmp_path,
+        "component_target:\n"
+        "  release_ref_prefixes:\n"
+        "    - prefix: builds\n"
+        "      allow_rebuild_suffix: true\n"
+        "    - prefix: staging\n"
+        "      allow_rebuild_suffix: true\n"
+        "    - prefix: mirror-release\n"
+        '  rebuild_version_suffix: "vendor-\\\\d+(?:-[a-z0-9]+)*"\n',
+    )
+    config = Config.from_home(home)
+    assert [entry.prefix for entry in config.component_target.release_ref_prefixes] == [
+        "builds",
+        "staging",
+        "mirror-release",
+    ]
+    assert [
+        entry.allow_rebuild_suffix for entry in config.component_target.release_ref_prefixes
+    ] == [True, True, False]
+    assert config.component_target.rebuild_version_suffix == r"vendor-\d+(?:-[a-z0-9]+)*"
+    ctx = Context(config)
+    assert ctx.component_targets._config == config.component_target
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "  release_ref_prefixes:\n    - prefix: builds\n    - prefix: builds\n",
+        "  release_ref_prefixes:\n    - prefix: builds\n      allow_rebuild_suffix: true\n",
+        '  rebuild_version_suffix: "vendor-\\\\d+"\n',
+        "  release_ref_prefixes:\n"
+        "    - prefix: mirror-release\n"
+        '  rebuild_version_suffix: "vendor-\\\\d+"\n',
+        "  release_ref_prefixes:\n"
+        "    - prefix: builds\n"
+        "      allow_rebuild_suffix: true\n"
+        '  rebuild_version_suffix: "[unterminated"\n',
+        "  release_ref_prefixes:\n"
+        "    - prefix: builds\n"
+        "      allow_rebuild_suffix: true\n"
+        '  rebuild_version_suffix: ".*"\n',
+        "  release_ref_prefixes:\n    - prefix: /builds\n",
+        "  release_ref_prefixes:\n    - prefix: builds/\n",
+        "  release_ref_prefixes:\n    - prefix: builds//nested\n",
+        "  release_ref_prefixes:\n    - prefix: -builds\n",
+        "  release_ref_prefixes:\n    - prefix: builds/.hidden\n",
+        "  release_ref_prefixes:\n    - prefix: builds..bad\n",
+        "  release_ref_prefixes:\n    - prefix: builds/ref.lock\n",
+    ],
+    ids=[
+        "duplicate-prefix",
+        "allow-rebuild-without-suffix",
+        "suffix-without-prefixes",
+        "suffix-without-allow-rebuild",
+        "invalid-regex",
+        "empty-matching-regex",
+        "leading-slash",
+        "trailing-slash",
+        "double-slash",
+        "leading-hyphen",
+        "leading-dot-segment",
+        "dotdot-prefix",
+        "lock-segment-prefix",
+    ],
+)
+def test_invalid_component_target_config_in_traust_yaml_is_refused(
+    tmp_path: Path, section: str
+) -> None:
+    home = _home(tmp_path, f"component_target:\n{section}")
+    with pytest.raises(ConfigError, match=CONFIG_FILE):
+        Config.from_home(home)

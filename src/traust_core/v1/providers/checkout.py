@@ -159,6 +159,25 @@ class GitCheckout:
         """Commit SHA that `refs/tags/<tag>` peels to, or None when absent."""
         if not tag or tag.startswith("-"):
             raise ValidationError(f"not a tag name: {tag!r}")
+        # git interprets revision syntax: a literal "^{}" or "^{/pattern}" suffix on the value
+        # would peel a different commit than the tag the caller verified out-of-band.
+        valid = (
+            self._runner.run(
+                [
+                    "git",
+                    "-C",
+                    str(checkout),
+                    *HARDENED,
+                    "check-ref-format",
+                    "--allow-onelevel",
+                    f"refs/tags/{tag}",
+                ],
+                check=False,
+            ).returncode
+            == 0
+        )
+        if not valid:
+            return None
         out = self._git(
             checkout, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}", check=False
         )

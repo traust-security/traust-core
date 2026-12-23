@@ -248,6 +248,17 @@ def test_only_the_purl_model_imports_packageurl() -> None:
     assert importers == ["models/purl.py"]
 
 
+def test_only_the_component_target_service_imports_regex() -> None:
+    """Bounded-match suffix matching for opted-in rebuild patterns lives in one module; the
+    bound is useless if a second module regexes against repository-controlled strings."""
+    importers = sorted(
+        str(path.relative_to(SRC))
+        for path in SRC.rglob("*.py")
+        if any(name.split(".")[0] == "regex" for name in _imported_modules(path))
+    )
+    assert importers == ["services/component_target.py"]
+
+
 def test_only_the_syntax_module_imports_tree_sitter() -> None:
     """The grammars are core dependencies; one module loads them."""
     importers = sorted(
